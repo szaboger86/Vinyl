@@ -60,6 +60,7 @@ except ImportError as exc:  # nincs numpy: a vizualizáció nélkül is megy a p
 from ui import style
 from ui.folder_tree import fill_tree
 from ui.icons import app_icon
+from ui.notifier import TrackNotifier
 from ui.settings_dialog import SettingsDialog
 from ui.visualizer import VisualizerBar, VizSource, WinampCanvas, WinampWindow
 
@@ -210,6 +211,7 @@ class MainWindow(QMainWindow):
         self._migrate_settings()
         self.query = ""  # a szűrősáv aktuális szövege
         self._badge_paths: list[str] = []
+        self.notifier = TrackNotifier(self)
         self.tray: QSystemTrayIcon | None = None
         self._quitting = False       # igaz, ha tényleg ki akarunk lépni (nem csak a tálcára zárni)
         self._close_to_tray = False
@@ -954,6 +956,35 @@ class MainWindow(QMainWindow):
         self.reload_library()                  # a listák ikonjai újra készülnek
         self.visualizer.update()
 
+    def _notification_cover(self, t: dict) -> str:
+        """Az értesítéshez a borító képfájlként (a gyorsítótár-mappában, a legutóbbi 20 marad)."""
+        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "vinyl"
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+            key = zlib.crc32((t["album"] + os.path.dirname(t["path"])).encode())
+            file = cache / f"cover-{key:08x}.png"
+            if not file.exists():
+                cover_for(t["album"], 128, t["path"]).save(str(file), "PNG")
+            old = sorted(cache.glob("cover-*.png"), key=lambda f: f.stat().st_mtime)[:-20]
+            for f in old:
+                f.unlink(missing_ok=True)
+            return str(file)
+        except OSError:
+            return ""
+
+    def _notify_track(self, t: dict) -> None:
+        """Új számnál értesítés, ha a program egyik ablaka sem az előtérben (pl. minimalizálva
+        van): ilyenkor a felhasználó nem látja a számváltást."""
+        if not self.settings.value("options/notify_track", True, type=bool):
+            return
+        if QApplication.activeWindow() is not None:
+            return
+        title, body = t["title"], f"{t['artist']} — {t['album']}"
+        if self.notifier.notify(title, body, self._notification_cover(t)):
+            return
+        if self.tray is not None and self.tray.isVisible():  # nincs notify-send: a tálca üzenete
+            self.tray.showMessage(title, body, QIcon(cover_for(t["album"], 64, t["path"])), 4000)
+
     def _toggle_window(self) -> None:
         if self.isVisible() and not self.isMinimized():
             self.hide()
@@ -1268,6 +1299,7 @@ class MainWindow(QMainWindow):
         self.np_artist.setText(f"{t['artist']} — {t['album']}")
         if self.tray:
             self.tray.setToolTip(f"Vinyl\n{t['title']} — {t['artist']}")
+        self._notify_track(t)
         self.np_cover.setPixmap(cover_for(t["album"], 46, t["path"]))
         self.info_cover.setPixmap(cover_for(t["album"], 150, t["path"]))
         self.time_left.setText("0:00")

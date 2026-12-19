@@ -6,9 +6,12 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
     QDialogButtonBox,
+    QFrame,
+    QHBoxLayout,
     QLabel,
+    QListWidget,
     QRadioButton,
-    QTabWidget,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -39,9 +42,11 @@ class SettingsDialog(QDialog):
         self._settings = settings
         self.setWindowTitle("Beállítások")
         self.setModal(True)
-        self.resize(540, 360)
+        self.setMinimumSize(600, 460)
+        self.resize(620, 480)
 
-        tabs = QTabWidget()
+        pages = QStackedWidget()
+        names = []  # a bal oldali lista elemei, az oldalakkal egy sorrendben
 
         # ---------- Általános ----------
         general, g = _page()
@@ -55,15 +60,23 @@ class SettingsDialog(QDialog):
         g.addWidget(_hint("Az ablak bezárásakor a program nem lép ki, hanem a tálcán fut tovább, "
                           "és a zene szól. Kilépés: a tálcaikon menüjéből vagy a Fájl → Kilépés "
                           "(Ctrl+Q) menüpontból.", 24))
+        g.addSpacing(10)
+        self.notify_cb = QCheckBox("Értesítés új számnál")
+        g.addWidget(self.notify_cb)
+        g.addWidget(_hint("Ha a program ablaka nincs az előtérben (minimalizálva van, a tálcán fut, "
+                          "vagy másik program van elöl), a következő szám indulásakor értesítést "
+                          "kapsz a számról: címmel, előadóval és borítóval.", 24))
         if not tray_available:
             g.addSpacing(10)
             g.addWidget(_hint("Ezen a rendszeren nem érhető el a tálca, ezért ezek a beállítások "
                               "most nem használhatók."))
         g.addStretch(1)
-        tabs.addTab(general, "Általános")
+        pages.addWidget(general)
+        names.append("Általános")
 
         self.tray_cb.setChecked(settings.value("options/tray_icon", False, type=bool))
         self.close_cb.setChecked(settings.value("options/close_to_tray", False, type=bool))
+        self.notify_cb.setChecked(settings.value("options/notify_track", True, type=bool))
         # a „Bezárás a tálcára” csak akkor kapcsolható, ha van tálcaikon
         self.tray_cb.setEnabled(tray_available)
         self.close_cb.setEnabled(tray_available and self.tray_cb.isChecked())
@@ -87,7 +100,8 @@ class SettingsDialog(QDialog):
         self.dark_rb.setChecked(theme != "light")
         self.light_rb.setChecked(theme == "light")
         a.addStretch(1)
-        tabs.addTab(look, "Megjelenés")
+        pages.addWidget(look)
+        names.append("Megjelenés")
 
         # ---------- gombok ----------
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -96,15 +110,34 @@ class SettingsDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
 
+        # függőleges „fülek”: bal oldalon a témák listája, jobb oldalon a hozzájuk tartozó oldal
+        nav = QListWidget()
+        nav.setObjectName("settingsNav")
+        nav.setFixedWidth(150)
+        nav.addItems(names)
+        nav.currentRowChanged.connect(pages.setCurrentIndex)
+        nav.setCurrentRow(0)
+        pane = QFrame()
+        pane.setObjectName("settingsPane")
+        pane_lay = QVBoxLayout(pane)
+        pane_lay.setContentsMargins(0, 0, 0, 0)
+        pane_lay.addWidget(pages)
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        body.addWidget(nav)
+        body.addWidget(pane, 1)
+
         lay = QVBoxLayout(self)
         lay.setContentsMargins(14, 14, 14, 12)
         lay.setSpacing(12)
-        lay.addWidget(tabs, 1)
+        lay.addLayout(body, 1)
         lay.addWidget(buttons, 0, Qt.AlignRight)
+        self.nav = nav  # (a próbákhoz is kényelmes)
 
     def accept(self) -> None:
         s = self._settings
         s.setValue("options/tray_icon", self.tray_cb.isChecked())
         s.setValue("options/close_to_tray", self.close_cb.isChecked())
+        s.setValue("options/notify_track", self.notify_cb.isChecked())
         s.setValue("appearance/theme", "light" if self.light_rb.isChecked() else "dark")
         super().accept()

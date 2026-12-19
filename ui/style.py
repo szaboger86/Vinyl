@@ -127,6 +127,10 @@ QTabBar::tab {{
 QTabBar::tab:selected {{ color: {TEXT0}; border-bottom: 2px solid {ACCENT}; }}
 QTabBar::tab:hover:!selected {{ color: {TEXT0}; }}
 QWidget#page {{ background: transparent; }}
+QListWidget#settingsNav {{ background: {BG1}; border: 1px solid {LINE}; border-radius: 6px; padding: 4px; }}
+QListWidget#settingsNav::item {{ padding: 9px 12px; border-radius: 4px; border-left: 2px solid transparent; }}
+QListWidget#settingsNav::item:selected {{ background: {BG2}; color: {TEXT0}; border-left: 2px solid {ACCENT}; }}
+QFrame#settingsPane {{ background: {BG1}; border: 1px solid {LINE}; border-radius: 6px; }}
 
 QCheckBox, QRadioButton {{ spacing: 10px; background: transparent; }}
 QCheckBox::indicator, QRadioButton::indicator {{ width: 16px; height: 16px; }}
