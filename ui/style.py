@@ -10,6 +10,24 @@ TEXT2 = "#5c6270"
 ACCENT = "#d9a441"
 ACCENT_DIM = "#7a6230"
 
+# Formátumcímkék neonszínei (a hangfájl kiterjesztése szerint)
+FORMAT_COLORS = {
+    "MP3": "#00d4ff",    # neon kék
+    "FLAC": "#39ff88",   # neon zöld
+    "MKA": "#ff4fd8",    # neon rózsaszín
+    "M4A": "#ff9f1c",    # neon narancs
+    "AAC": "#ff9f1c",
+    "OGG": "#b388ff",    # neon lila
+    "OPUS": "#b388ff",
+    "WAV": "#ffe600",    # neon sárga
+    "AIFF": "#ffe600",
+    "WV": "#2dffd0",     # neon türkiz
+    "APE": "#2dffd0",
+    "WMA": "#ff5e5e",    # neon piros
+}
+FORMAT_MIXED = "#e8e6df"    # „Többféle formátum”
+FORMAT_OTHER = "#9ea3ad"    # ismeretlen kiterjesztés
+
 STYLESHEET = f"""
 QWidget {{ background: {BG0}; color: {TEXT0}; font-size: 13px; }}
 QMainWindow, QSplitter {{ background: {BG0}; }}

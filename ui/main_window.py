@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QFileDialog,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -533,6 +534,14 @@ class MainWindow(QMainWindow):
         self.open_meta = QLabel()
         self.open_meta.setObjectName("dim")
         info.addWidget(self.open_title)
+        # formátumcímke: az album címe alatt, az összidő (meta) fölött
+        self.format_badge = QLabel()
+        self.format_badge.hide()
+        badge_row = QHBoxLayout()
+        badge_row.setContentsMargins(0, 2, 0, 2)
+        badge_row.addWidget(self.format_badge)
+        badge_row.addStretch(1)
+        info.addLayout(badge_row)
         info.addWidget(self.open_meta)
         self.track_list = QListWidget()
         self.track_list.itemDoubleClicked.connect(
@@ -668,6 +677,7 @@ class MainWindow(QMainWindow):
         self._icon_timer.stop()  # minden ikon megvan
 
     def _clear_center(self) -> None:
+        self.format_badge.hide()
         self.album_grid.clear()
         self.track_list.clear()
         self.open_cover.clear()
@@ -823,10 +833,9 @@ class MainWindow(QMainWindow):
         directory = item.data(0, Qt.UserRole)
         self.current_dir = directory
         files, recursive = self.library.dir_tracks(directory, self.query)
-        rows, formats, total = [], set(), 0.0
+        rows, total = [], 0.0
         for n, (no, title, artist, dur, path, fmt) in enumerate(files, 1):
             name = os.path.relpath(path, directory)
-            formats.add(fmt or "?")
             total += dur
             rows.append((f"{n:02d}    {name}    {fmt}    {fmt_time(dur)}", path,
                          {"path": path, "title": title, "artist": artist,
@@ -835,11 +844,36 @@ class MainWindow(QMainWindow):
         self.center_title.setText(name)
         self.center_sub.setText(directory)
         extra = " · almappákkal együtt" if recursive else ""
-        self._show_rows(name, f"{len(files)} fájl · {'/'.join(sorted(formats))} · "
-                              f"{fmt_time(total)}{extra}", rows)
+        self._show_rows(name, f"{len(files)} fájl · {fmt_time(total)}{extra}", rows)
+
+    def _set_format_badge(self, paths: list[str]) -> None:
+        """Neon címke a számok formátumáról: egy formátumnál annak neve, többnél „Többféle formátum”."""
+        formats = sorted({os.path.splitext(p)[1].lstrip(".").upper() or "?" for p in paths})
+        if not formats:
+            self.format_badge.hide()
+            return
+        if len(formats) == 1:
+            text, color = formats[0], style.FORMAT_COLORS.get(formats[0], style.FORMAT_OTHER)
+            tip = ""
+        else:
+            text, color, tip = "Többféle formátum", style.FORMAT_MIXED, ", ".join(formats)
+        c = QColor(color)
+        self.format_badge.setText(text)
+        self.format_badge.setToolTip(tip)
+        self.format_badge.setStyleSheet(
+            f"QLabel {{ color: {color}; background: rgba({c.red()}, {c.green()}, {c.blue()}, 28);"
+            f" border: 1px solid {color}; border-radius: 4px; padding: 1px 8px;"
+            f" font-size: 11px; font-weight: 700; letter-spacing: 1px; }}")
+        glow = QGraphicsDropShadowEffect(self.format_badge)  # a „neon” fénylés
+        glow.setColor(QColor(c.red(), c.green(), c.blue(), 190))
+        glow.setBlurRadius(14)
+        glow.setOffset(0, 0)
+        self.format_badge.setGraphicsEffect(glow)
+        self.format_badge.show()
 
     def _show_rows(self, title: str, meta: str, rows: list[tuple[str, str, dict]]) -> None:
         """A közepén lévő megnyitott panel: borító, cím, és a lejátszható sorok."""
+        self._set_format_badge([path for _text, path, _data in rows])
         sample = rows[0][1] if rows else None
         self.open_cover.setPixmap(cover_for(title, 120, sample))
         self.open_title.setText(title)
