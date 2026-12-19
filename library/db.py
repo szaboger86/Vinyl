@@ -174,3 +174,13 @@ class Library:
             recursive = True
         rows.sort(key=lambda r: r[4].casefold())
         return rows, recursive
+
+    def artist_dirs(self, artist: str) -> list[str]:
+        """Azok a mappák, amelyekben az előadó számai vannak (a fájlnév levágva)."""
+        rows = self.conn.execute(
+            # a rtrim a fájlnevet vágja le: a „nem perjel” karaktereket szedi le a végéről
+            """SELECT DISTINCT rtrim(path, replace(path, '/', ''))
+               FROM tracks WHERE group_artist = ?""",
+            (artist,),
+        ).fetchall()
+        return sorted(d.rstrip("/") for (d,) in rows)

@@ -4,7 +4,7 @@ import os
 import zlib
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
-from library.covers import cover_for_track, embedded_cover, forget_covers
+from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
 from library.worker import ScanWorker
 from player.engine import MPV_ERROR, Player
@@ -53,6 +53,9 @@ from ui import style
 from ui.folder_tree import fill_tree
 
 VIEWS = ("artist", "album", "folder")  # Előadó / Album / Mappa
+ICON_KEY = Qt.UserRole + 1     # a lista elemének „honnan töltsük az ikont” adata
+ICON_LOADED = Qt.UserRole + 2  # igaz, ha az ikon már a végleges
+LIST_ICON = 40                 # a bal oldali listák ikonmérete
 
 # Helykitöltő borítók színei
 COVER_COLORS = [
@@ -128,6 +131,26 @@ def cover_for(name: str, size: int, track_path: str | None = None) -> QPixmap:
                     return pm
     c1, c2 = COVER_COLORS[zlib.crc32(name.encode()) % len(COVER_COLORS)]
     return cover_pixmap(c1, c2, size)
+
+
+_tile_cache: dict[tuple[str, int], QPixmap] = {}
+
+
+def letter_tile(text: str, size: int) -> QPixmap:
+    """Semleges csempe az első betűvel – ez látszik, amíg/ha nincs kép."""
+    key = (text[:1].upper(), size)
+    if key not in _tile_cache:
+        pm = QPixmap(size, size)
+        pm.fill(QColor(style.BG2))
+        p = QPainter(pm)
+        p.setPen(QColor(style.TEXT2))
+        font = p.font()
+        font.setPixelSize(int(size * 0.5))
+        p.setFont(font)
+        p.drawText(pm.rect(), Qt.AlignCenter, key[0])
+        p.end()
+        _tile_cache[key] = pm
+    return _tile_cache[key]
 
 
 def fmt_time(seconds: float) -> str:
@@ -248,6 +271,10 @@ class MainWindow(QMainWindow):
         if self.view not in VIEWS:
             self.view = "artist"
         self.current_dir: str | None = None
+        self._icon_target = None  # (lista, betöltő függvény) – a háttérben töltődő ikonok
+        self._icon_timer = QTimer(self)
+        self._icon_timer.setInterval(15)
+        self._icon_timer.timeout.connect(self._icon_tick)
         self._grid_sizes: list[int] | None = None
         self.queue: list[dict] = []
         self.queue_index = -1
@@ -412,6 +439,9 @@ class MainWindow(QMainWindow):
         self.artist_list.currentItemChanged.connect(self._artist_selected)
         self.album_list = QListWidget()
         self.album_list.currentItemChanged.connect(self._album_list_selected)
+        for lst in (self.artist_list, self.album_list):
+            lst.setIconSize(QSize(LIST_ICON, LIST_ICON))
+            lst.verticalScrollBar().valueChanged.connect(self._icons_scrolled)
         self.folder_tree = QTreeWidget()
         self.folder_tree.setColumnCount(2)
         self.folder_tree.setHeaderHidden(True)
@@ -446,8 +476,13 @@ class MainWindow(QMainWindow):
         self.center_sub = QLabel()
         self.center_sub.setObjectName("dim")
         head.setSpacing(12)
+        self.artist_pic = QLabel()
+        self.artist_pic.setFixedSize(64, 64)
+        self.artist_pic.hide()
+        head.addWidget(self.artist_pic)
         head.addWidget(self.center_title)
         head.addWidget(self.center_sub, 0, Qt.AlignBottom)
+        self.center_head = head
         head.addStretch(1)
         lay.addLayout(head)
         lay.addWidget(separator())
@@ -558,6 +593,7 @@ class MainWindow(QMainWindow):
         self.side_stack.setCurrentIndex(VIEWS.index(view))
         # albumrács csak az Előadó nézetben van; a másik kettőben a megnyitott album tölti ki a közepet
         self._show_grid(view == "artist")
+        self.artist_pic.setVisible(False)
         if reload:
             self.reload_library()
 
@@ -571,6 +607,49 @@ class MainWindow(QMainWindow):
         else:
             self._grid_sizes = self.center_splitter.sizes()
             self.album_grid.hide()
+
+    # ---------- ikonok a bal oldali listákban (háttérben, fokozatosan) ----------
+    def _artist_image_path(self, artist: str) -> str | None:
+        roots = [path for _id, path in self.library.folders()]
+        return find_artist_cover(self.library.artist_dirs(artist), roots)
+
+    def _artist_icon(self, item) -> QIcon:
+        name = item.data(ICON_KEY)
+        path = self._artist_image_path(name)
+        pm = _load_square(path, LIST_ICON) if path else None
+        return QIcon(pm or letter_tile(name, LIST_ICON))
+
+    def _album_icon(self, item) -> QIcon:
+        album, sample = item.data(ICON_KEY)
+        return QIcon(cover_for(album, LIST_ICON, sample))
+
+    def _start_icon_loading(self, lst, loader) -> None:
+        self._icon_target = (lst, loader)
+        self._icon_timer.start()
+
+    def _icons_scrolled(self, _value: int) -> None:
+        if self._icon_target and not self._icon_timer.isActive():
+            self._icon_timer.start()  # a most látszó sorokat töltse be először
+
+    def _icon_tick(self) -> None:
+        """Egy lépésben néhány ikont tölt be, a látható sorokkal kezdve."""
+        if not self._icon_target:
+            self._icon_timer.stop()
+            return
+        lst, loader = self._icon_target
+        n = lst.count()
+        first = max(lst.indexAt(QPoint(4, 4)).row(), 0)
+        done = 0
+        for k in range(n):
+            item = lst.item((first + k) % n)
+            if item.data(ICON_LOADED):
+                continue
+            item.setIcon(loader(item))
+            item.setData(ICON_LOADED, True)
+            done += 1
+            if done >= 6:
+                return
+        self._icon_timer.stop()  # minden ikon megvan
 
     def _clear_center(self) -> None:
         self.album_grid.clear()
@@ -609,11 +688,13 @@ class MainWindow(QMainWindow):
         self.artist_list.blockSignals(True)
         self.artist_list.clear()
         for name, n_albums in self.library.artists(self.query):
-            item = QListWidgetItem(name)
+            item = QListWidgetItem(QIcon(letter_tile(name, LIST_ICON)), name)
             item.setData(Qt.UserRole, name)
+            item.setData(ICON_KEY, name)
             item.setToolTip(f"{n_albums} album")
             self.artist_list.addItem(item)
         self.artist_list.blockSignals(False)
+        self._start_icon_loading(self.artist_list, self._artist_icon)
         row = 0
         for i in range(self.artist_list.count()):
             if self.artist_list.item(i).data(Qt.UserRole) == keep:
@@ -626,12 +707,14 @@ class MainWindow(QMainWindow):
         keep = (self.current_artist, self.open_title.text())
         self.album_list.blockSignals(True)
         self.album_list.clear()
-        for album, artist, year, n, _dur, _sample in self.library.all_albums(self.query):
-            item = QListWidgetItem(f"{album}\n{artist}")
+        for album, artist, year, n, _dur, sample in self.library.all_albums(self.query):
+            item = QListWidgetItem(QIcon(letter_tile(album, LIST_ICON)), f"{album}\n{artist}")
             item.setData(Qt.UserRole, (artist, album, year))
+            item.setData(ICON_KEY, (album, sample))
             item.setToolTip(f"{n} szám")
             self.album_list.addItem(item)
         self.album_list.blockSignals(False)
+        self._start_icon_loading(self.album_list, self._album_icon)
         row = 0
         for i in range(self.album_list.count()):
             artist, album, _y = self.album_list.item(i).data(Qt.UserRole)
@@ -668,6 +751,14 @@ class MainWindow(QMainWindow):
             span = f" · {min(years)}" if min(years) == max(years) else f" · {min(years)}–{max(years)}"
         self.center_title.setText(artist)
         self.center_sub.setText(f"{len(albums)} album{span}")
+        pic = self._artist_image_path(artist)
+        pm = _load_square(pic, 64) if pic else None
+        if pm:
+            self.artist_pic.setPixmap(pm)
+        self.artist_pic.setVisible(pm is not None)
+        # képpel a címsor magasabb: az alcím a cím mellett középen ül, nem lent
+        self.center_head.setAlignment(
+            self.center_sub, Qt.AlignVCenter if pm else Qt.AlignBottom)
 
         self.album_grid.blockSignals(True)
         self.album_grid.clear()
@@ -773,6 +864,7 @@ class MainWindow(QMainWindow):
             self.worker.stop()
             self.worker.wait()
         # bezáráskor a listák már ne kérdezzenek az (épp lezárt) adatbázisból
+        self._icon_timer.stop()
         for w in (self.artist_list, self.album_list, self.folder_tree, self.album_grid):
             w.blockSignals(True)
         self._save_layout()
