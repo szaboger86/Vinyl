@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
 from library.db import Library
 from library.worker import ScanWorker
+from player.engine import MPV_ERROR, Player
 from ui import style
 
 # Helykitöltő borítók színei
@@ -101,6 +102,14 @@ class MainWindow(QMainWindow):
         self.library = Library()
         self.worker: ScanWorker | None = None
         self.current_artist: str | None = None
+        self.queue: list[dict] = []
+        self.queue_index = -1
+        self._duration = 0.0
+        self._seeking = False
+        try:
+            self.player: Player | None = Player()
+        except RuntimeError:
+            self.player = None
 
         self._build_top_bar()
 
@@ -123,6 +132,19 @@ class MainWindow(QMainWindow):
         lay.addWidget(VisualizerBar())
         lay.addWidget(self._build_player_bar())
         self.setCentralWidget(central)
+
+        if self.player:
+            p = self.player
+            p.position_changed.connect(self._on_position)
+            p.duration_changed.connect(self._on_duration)
+            p.playing_changed.connect(self._on_playing_changed)
+            p.track_ended.connect(self._on_track_ended)
+            p.failed.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
+            p.set_volume(self.vol_slider.value())
+        else:
+            self.statusBar().showMessage(
+                "A lejátszás nem érhető el: hiányzik a python-mpv vagy a libmpv2 "
+                f"({MPV_ERROR})")
 
         self.reload_library()
 
@@ -246,6 +268,7 @@ class MainWindow(QMainWindow):
         grid.setSpacing(6)
         grid.setWordWrap(True)
         grid.currentItemChanged.connect(self._album_selected)
+        grid.itemDoubleClicked.connect(lambda _it: self._play_from_album(0))
         lay.addWidget(grid, 3)
 
         # „kinyitott” album: számlista
@@ -266,6 +289,8 @@ class MainWindow(QMainWindow):
         info.addWidget(self.open_title)
         info.addWidget(self.open_meta)
         self.track_list = QListWidget()
+        self.track_list.itemDoubleClicked.connect(
+            lambda _it: self._play_from_album(self.track_list.currentRow()))
         info.addWidget(self.track_list, 1)
         orow.addLayout(info, 1)
         lay.addWidget(opened, 2)
@@ -390,6 +415,8 @@ class MainWindow(QMainWindow):
         for n, (no, title, _artist, dur, path) in enumerate(tracks, 1):
             row = QListWidgetItem(f"{no or n:02d}    {title}    —    {fmt_time(dur)}")
             row.setToolTip(path)
+            row.setData(Qt.UserRole, {"path": path, "title": title, "artist": _artist,
+                                      "album": album, "duration": dur})
             self.track_list.addItem(row)
 
     def closeEvent(self, event) -> None:  # noqa: N802
@@ -399,6 +426,8 @@ class MainWindow(QMainWindow):
         # bezáráskor a listák már ne kérdezzenek az (épp lezárt) adatbázisból
         self.artist_list.blockSignals(True)
         self.album_grid.blockSignals(True)
+        if self.player:
+            self.player.shutdown()
         self.library.close()
         super().closeEvent(event)
 
@@ -416,11 +445,10 @@ class MainWindow(QMainWindow):
         lbl.setFixedHeight(32)
         lay.addWidget(lbl)
         lay.addWidget(separator())
-        playlist = QListWidget()
-        for n, t in enumerate(["Bug House", "Point of View Point", "Brazil", "Smoke", "Drop"], 1):
-            playlist.addItem(f"{n:02d}   {t}")
-        playlist.setCurrentRow(1)
-        lay.addWidget(playlist, 3)
+        self.playlist_list = QListWidget()
+        self.playlist_list.itemDoubleClicked.connect(
+            lambda _it: self._play_index(self.playlist_list.currentRow()))
+        lay.addWidget(self.playlist_list, 3)
 
         lay.addWidget(separator())
         lbl2 = QLabel("  INFÓ AZ INTERNETRŐL")
@@ -432,10 +460,10 @@ class MainWindow(QMainWindow):
         info = QWidget()
         ilay = QVBoxLayout(info)
         ilay.setContentsMargins(14, 12, 14, 12)
-        cover = QLabel()
-        cover.setPixmap(cover_pixmap(*COVER_COLORS[1], 150))
-        cover.setFixedSize(150, 150)
-        ilay.addWidget(cover, 0, Qt.AlignHCenter)
+        self.info_cover = QLabel()
+        self.info_cover.setPixmap(cover_pixmap(*COVER_COLORS[1], 150))
+        self.info_cover.setFixedSize(150, 150)
+        ilay.addWidget(self.info_cover, 0, Qt.AlignHCenter)
         text = QLabel("Itt lesz majd az előadóról és az albumról szóló, "
                       "internetről letöltött leírás.")
         text.setObjectName("dim")
@@ -456,19 +484,18 @@ class MainWindow(QMainWindow):
 
         # most szól
         np = QHBoxLayout()
-        cover = QLabel()
-        cover.setPixmap(cover_pixmap(*COVER_COLORS[1], 46))
-        cover.setFixedSize(46, 46)
-        np.addWidget(cover)
+        self.np_cover = QLabel()
+        self.np_cover.setFixedSize(46, 46)
+        np.addWidget(self.np_cover)
         txt = QVBoxLayout()
         txt.setSpacing(0)
-        t1 = QLabel("Point of View Point")
-        t1.setStyleSheet("font-weight: 600;")
-        t2 = QLabel("Cornelius — Point")
-        t2.setObjectName("dim")
+        self.np_title = QLabel("Nincs lejátszás")
+        self.np_title.setStyleSheet("font-weight: 600;")
+        self.np_artist = QLabel("")
+        self.np_artist.setObjectName("dim")
         txt.addStretch(1)
-        txt.addWidget(t1)
-        txt.addWidget(t2)
+        txt.addWidget(self.np_title)
+        txt.addWidget(self.np_artist)
         txt.addStretch(1)
         np.addLayout(txt)
         npw = QWidget()
@@ -487,33 +514,123 @@ class MainWindow(QMainWindow):
             b.setToolTip(name)
             b.setObjectName("play" if name == "Lejátszás" else "flat")
             btns.addWidget(b)
+            if name == "Előző":
+                b.clicked.connect(self.previous_track)
+            elif name == "Lejátszás":
+                self.play_btn = b
+                b.clicked.connect(self.toggle_play)
+            elif name == "Következő":
+                b.clicked.connect(self.next_track)
         btns.addStretch(1)
         mid.addLayout(btns)
 
         scrub = QHBoxLayout()
-        left = QLabel("1:23")
-        left.setObjectName("dim")
-        right = QLabel("3:41")
-        right.setObjectName("dim")
-        slider = QSlider(Qt.Horizontal)
-        slider.setRange(0, 100)
-        slider.setValue(38)
-        scrub.addWidget(left)
-        scrub.addWidget(slider, 1)
-        scrub.addWidget(right)
+        self.time_left = QLabel("0:00")
+        self.time_left.setObjectName("dim")
+        self.time_right = QLabel("0:00")
+        self.time_right.setObjectName("dim")
+        self.seek_slider = QSlider(Qt.Horizontal)
+        self.seek_slider.setRange(0, 1000)
+        self.seek_slider.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
+        self.seek_slider.sliderReleased.connect(self._seek_released)
+        scrub.addWidget(self.time_left)
+        scrub.addWidget(self.seek_slider, 1)
+        scrub.addWidget(self.time_right)
         mid.addLayout(scrub)
         row.addLayout(mid, 1)
 
         # hangerő
         vol = QHBoxLayout()
         vol.addWidget(QLabel("🔊"))
-        vs = QSlider(Qt.Horizontal)
-        vs.setRange(0, 100)
-        vs.setValue(65)
-        vs.setFixedWidth(90)
-        vol.addWidget(vs)
+        self.vol_slider = QSlider(Qt.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(65)
+        self.vol_slider.setFixedWidth(90)
+        self.vol_slider.valueChanged.connect(
+            lambda v: self.player.set_volume(v) if self.player else None)
+        vol.addWidget(self.vol_slider)
         volw = QWidget()
         volw.setFixedWidth(150)
         volw.setLayout(vol)
         row.addWidget(volw)
         return bar
+
+    # ---------- lejátszás ----------
+    def play_tracks(self, tracks: list[dict], start: int) -> None:
+        """A megadott számok lesznek a lejátszási lista, és a start-adiknál indul."""
+        if not tracks:
+            return
+        self.queue = list(tracks)
+        self.playlist_list.clear()
+        for n, t in enumerate(self.queue, 1):
+            self.playlist_list.addItem(f"{n:02d}   {t['title']}")
+        self._play_index(start)
+
+    def _play_index(self, i: int) -> None:
+        if not self.player or not (0 <= i < len(self.queue)):
+            return
+        self.queue_index = i
+        t = self.queue[i]
+        self.player.play(t["path"])
+        self.playlist_list.setCurrentRow(i)
+        self.np_title.setText(t["title"])
+        self.np_artist.setText(f"{t['artist']} — {t['album']}")
+        self.np_cover.setPixmap(cover_for(t["album"], 46))
+        self.info_cover.setPixmap(cover_for(t["album"], 150))
+        self.time_left.setText("0:00")
+        self.seek_slider.setValue(0)
+
+    def toggle_play(self) -> None:
+        if not self.player:
+            return
+        if self.player.is_idle:
+            if self.queue:
+                self._play_index(max(self.queue_index, 0))
+            elif self.track_list.count():
+                self._play_from_album(0)
+        else:
+            self.player.toggle_pause()
+
+    def next_track(self) -> None:
+        if self.queue_index + 1 < len(self.queue):
+            self._play_index(self.queue_index + 1)
+
+    def previous_track(self) -> None:
+        if not self.player:
+            return
+        # a szám elején az előzőre ugrik, később a szám elejére
+        if self.seek_slider.value() > 0 and self._duration and \
+                self.seek_slider.value() / 1000 * self._duration > 3:
+            self.player.seek(0)
+        elif self.queue_index > 0:
+            self._play_index(self.queue_index - 1)
+        else:
+            self.player.seek(0)
+
+    def _play_from_album(self, row: int) -> None:
+        tracks = [self.track_list.item(i).data(Qt.UserRole) for i in range(self.track_list.count())]
+        self.play_tracks(tracks, row)
+
+    def _on_position(self, pos: float) -> None:
+        self.time_left.setText(fmt_time(pos))
+        if self._duration and not self._seeking:
+            self.seek_slider.setValue(int(pos / self._duration * 1000))
+
+    def _on_duration(self, dur: float) -> None:
+        self._duration = dur
+        self.time_right.setText(fmt_time(dur))
+
+    def _on_playing_changed(self, playing: bool) -> None:
+        self.play_btn.setText("⏸" if playing else "▶")
+
+    def _on_track_ended(self) -> None:
+        if self.queue_index + 1 < len(self.queue):
+            self._play_index(self.queue_index + 1)
+        else:
+            self.seek_slider.setValue(0)
+            self.time_left.setText("0:00")
+
+    def _seek_released(self) -> None:
+        self._seeking = False
+        if self.player and self._duration:
+            self.player.seek(self.seek_slider.value() / 1000 * self._duration)

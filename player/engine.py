@@ -1,0 +1,91 @@
+"""Lejátszó motor: az mpv (python-mpv) beburkolva Qt-jelekkel.
+
+Az mpv a saját szálán hív vissza; a Qt-jelek ezt biztonságosan átviszik a főszálra.
+"""
+
+import locale
+
+from PySide6.QtCore import QObject, Signal
+
+try:
+    import mpv
+    MPV_ERROR = ""
+except (ImportError, OSError) as exc:  # nincs python-mpv vagy libmpv
+    mpv = None
+    MPV_ERROR = str(exc)
+
+
+class Player(QObject):
+    position_changed = Signal(float)   # mp
+    duration_changed = Signal(float)   # mp
+    playing_changed = Signal(bool)     # True = szól, False = szünet/megállt
+    track_ended = Signal()             # a szám magától végigért
+    failed = Signal(str)               # nem sikerült lejátszani
+
+    def __init__(self) -> None:
+        super().__init__()
+        if mpv is None:
+            raise RuntimeError(MPV_ERROR)
+        # az mpv megköveteli a „C” számformátumot (a Qt átállítja)
+        locale.setlocale(locale.LC_NUMERIC, "C")
+        self._mpv = mpv.MPV(
+            vid="no", input_default_bindings=False, input_vo_keyboard=False,
+            osc=False, ytdl=False,
+        )
+        self._mpv.observe_property("time-pos", self._on_pos)
+        self._mpv.observe_property("duration", self._on_duration)
+        self._mpv.observe_property("pause", self._on_pause)
+        self._mpv.observe_property("idle-active", self._on_pause)
+        self._mpv.event_callback("end-file")(self._on_end)
+        self.volume = 100
+
+    # ---------- visszahívások (az mpv szálából) ----------
+    def _on_pos(self, _name, value) -> None:
+        if value is not None:
+            self.position_changed.emit(float(value))
+
+    def _on_duration(self, _name, value) -> None:
+        if value is not None:
+            self.duration_changed.emit(float(value))
+
+    def _on_pause(self, _name, _value) -> None:
+        self.playing_changed.emit(self.is_playing)
+
+    def _on_end(self, event) -> None:
+        info = event.as_dict()
+        reason = info.get("reason", b"")
+        if reason == b"eof":
+            self.track_ended.emit()
+        elif reason == b"error":
+            self.failed.emit("A fájl nem játszható le.")
+
+    # ---------- vezérlés ----------
+    @property
+    def is_playing(self) -> bool:
+        return not self._mpv.idle_active and not self._mpv.pause
+
+    @property
+    def is_idle(self) -> bool:
+        return bool(self._mpv.idle_active)
+
+    def play(self, path: str) -> None:
+        self._mpv.pause = False
+        self._mpv.play(path)
+
+    def toggle_pause(self) -> None:
+        if not self._mpv.idle_active:
+            self._mpv.pause = not self._mpv.pause
+
+    def stop(self) -> None:
+        self._mpv.stop()
+
+    def seek(self, seconds: float) -> None:
+        if not self._mpv.idle_active:
+            self._mpv.seek(seconds, reference="absolute")
+
+    def set_volume(self, percent: int) -> None:
+        self.volume = percent
+        self._mpv.volume = percent
+
+    def shutdown(self) -> None:
+        self._mpv.terminate()
