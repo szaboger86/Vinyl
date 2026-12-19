@@ -3,7 +3,7 @@
 import zlib
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
-from library.covers import cover_for_track, forget_covers
+from library.covers import cover_for_track, embedded_cover, forget_covers
 from library.db import Library
 from library.worker import ScanWorker
 from player.engine import MPV_ERROR, Player
@@ -65,12 +65,8 @@ def cover_pixmap(c1: str, c2: str, size: int) -> QPixmap:
 _cover_cache: dict[tuple[str, int], QPixmap] = {}
 
 
-def _load_square(path: str, size: int) -> QPixmap | None:
-    """Képfájl betöltése négyzetre vágva (középen), gyorsan kicsinyítve."""
-    key = (path, size)
-    if key in _cover_cache:
-        return _cover_cache[key]
-    reader = QImageReader(path)
+def _square_from_reader(reader: QImageReader, size: int) -> QPixmap | None:
+    """Beolvasott kép négyzetre vágva (középen), gyorsan kicsinyítve."""
     reader.setAutoTransform(True)
     src = reader.size()
     if src.isValid() and src.width() and src.height():
@@ -86,19 +82,38 @@ def _load_square(path: str, size: int) -> QPixmap | None:
     pm = QPixmap.fromImage(img.copy(max(x, 0), max(y, 0), size, size))
     if pm.width() != size or pm.height() != size:
         pm = pm.scaled(size, size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-    _cover_cache[key] = pm
+    return pm
+
+
+def _load_square(path: str, size: int) -> QPixmap | None:
+    """Borító a képfájlból (a mappából) vagy – `beagyazott:` előtaggal – a zenefájlból."""
+    key = (path, size)
+    if key in _cover_cache:
+        return _cover_cache[key]
+    pm = None
+    if path.startswith("beagyazott:"):
+        data = embedded_cover(path.removeprefix("beagyazott:"))
+        if data:
+            buf = QBuffer()
+            buf.setData(QByteArray(data))
+            buf.open(QIODevice.ReadOnly)
+            pm = _square_from_reader(QImageReader(buf), size)
+    else:
+        pm = _square_from_reader(QImageReader(path), size)
+    if pm:
+        _cover_cache[key] = pm
     return pm
 
 
 def cover_for(name: str, size: int, track_path: str | None = None) -> QPixmap:
-    """Az album borítója: a mappában talált kép, ennek hiányában az album nevéből
-    képzett (mindig ugyanolyan) színátmenet."""
+    """Az album borítója: a mappában talált kép, utána a zenefájlba ágyazott kép,
+    ennek hiányában az album nevéből képzett (mindig ugyanolyan) színátmenet."""
     if track_path:
-        image = cover_for_track(track_path)
-        if image:
-            pm = _load_square(image, size)
-            if pm:
-                return pm
+        for source in (cover_for_track(track_path), "beagyazott:" + track_path):
+            if source:
+                pm = _load_square(source, size)
+                if pm:
+                    return pm
     c1, c2 = COVER_COLORS[zlib.crc32(name.encode()) % len(COVER_COLORS)]
     return cover_pixmap(c1, c2, size)
 
