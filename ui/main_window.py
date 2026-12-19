@@ -1,0 +1,1421 @@
+"""A Vinyl főablak váza: csak helykitöltők, zene és lejátszás még nincs."""
+
+import os
+import random
+import zlib
+from pathlib import Path
+
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QSettings, QSize, Qt, QTimer
+from PySide6.QtGui import (
+    QGuiApplication,
+    QAction,
+    QActionGroup,
+    QColor,
+    QIcon,
+    QImageReader,
+    QKeySequence,
+    QLinearGradient,
+    QPainter,
+    QPixmap,
+    QShortcut,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QFileDialog,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMenuBar,
+    QPushButton,
+    QSlider,
+    QStyle,
+    QStyleOptionSlider,
+    QSystemTrayIcon,
+    QTreeWidget,
+    QSplitter,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
+from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
+from library.db import Library
+from library.worker import ScanWorker
+from player.engine import MPV_ERROR, Player
+
+try:
+    from player.spectrum import SpectrumAnalyzer
+    SPECTRUM_ERROR = ""
+except ImportError as exc:  # nincs numpy: a vizualizáció nélkül is megy a program
+    SpectrumAnalyzer = None
+    SPECTRUM_ERROR = f"hiányzik a numpy ({exc})"
+from ui import style
+from ui.folder_tree import fill_tree
+from ui.icons import app_icon
+from ui.notifier import TrackNotifier
+from ui.settings_dialog import SettingsDialog
+from ui.visualizer import VisualizerBar, VizSource, WinampCanvas, WinampWindow
+
+VIEWS = ("artist", "album", "folder")  # Előadó / Album / Mappa
+ICON_KEY = Qt.UserRole + 1     # a lista elemének „honnan töltsük az ikont” adata
+ICON_LOADED = Qt.UserRole + 2  # igaz, ha az ikon már a végleges
+LIST_ICON = 40                 # a bal oldali listák ikonmérete
+
+# Helykitöltő borítók színei
+COVER_COLORS = [
+    ("#e8544a", "#d9a441"), ("#3a6ea5", "#7ac1ce"), ("#4c4f56", "#8b8f98"),
+    ("#5a8f5a", "#b7d97a"), ("#8a4fa0", "#d99ad0"), ("#a05a3a", "#e0b080"),
+    ("#2f6f73", "#7ad1c0"), ("#a03a5a", "#e07a90"),
+]
+
+
+def cover_pixmap(c1: str, c2: str, size: int) -> QPixmap:
+    """Színátmenetes négyzet – egyelőre ez játssza a borítót."""
+    pm = QPixmap(size, size)
+    grad = QLinearGradient(0, 0, size, size)
+    grad.setColorAt(0, QColor(c1))
+    grad.setColorAt(1, QColor(c2))
+    p = QPainter(pm)
+    p.fillRect(0, 0, size, size, grad)
+    p.end()
+    return pm
+
+
+_cover_cache: dict[tuple[str, int], QPixmap] = {}
+
+
+def _square_from_reader(reader: QImageReader, size: int) -> QPixmap | None:
+    """Beolvasott kép négyzetre vágva (középen), gyorsan kicsinyítve."""
+    reader.setAutoTransform(True)
+    src = reader.size()
+    if src.isValid() and src.width() and src.height():
+        # a rövidebb oldal legyen `size`; dekódolás közben kicsinyít (nagy képnél is gyors)
+        scale = size / min(src.width(), src.height())
+        if scale < 1:
+            reader.setScaledSize(QSize(max(round(src.width() * scale), size),
+                                       max(round(src.height() * scale), size)))
+    img = reader.read()
+    if img.isNull():
+        return None
+    x, y = (img.width() - size) // 2, (img.height() - size) // 2
+    pm = QPixmap.fromImage(img.copy(max(x, 0), max(y, 0), size, size))
+    if pm.width() != size or pm.height() != size:
+        pm = pm.scaled(size, size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    return pm
+
+
+def _load_square(path: str, size: int) -> QPixmap | None:
+    """Borító a képfájlból (a mappából) vagy – `beagyazott:` előtaggal – a zenefájlból."""
+    key = (path, size)
+    if key in _cover_cache:
+        return _cover_cache[key]
+    pm = None
+    if path.startswith("beagyazott:"):
+        data = embedded_cover(path.removeprefix("beagyazott:"))
+        if data:
+            buf = QBuffer()
+            buf.setData(QByteArray(data))
+            buf.open(QIODevice.ReadOnly)
+            pm = _square_from_reader(QImageReader(buf), size)
+    else:
+        pm = _square_from_reader(QImageReader(path), size)
+    if pm:
+        _cover_cache[key] = pm
+    return pm
+
+
+def cover_for(name: str, size: int, track_path: str | None = None) -> QPixmap:
+    """Az album borítója: a mappában talált kép, utána a zenefájlba ágyazott kép,
+    ennek hiányában az album nevéből képzett (mindig ugyanolyan) színátmenet."""
+    if track_path:
+        for source in (cover_for_track(track_path), "beagyazott:" + track_path):
+            if source:
+                pm = _load_square(source, size)
+                if pm:
+                    return pm
+    c1, c2 = COVER_COLORS[zlib.crc32(name.encode()) % len(COVER_COLORS)]
+    return cover_pixmap(c1, c2, size)
+
+
+_tile_cache: dict[tuple[str, int], QPixmap] = {}
+
+
+def letter_tile(text: str, size: int) -> QPixmap:
+    """Semleges csempe az első betűvel – ez látszik, amíg/ha nincs kép."""
+    key = (text[:1].upper(), size)
+    if key not in _tile_cache:
+        pm = QPixmap(size, size)
+        pm.fill(QColor(style.BG2))
+        p = QPainter(pm)
+        p.setPen(QColor(style.TEXT2))
+        font = p.font()
+        font.setPixelSize(int(size * 0.5))
+        p.setFont(font)
+        p.drawText(pm.rect(), Qt.AlignCenter, key[0])
+        p.end()
+        _tile_cache[key] = pm
+    return _tile_cache[key]
+
+
+def fmt_time(seconds: float) -> str:
+    seconds = int(round(seconds or 0))
+    h, rest = divmod(seconds, 3600)
+    m, sec = divmod(rest, 60)
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
+
+
+class ClickSlider(QSlider):
+    """Csúszka, ami kattintásra oda ugrik, ahová kattintottak (és onnan húzható is)."""
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            opt = QStyleOptionSlider()
+            self.initStyleOption(opt)
+            style = self.style()
+            groove = style.subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+            handle = style.subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+            span = max(groove.width() - handle.width(), 1)
+            x = int(event.position().x()) - groove.x() - handle.width() // 2
+            self.setValue(QStyle.sliderValueFromPosition(
+                self.minimum(), self.maximum(), x, span))
+        super().mousePressEvent(event)  # innen indulhat a húzás is
+
+
+def separator() -> QFrame:
+    line = QFrame()
+    line.setObjectName("sep")
+    line.setFixedHeight(1)
+    return line
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(f"{APP_NAME} {APP_VERSION} – {APP_CHANNEL}")
+        self.resize(1280, 780)
+        self.setMinimumSize(900, 560)
+
+        self.library = Library()
+        self.worker: ScanWorker | None = None
+        self.current_artist: str | None = None
+        self.settings = QSettings("Vinyl", "Vinyl")
+        self.muted = self.settings.value("muted", False, type=bool)
+        self._migrate_settings()
+        self.query = ""  # a szűrősáv aktuális szövege
+        self._badge_paths: list[str] = []
+        self.notifier = TrackNotifier(self)
+        self.tray: QSystemTrayIcon | None = None
+        self._quitting = False       # igaz, ha tényleg ki akarunk lépni (nem csak a tálcára zárni)
+        self._close_to_tray = False
+        self._cleaned = False        # a takarítás csak egyszer fusson le
+        self.setWindowIcon(app_icon())
+        self.view = self.settings.value("view", "artist")
+        if self.view not in VIEWS:
+            self.view = "artist"
+        self.current_dir: str | None = None
+        self._icon_target = None  # (lista, betöltő függvény) – a háttérben töltődő ikonok
+        self._icon_timer = QTimer(self)
+        self._icon_timer.setInterval(15)
+        self._icon_timer.timeout.connect(self._icon_tick)
+        self._grid_sizes: list[int] | None = None
+        self.queue: list[dict] = []
+        self.queue_index = -1
+        self.shuffle = self.settings.value("shuffle", False, type=bool)
+        self.repeat = self.settings.value("repeat", False, type=bool)
+        self.order: list[int] = []  # a lejátszás sorrendje (a queue indexei); kevertnél véletlen
+        self.order_pos = 0
+        self._duration = 0.0
+        self._seeking = False
+        try:
+            self.player: Player | None = Player()
+        except RuntimeError:
+            self.player = None
+
+        self._build_top_bar()
+
+        # --- három oszlop ---
+        self.right_panel = self._build_right_panel()
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(self._build_sidebar())
+        splitter.addWidget(self._build_center())
+        splitter.addWidget(self.right_panel)
+        splitter.setSizes([250, 700, 320])
+        splitter.setStretchFactor(1, 1)
+        # az állítható felosztások, és amit kilépéskor megjegyzünk
+        self.splitters = {
+            "layout/columns": splitter,
+            "layout/center": self.center_splitter,
+            "layout/right": self.right_splitter,
+        }
+        for key, sp in self.splitters.items():
+            state = self.settings.value(key)
+            if state:
+                sp.restoreState(state)
+
+        # --- alsó sávok ---
+        central = QWidget()
+        lay = QVBoxLayout(central)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(splitter, 1)
+        self.analyzer = SpectrumAnalyzer() if SpectrumAnalyzer else None
+        self.viz_source = VizSource(self.player, self.analyzer)
+        self.viz_source.on_unavailable = self._viz_unavailable
+        self.viz_canvas = WinampCanvas(self.viz_source)
+        self.viz_window = WinampWindow(self.viz_canvas, self.settings, self)
+        self.viz_canvas.dock_requested.connect(self._dock_viz)
+        self.viz_canvas.undock_requested.connect(self._undock_viz)
+        self.viz_canvas.fullscreen_requested.connect(self.viz_window.toggle_fullscreen)
+        self.viz_canvas.close_requested.connect(self._close_viz)
+        self.viz_canvas.double_clicked.connect(
+            lambda: self._undock_viz() if self.viz_canvas.docked
+            else self.viz_window.toggle_fullscreen())
+        self.visualizer = VisualizerBar(self.settings, self.viz_source)
+        self.visualizer.winamp_requested.connect(self._open_visualizer)
+        lay.addWidget(self.visualizer)
+        lay.addWidget(self._build_player_bar())
+        self.setCentralWidget(central)
+
+        if not self.analyzer:
+            self._viz_unavailable(SPECTRUM_ERROR)
+
+        if self.player:
+            p = self.player
+            p.position_changed.connect(self._on_position)
+            p.duration_changed.connect(self._on_duration)
+            p.playing_changed.connect(self._on_playing_changed)
+            p.track_ended.connect(self._on_track_ended)
+            p.failed.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
+            p.set_volume(self.vol_slider.value())
+            p.set_muted(self.muted)
+        else:
+            self.statusBar().showMessage(
+                "A lejátszás nem érhető el: hiányzik a python-mpv vagy a libmpv2 "
+                f"({MPV_ERROR})")
+
+        self._set_view(self.view, reload=False)
+        self.reload_library()
+        if self.settings.value("viz/docked", False, type=bool):
+            self._dock_viz()  # legutóbb dokkolva maradt: úgy indul
+        self._build_tray()
+
+    # ---------- felső sáv: menü + keresés ----------
+    def _build_top_bar(self) -> None:
+        menubar = QMenuBar()
+
+        file_menu = menubar.addMenu("Fájl")
+        self.add_folder_action = QAction("Mappa hozzáadása a tárhoz…", self)
+        self.add_folder_action.setShortcut(QKeySequence("Ctrl+O"))
+        self.add_folder_action.triggered.connect(self.add_folder)
+        file_menu.addAction(self.add_folder_action)
+        self.rescan_action = QAction("Könyvtár frissítése", self)
+        self.rescan_action.setShortcut(QKeySequence("F5"))
+        self.rescan_action.triggered.connect(self.rescan)
+        file_menu.addAction(self.rescan_action)
+        file_menu.addSeparator()
+        quit_action = QAction("Kilépés", self)
+        quit_action.setShortcut(QKeySequence("Ctrl+Q"))
+        quit_action.triggered.connect(self._quit)
+        file_menu.addAction(quit_action)
+
+        view_menu = menubar.addMenu("Nézet")
+        self.view_actions = {}
+        view_group = QActionGroup(self)
+        for key, label in zip(VIEWS, ("Előadó szerint", "Album szerint", "Mappa szerint")):
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setActionGroup(view_group)
+            act.triggered.connect(lambda _checked=False, k=key: self._set_view(k))
+            view_menu.addAction(act)
+            self.view_actions[key] = act
+        view_menu.addSeparator()
+        self.toggle_right = QAction("Jobb panel", self)
+        self.toggle_right.setCheckable(True)
+        self.toggle_right.setChecked(True)
+        self.toggle_right.toggled.connect(self._toggle_right_panel)
+        view_menu.addAction(self.toggle_right)
+        self.dock_action = QAction("Vizualizáció a bal oldalon", self)
+        self.dock_action.setCheckable(True)
+        self.dock_action.toggled.connect(self._viz_dock_toggled)
+        view_menu.addAction(self.dock_action)
+
+        tools_menu = menubar.addMenu("Eszközök")
+        tools_menu.addAction("Equalizer…")
+        tools_menu.addAction("Audio kimenet…")
+        tools_menu.addSeparator()
+        settings_action = QAction("Beállítások…", self)
+        settings_action.setShortcut(QKeySequence("Ctrl+,"))
+        settings_action.triggered.connect(self._open_settings)
+        tools_menu.addAction(settings_action)
+
+        search = QLineEdit()
+        self.search_edit = search
+        search.setPlaceholderText("Szűrés — előadó, album, szám, fájlnév…   (Ctrl+F)")
+        search.setMaximumWidth(420)
+        search.setClearButtonEnabled(True)
+        # gépelés közben kis késleltetéssel szűr, hogy ne minden betűre számoljon
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(200)
+        self._search_timer.timeout.connect(self._apply_filter)
+        search.textChanged.connect(lambda _t: self._search_timer.start())
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
+        QShortcut(QKeySequence("Escape"), search, activated=search.clear)
+
+        bar = QWidget()
+        bar.setObjectName("topbar")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(6, 3, 6, 3)
+        row.addWidget(menubar)
+        row.addStretch(1)
+        row.addWidget(search, 3)
+        row.addStretch(1)
+        # a menüsor ugyanolyan széles helyet foglaljon, hogy a kereső középen legyen
+        spacer = QWidget()
+        spacer.setFixedWidth(180)
+        row.addWidget(spacer)
+        self.setMenuWidget(bar)
+
+    # ---------- bal oldal ----------
+    def _build_sidebar(self) -> QWidget:
+        box = QFrame()
+        box.setObjectName("sidebar")
+        box.setMinimumWidth(200)
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        switch = QHBoxLayout()
+        switch.setContentsMargins(10, 10, 10, 8)
+        switch.setSpacing(4)
+        group = QButtonGroup(self)
+        group.setExclusive(True)
+        self.view_buttons = {}
+        for key, name in zip(VIEWS, ("Előadó", "Album", "Mappa")):
+            b = QPushButton(name)
+            b.setCheckable(True)
+            b.clicked.connect(lambda _c=False, k=key: self._set_view(k))
+            group.addButton(b)
+            switch.addWidget(b)
+            self.view_buttons[key] = b
+        lay.addLayout(switch)
+        lay.addWidget(separator())
+
+        # a három nézet három külön lista, ugyanazon a helyen
+        self.artist_list = QListWidget()
+        self.artist_list.currentItemChanged.connect(self._artist_selected)
+        self.album_list = QListWidget()
+        self.album_list.currentItemChanged.connect(self._album_list_selected)
+        for lst in (self.artist_list, self.album_list):
+            lst.setIconSize(QSize(LIST_ICON, LIST_ICON))
+            lst.verticalScrollBar().valueChanged.connect(self._icons_scrolled)
+        self.folder_tree = QTreeWidget()
+        self.folder_tree.setColumnCount(2)
+        self.folder_tree.setHeaderHidden(True)
+        self.folder_tree.setIndentation(16)
+        self.folder_tree.header().setStretchLastSection(False)
+        self.folder_tree.header().setSectionResizeMode(0, self.folder_tree.header().ResizeMode.Stretch)
+        self.folder_tree.header().setSectionResizeMode(1, self.folder_tree.header().ResizeMode.ResizeToContents)
+        self.folder_tree.currentItemChanged.connect(self._folder_selected)
+        self.side_stack = QStackedWidget()
+        for w in (self.artist_list, self.album_list, self.folder_tree):
+            self.side_stack.addWidget(w)
+
+        # a lista alatt dokkolható vizualizáció-panel, húzható elválasztóval
+        self.viz_dock = QFrame()
+        self.viz_dock.setObjectName("vizDock")
+        dock_lay = QVBoxLayout(self.viz_dock)
+        dock_lay.setContentsMargins(0, 0, 0, 0)
+        dock_lay.setSpacing(0)
+        head = QWidget()
+        head.setFixedHeight(28)
+        hrow = QHBoxLayout(head)
+        hrow.setContentsMargins(10, 0, 2, 0)
+        title = QLabel("VIZUALIZÁCIÓ")
+        title.setObjectName("sectionTitle")
+        hrow.addWidget(title)
+        hrow.addStretch(1)
+        for text, tip, slot in (("↗", "Kiemelés külön ablakba", lambda: self._undock_viz()),
+                                ("✕", "Bezárás", lambda: self._close_viz_dock())):
+            btn = QPushButton(text)
+            btn.setObjectName("flat")
+            btn.setToolTip(tip)
+            btn.clicked.connect(slot)
+            hrow.addWidget(btn)
+        dock_lay.addWidget(head)
+        dock_lay.addWidget(separator())
+        self.viz_dock_body = QVBoxLayout()
+        self.viz_dock_body.setContentsMargins(0, 0, 0, 0)
+        dock_lay.addLayout(self.viz_dock_body, 1)
+        self.viz_dock.hide()
+        self.viz_dock_height = self.settings.value("viz/dock_height", 190, type=int)
+
+        self.sidebar_splitter = QSplitter(Qt.Vertical)
+        self.sidebar_splitter.setChildrenCollapsible(False)
+        self.sidebar_splitter.addWidget(self.side_stack)
+        self.sidebar_splitter.addWidget(self.viz_dock)
+        self.sidebar_splitter.setStretchFactor(0, 1)
+        lay.addWidget(self.sidebar_splitter, 1)
+
+        lay.addWidget(separator())
+        self.sidebar_footer = QLabel()
+        self.sidebar_footer.setObjectName("dim")
+        self.sidebar_footer.setFixedHeight(28)
+        lay.addWidget(self.sidebar_footer)
+        return box
+
+    # ---------- közép ----------
+    def _build_center(self) -> QWidget:
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(24, 14, 24, 10)
+        self.center_title = QLabel()
+        self.center_title.setObjectName("title")
+        self.center_sub = QLabel()
+        self.center_sub.setObjectName("dim")
+        head.setSpacing(12)
+        self.artist_pic = QLabel()
+        self.artist_pic.setFixedSize(64, 64)
+        self.artist_pic.hide()
+        head.addWidget(self.artist_pic)
+        head.addWidget(self.center_title)
+        head.addWidget(self.center_sub, 0, Qt.AlignBottom)
+        self.center_head = head
+        head.addStretch(1)
+        lay.addLayout(head)
+        lay.addWidget(separator())
+
+        # albumrács
+        self.album_grid = QListWidget()
+        grid = self.album_grid
+        grid.setViewMode(QListWidget.IconMode)
+        grid.setResizeMode(QListWidget.Adjust)
+        grid.setMovement(QListWidget.Static)
+        grid.setIconSize(QSize(148, 148))
+        grid.setGridSize(QSize(172, 200))
+        grid.setSpacing(6)
+        grid.setWordWrap(True)
+        grid.currentItemChanged.connect(self._album_selected)
+        grid.itemDoubleClicked.connect(lambda _it: self._play_from_album(0))
+
+        # „kinyitott” album: számlista
+        opened = QFrame()
+        opened.setObjectName("opened")
+        orow = QHBoxLayout(opened)
+        orow.setContentsMargins(24, 14, 24, 14)
+        orow.setSpacing(18)
+        self.open_cover = QLabel()
+        self.open_cover.setFixedSize(120, 120)
+        orow.addWidget(self.open_cover, 0, Qt.AlignTop)
+
+        info = QVBoxLayout()
+        self.open_title = QLabel()
+        self.open_title.setStyleSheet("font-size: 17px; font-weight: 600;")
+        self.open_meta = QLabel()
+        self.open_meta.setObjectName("dim")
+        info.addWidget(self.open_title)
+        # formátumcímke: az album címe alatt, az összidő (meta) fölött
+        self.format_badge = QLabel()
+        self.format_badge.hide()
+        badge_row = QHBoxLayout()
+        badge_row.setContentsMargins(0, 2, 0, 2)
+        badge_row.addWidget(self.format_badge)
+        badge_row.addStretch(1)
+        info.addLayout(badge_row)
+        info.addWidget(self.open_meta)
+        self.track_list = QListWidget()
+        self.track_list.itemDoubleClicked.connect(
+            lambda _it: self._play_from_album(self.track_list.currentRow()))
+        info.addWidget(self.track_list, 1)
+        orow.addLayout(info, 1)
+
+        # a két rész között húzható a vízszintes vonal
+        self.center_splitter = QSplitter(Qt.Vertical)
+        self.center_splitter.setChildrenCollapsible(False)
+        self.center_splitter.addWidget(grid)
+        self.center_splitter.addWidget(opened)
+        self.center_splitter.setSizes([300, 200])
+        self.center_splitter.setStretchFactor(0, 1)
+        lay.addWidget(self.center_splitter, 1)
+        return box
+
+    # ---------- zenetár ----------
+    def add_folder(self) -> None:
+        """Mappa-tallózó ablak: kiválasztott mappa felvétele és beolvasása."""
+        if self.worker:
+            return
+        start = str(Path.home() / "Zenék") if (Path.home() / "Zenék").is_dir() else str(Path.home())
+        path = QFileDialog.getExistingDirectory(self, "Zenemappa kiválasztása", start)
+        if not path:
+            return
+        folder_id, state = self.library.add_folder(path)
+        if state == "exists":
+            self.statusBar().showMessage("Ez a mappa (vagy egy fölötte lévő) már a tárban van.", 6000)
+            return
+        self._start_scan([folder_id])
+
+    def rescan(self) -> None:
+        """Az összes felvett mappa újraolvasása (csak a változásokat)."""
+        if self.worker:
+            return
+        if not self.library.folders():
+            self.statusBar().showMessage("Még nincs mappa a tárban – Fájl → Mappa hozzáadása.", 6000)
+            return
+        self._start_scan(None)
+
+    def _start_scan(self, folder_ids: list[int] | None) -> None:
+        self.add_folder_action.setEnabled(False)
+        self.rescan_action.setEnabled(False)
+        self.worker = ScanWorker(folder_ids)
+        self.worker.folder_started.connect(lambda p: self.statusBar().showMessage(f"Beolvasás: {p}"))
+        self.worker.progress.connect(
+            lambda done, total, _f: self.statusBar().showMessage(f"Beolvasás… {done} / {total} fájl")
+        )
+        self.worker.finished_scan.connect(self._scan_finished)
+        self.worker.start()
+
+    def _scan_finished(self, stats) -> None:
+        self.worker.wait()
+        self.worker = None
+        self.add_folder_action.setEnabled(True)
+        self.rescan_action.setEnabled(True)
+        forget_covers()
+        _cover_cache.clear()
+        self.reload_library()
+        msg = f"Kész: {stats.new_or_changed} új/módosított szám"
+        if stats.removed:
+            msg += f", {stats.removed} eltűnt"
+        if stats.unreadable:
+            msg += f", {stats.unreadable} fájl címkéje nem olvasható"
+        self.statusBar().showMessage(msg, 10000)
+
+    # ---------- nézetváltás ----------
+    def _set_view(self, view: str, reload: bool = True) -> None:
+        self.view = view
+        self.settings.setValue("view", view)
+        self.view_buttons[view].setChecked(True)
+        self.view_actions[view].setChecked(True)
+        self.side_stack.setCurrentIndex(VIEWS.index(view))
+        # albumrács csak az Előadó nézetben van; a másik kettőben a megnyitott album tölti ki a közepet
+        self._show_grid(view == "artist")
+        self.artist_pic.setVisible(False)
+        if reload:
+            self.reload_library()
+
+    def _show_grid(self, show: bool) -> None:
+        if show == (not self.album_grid.isHidden()):
+            return
+        if show:
+            self.album_grid.show()
+            if self._grid_sizes:
+                self.center_splitter.setSizes(self._grid_sizes)
+        else:
+            self._grid_sizes = self.center_splitter.sizes()
+            self.album_grid.hide()
+
+    # ---------- ikonok a bal oldali listákban (háttérben, fokozatosan) ----------
+    def _artist_image_path(self, artist: str) -> str | None:
+        roots = [path for _id, path in self.library.folders()]
+        return find_artist_cover(self.library.artist_dirs(artist), roots)
+
+    def _artist_icon(self, item) -> QIcon:
+        name = item.data(ICON_KEY)
+        path = self._artist_image_path(name)
+        pm = _load_square(path, LIST_ICON) if path else None
+        return QIcon(pm or letter_tile(name, LIST_ICON))
+
+    def _album_icon(self, item) -> QIcon:
+        album, sample = item.data(ICON_KEY)
+        return QIcon(cover_for(album, LIST_ICON, sample))
+
+    def _start_icon_loading(self, lst, loader) -> None:
+        self._icon_target = (lst, loader)
+        self._icon_timer.start()
+
+    def _icons_scrolled(self, _value: int) -> None:
+        if self._icon_target and not self._icon_timer.isActive():
+            self._icon_timer.start()  # a most látszó sorokat töltse be először
+
+    def _icon_tick(self) -> None:
+        """Egy lépésben néhány ikont tölt be, a látható sorokkal kezdve."""
+        if not self._icon_target:
+            self._icon_timer.stop()
+            return
+        lst, loader = self._icon_target
+        n = lst.count()
+        first = max(lst.indexAt(QPoint(4, 4)).row(), 0)
+        done = 0
+        for k in range(n):
+            item = lst.item((first + k) % n)
+            if item.data(ICON_LOADED):
+                continue
+            item.setIcon(loader(item))
+            item.setData(ICON_LOADED, True)
+            done += 1
+            if done >= 6:
+                return
+        self._icon_timer.stop()  # minden ikon megvan
+
+    def _clear_center(self) -> None:
+        self.format_badge.hide()
+        self.album_grid.clear()
+        self.track_list.clear()
+        self.open_cover.clear()
+        self.open_title.clear()
+        self.open_meta.clear()
+
+    def reload_library(self) -> None:
+        """A bal lista és a számlálók újratöltése az adatbázisból (az aktuális nézetben)."""
+        artists, albums, tracks = self.library.totals(self.query)
+        all_tracks = self.library.totals()[2] if self.query else tracks
+        note = "  (szűrve)" if self.query else ""
+        self.sidebar_footer.setText(
+            f"  {artists} előadó  ·  {albums} album  ·  {tracks} szám{note}")
+
+        if not tracks:
+            for w in (self.artist_list, self.album_list, self.folder_tree):
+                w.blockSignals(True)
+                w.clear()
+                w.blockSignals(False)
+            self.current_artist = None
+            self._clear_center()
+            if all_tracks:
+                self.center_title.setText("Nincs találat")
+                self.center_sub.setText(f"Nincs a(z) „{self.query.strip()}” szűrésnek megfelelő szám")
+            else:
+                self.center_title.setText("Üres a zenetár")
+                self.center_sub.setText("Fájl → Mappa hozzáadása a tárhoz…")
+            return
+        {"artist": self._reload_artists, "album": self._reload_albums,
+         "folder": self._reload_folders}[self.view]()
+
+    def _reload_artists(self) -> None:
+        keep = self.current_artist
+        self.artist_list.blockSignals(True)
+        self.artist_list.clear()
+        for name, n_albums in self.library.artists(self.query):
+            item = QListWidgetItem(QIcon(letter_tile(name, LIST_ICON)), name)
+            item.setData(Qt.UserRole, name)
+            item.setData(ICON_KEY, name)
+            item.setToolTip(f"{n_albums} album")
+            self.artist_list.addItem(item)
+        self.artist_list.blockSignals(False)
+        self._start_icon_loading(self.artist_list, self._artist_icon)
+        row = 0
+        for i in range(self.artist_list.count()):
+            if self.artist_list.item(i).data(Qt.UserRole) == keep:
+                row = i
+                break
+        self.artist_list.setCurrentRow(row)
+        self._artist_selected(self.artist_list.currentItem(), None)
+
+    def _reload_albums(self) -> None:
+        keep = (self.current_artist, self.open_title.text())
+        self.album_list.blockSignals(True)
+        self.album_list.clear()
+        for album, artist, year, n, _dur, sample in self.library.all_albums(self.query):
+            item = QListWidgetItem(QIcon(letter_tile(album, LIST_ICON)), f"{album}\n{artist}")
+            item.setData(Qt.UserRole, (artist, album, year))
+            item.setData(ICON_KEY, (album, sample))
+            item.setToolTip(f"{n} szám")
+            self.album_list.addItem(item)
+        self.album_list.blockSignals(False)
+        self._start_icon_loading(self.album_list, self._album_icon)
+        row = 0
+        for i in range(self.album_list.count()):
+            artist, album, _y = self.album_list.item(i).data(Qt.UserRole)
+            if (artist, album) == keep:
+                row = i
+                break
+        self.album_list.setCurrentRow(row)
+        self._album_list_selected(self.album_list.currentItem(), None)
+
+    def _reload_folders(self) -> None:
+        self.folder_tree.blockSignals(True)
+        self.folder_tree.clear()
+        roots = [path for _id, path in self.library.folders()]
+        chosen = fill_tree(self.folder_tree, roots, self.library.folder_rows(self.query),
+                           expand_all=bool(self.query), keep_dir=self.current_dir)
+        self.folder_tree.blockSignals(False)
+        if chosen:
+            self.folder_tree.setCurrentItem(chosen)
+            self._folder_selected(chosen, None)
+
+    def _artist_selected(self, item, _previous) -> None:
+        if item is None:
+            return
+        artist = item.data(Qt.UserRole)
+        # ugyanannál az előadónál megtartjuk a kiválasztott albumot (pl. szűrés közben)
+        keep_album = None
+        if artist == self.current_artist and self.album_grid.currentItem():
+            keep_album = self.album_grid.currentItem().data(Qt.UserRole)
+        self.current_artist = artist
+        albums = self.library.albums(artist, self.query)
+        years = [a[1] for a in albums if a[1]]
+        span = ""
+        if years:
+            span = f" · {min(years)}" if min(years) == max(years) else f" · {min(years)}–{max(years)}"
+        self.center_title.setText(artist)
+        self.center_sub.setText(f"{len(albums)} album{span}")
+        pic = self._artist_image_path(artist)
+        pm = _load_square(pic, 64) if pic else None
+        if pm:
+            self.artist_pic.setPixmap(pm)
+        self.artist_pic.setVisible(pm is not None)
+        # képpel a címsor magasabb: az alcím a cím mellett középen ül, nem lent
+        self.center_head.setAlignment(
+            self.center_sub, Qt.AlignVCenter if pm else Qt.AlignBottom)
+
+        self.album_grid.blockSignals(True)
+        self.album_grid.clear()
+        for name, year, n, _dur, sample in albums:
+            it = QListWidgetItem(QIcon(cover_for(name, 148, sample)), f"{name}\n{year or ''}")
+            it.setTextAlignment(Qt.AlignHCenter)
+            it.setData(Qt.UserRole, name)
+            it.setToolTip(f"{n} szám")
+            self.album_grid.addItem(it)
+        self.album_grid.blockSignals(False)
+        if albums:
+            row = next((i for i, a in enumerate(albums) if a[0] == keep_album), 0)
+            self.album_grid.setCurrentRow(row)
+            self._album_selected(self.album_grid.currentItem(), None)
+
+    def _album_selected(self, item, _previous) -> None:
+        """Albumrács: az előadó egyik albuma."""
+        if item is None or self.current_artist is None:
+            return
+        self._show_album(self.current_artist, item.data(Qt.UserRole))
+
+    def _album_list_selected(self, item, _previous) -> None:
+        """Album nézet: a bal oldali albumlista egy eleme."""
+        if item is None:
+            return
+        artist, album, year = item.data(Qt.UserRole)
+        self.current_artist = artist
+        self.center_title.setText(album)
+        self.center_sub.setText(f"{artist}{f' · {year}' if year else ''}")
+        self._show_album(artist, album)
+
+    def _show_album(self, artist: str, album: str) -> None:
+        tracks = self.library.tracks(artist, album, self.query)
+        total = sum(t[3] for t in tracks)
+        rows = []
+        for n, (no, title, track_artist, dur, path) in enumerate(tracks, 1):
+            rows.append((f"{no or n:02d}    {title}    —    {fmt_time(dur)}", path,
+                         {"path": path, "title": title, "artist": track_artist,
+                          "album": album, "duration": dur}))
+        self._show_rows(album, f"{artist} · {len(tracks)} szám · {fmt_time(total)}", rows)
+
+    def _folder_selected(self, item, _previous) -> None:
+        """Mappa nézet: egy mappa fájljai."""
+        if item is None:
+            return
+        directory = item.data(0, Qt.UserRole)
+        self.current_dir = directory
+        files, recursive = self.library.dir_tracks(directory, self.query)
+        rows, total = [], 0.0
+        for n, (no, title, artist, dur, path, fmt) in enumerate(files, 1):
+            name = os.path.relpath(path, directory)
+            total += dur
+            rows.append((f"{n:02d}    {name}    {fmt}    {fmt_time(dur)}", path,
+                         {"path": path, "title": title, "artist": artist,
+                          "album": os.path.basename(os.path.dirname(path)), "duration": dur}))
+        name = os.path.basename(directory) or directory
+        self.center_title.setText(name)
+        self.center_sub.setText(directory)
+        extra = " · almappákkal együtt" if recursive else ""
+        self._show_rows(name, f"{len(files)} fájl · {fmt_time(total)}{extra}", rows)
+
+    def _set_format_badge(self, paths: list[str]) -> None:
+        """Neon címke a számok formátumáról: egy formátumnál annak neve, többnél „Többféle formátum”."""
+        self._badge_paths = paths
+        formats = sorted({os.path.splitext(p)[1].lstrip(".").upper() or "?" for p in paths})
+        if not formats:
+            self.format_badge.hide()
+            return
+        if len(formats) == 1:
+            text, color = formats[0], style.FORMAT_COLORS.get(formats[0], style.FORMAT_OTHER)
+            tip = ""
+        else:
+            text, color, tip = "Többféle formátum", style.FORMAT_MIXED, ", ".join(formats)
+        c = QColor(color)
+        self.format_badge.setText(text)
+        self.format_badge.setToolTip(tip)
+        self.format_badge.setStyleSheet(
+            f"QLabel {{ color: {color}; background: rgba({c.red()}, {c.green()}, {c.blue()}, 28);"
+            f" border: 1px solid {color}; border-radius: 4px; padding: 1px 8px;"
+            f" font-size: 11px; font-weight: 700; letter-spacing: 1px; }}")
+        glow = QGraphicsDropShadowEffect(self.format_badge)  # a „neon” fénylés
+        glow.setColor(QColor(c.red(), c.green(), c.blue(), style.GLOW_ALPHA))
+        glow.setBlurRadius(14)
+        glow.setOffset(0, 0)
+        self.format_badge.setGraphicsEffect(glow)
+        self.format_badge.show()
+
+    def _show_rows(self, title: str, meta: str, rows: list[tuple[str, str, dict]]) -> None:
+        """A közepén lévő megnyitott panel: borító, cím, és a lejátszható sorok."""
+        self._set_format_badge([path for _text, path, _data in rows])
+        sample = rows[0][1] if rows else None
+        self.open_cover.setPixmap(cover_for(title, 120, sample))
+        self.open_title.setText(title)
+        self.open_meta.setText(meta)
+        self.track_list.clear()
+        for text, path, data in rows:
+            row = QListWidgetItem(text)
+            row.setToolTip(path)
+            row.setData(Qt.UserRole, data)
+            self.track_list.addItem(row)
+
+    def _focus_search(self) -> None:
+        self.search_edit.setFocus()
+        self.search_edit.selectAll()
+
+    def _apply_filter(self) -> None:
+        self.query = self.search_edit.text().strip()
+        self.reload_library()
+
+    # ---------- felosztások mentése ----------
+    def _save_layout(self) -> None:
+        for key, sp in self.splitters.items():
+            # rejtett jobb panelnél az oszlopok mérete torz lenne: azt nem írjuk felül
+            if key == "layout/columns" and self.right_panel.isHidden():
+                continue
+            # rejtett albumrácsnál (Album/Mappa nézet) a közép felosztása nem értelmezhető
+            if key == "layout/center" and self.album_grid.isHidden():
+                continue
+            self.settings.setValue(key, sp.saveState())
+
+    def _toggle_right_panel(self, on: bool) -> None:
+        if not on:
+            self._save_layout()  # elrejtés előtt, amíg a méretek még épek
+        self.right_panel.setVisible(on)
+
+    # ---------- tálcaikon, beállítások, kilépés ----------
+    def _migrate_settings(self) -> None:
+        """Régi hibás kulcsnevek átemelése. A „general/…” kulcsokat a Qt a fájlba `[%General]`
+        néven írta, de „General/…” (nagy G) néven olvasta vissza, így sosem találta meg őket."""
+        for key in ("tray_icon", "close_to_tray", "tray_hint_shown"):
+            old = f"General/{key}"
+            if self.settings.contains(old):
+                if not self.settings.contains(f"options/{key}"):
+                    self.settings.setValue(f"options/{key}", self.settings.value(old))
+                self.settings.remove(old)
+
+    def _build_tray(self) -> None:
+        self.tray = QSystemTrayIcon(app_icon(), self)
+        self.tray.setToolTip("Vinyl")
+        self.tray_menu = QMenu()  # a QSystemTrayIcon nem birtokolja: tartanunk kell
+        self.tray_menu.addAction("Megnyitás / elrejtés").triggered.connect(self._toggle_window)
+        self.tray_menu.addSeparator()
+        self.tray_menu.addAction("Lejátszás / szünet").triggered.connect(self.toggle_play)
+        self.tray_menu.addAction("Előző").triggered.connect(self.previous_track)
+        self.tray_menu.addAction("Következő").triggered.connect(self.next_track)
+        self.tray_menu.addSeparator()
+        self.tray_menu.addAction("Kilépés").triggered.connect(self._quit)
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self._tray_activated)
+        self.apply_general_settings()
+
+    def apply_general_settings(self) -> None:
+        """Az Általános fül beállításainak életbe léptetése."""
+        available = QSystemTrayIcon.isSystemTrayAvailable()
+        show = available and self.settings.value("options/tray_icon", False, type=bool)
+        self.tray.setVisible(show)
+        # tálcaikon nélkül a bezárás a tálcára kizárná magát az ablakból: csak akkor él, ha látszik az ikon
+        self._close_to_tray = show and self.settings.value("options/close_to_tray", False, type=bool)
+
+    def _open_settings(self) -> None:
+        dialog = SettingsDialog(self.settings, QSystemTrayIcon.isSystemTrayAvailable(), self)
+        if dialog.exec():
+            self.apply_general_settings()
+            theme = self.settings.value("appearance/theme", "dark")
+            if theme != style.THEME:
+                self.change_theme(theme)
+
+    def change_theme(self, theme: str) -> None:
+        """Téma váltása futás közben: stíluslap, paletta, és ami a színeket előre kiszámolva tárolja."""
+        style.apply_theme(theme)
+        app = QApplication.instance()
+        app.setPalette(style.make_palette())
+        app.setStyleSheet(style.STYLESHEET)
+        _tile_cache.clear()                    # a betűcsempék a régi színekkel készültek
+        self._set_format_badge(self._badge_paths)  # a címke színe is témafüggő
+        self.reload_library()                  # a listák ikonjai újra készülnek
+        self.visualizer.update()
+
+    def _notification_cover(self, t: dict) -> str:
+        """Az értesítéshez a borító képfájlként (a gyorsítótár-mappában, a legutóbbi 20 marad)."""
+        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "vinyl"
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+            key = zlib.crc32((t["album"] + os.path.dirname(t["path"])).encode())
+            file = cache / f"cover-{key:08x}.png"
+            if not file.exists():
+                cover_for(t["album"], 128, t["path"]).save(str(file), "PNG")
+            old = sorted(cache.glob("cover-*.png"), key=lambda f: f.stat().st_mtime)[:-20]
+            for f in old:
+                f.unlink(missing_ok=True)
+            return str(file)
+        except OSError:
+            return ""
+
+    def _notify_track(self, t: dict) -> None:
+        """Új számnál értesítés, ha a program egyik ablaka sem az előtérben (pl. minimalizálva
+        van): ilyenkor a felhasználó nem látja a számváltást."""
+        if not self.settings.value("options/notify_track", True, type=bool):
+            return
+        if QApplication.activeWindow() is not None:
+            return
+        title, body = t["title"], f"{t['artist']} — {t['album']}"
+        if self.notifier.notify(title, body, self._notification_cover(t)):
+            return
+        if self.tray is not None and self.tray.isVisible():  # nincs notify-send: a tálca üzenete
+            self.tray.showMessage(title, body, QIcon(cover_for(t["album"], 64, t["path"])), 4000)
+
+    def _toggle_window(self) -> None:
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+    def _tray_activated(self, reason) -> None:
+        if reason == QSystemTrayIcon.Trigger:          # bal kattintás
+            self._toggle_window()
+        elif reason == QSystemTrayIcon.MiddleClick:    # középső: lejátszás / szünet
+            self.toggle_play()
+
+    def _hide_to_tray(self) -> None:
+        self.hide()
+        if not self.settings.value("options/tray_hint_shown", False, type=bool):
+            self.settings.setValue("options/tray_hint_shown", True)
+            self.tray.showMessage("Vinyl", "A program a tálcán fut tovább. "
+                                  "Kilépés: jobb kattintás a tálcaikonon.",
+                                  QSystemTrayIcon.Information, 5000)
+
+    def _quit(self) -> None:
+        """Valódi kilépés (a tálcára zárás megkerülésével)."""
+        self._quitting = True
+        self.close()
+        QApplication.quit()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        # az ablak bezárása a tálcára küldi, kivéve valódi kilépéskor és munkamenet-lezáráskor
+        if (self._close_to_tray and not self._quitting and self.tray.isVisible()
+                and not QGuiApplication.instance().isSavingSession()):
+            event.ignore()
+            self._hide_to_tray()
+            return
+        if self._cleaned:
+            super().closeEvent(event)
+            return
+        self._cleaned = True
+        self.tray.hide()  # ne maradjon szellemikon a tálcán
+        if self.worker:
+            self.worker.stop()
+            self.worker.wait()
+        # bezáráskor a listák már ne kérdezzenek az (épp lezárt) adatbázisból
+        self._icon_timer.stop()
+        for w in (self.artist_list, self.album_list, self.folder_tree, self.album_grid):
+            w.blockSignals(True)
+        self._remember_dock_height()
+        self.viz_window.close()  # bezáráskor elmenti a méretét is
+        self.viz_canvas.stop()
+        self.visualizer.stop()  # a lejátszó leállítása előtt: ne kérdezzen rá még egyszer
+        self._save_layout()
+        self.settings.sync()
+        if self.analyzer:
+            self.analyzer.shutdown()
+        if self.player:
+            self.player.shutdown()
+        self.library.close()
+        super().closeEvent(event)
+
+    # ---------- jobb panel ----------
+    def _build_right_panel(self) -> QWidget:
+        box = QFrame()
+        box.setObjectName("rightPanel")
+        box.setMinimumWidth(240)
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        top = QWidget()
+        tlay = QVBoxLayout(top)
+        tlay.setContentsMargins(0, 0, 0, 0)
+        tlay.setSpacing(0)
+        lbl = QLabel("  LEJÁTSZÁSI LISTA")
+        lbl.setObjectName("sectionTitle")
+        lbl.setFixedHeight(32)
+        tlay.addWidget(lbl)
+        tlay.addWidget(separator())
+        self.playlist_list = QListWidget()
+        self.playlist_list.itemDoubleClicked.connect(
+            lambda _it: self._play_index(self.playlist_list.currentRow()))
+        tlay.addWidget(self.playlist_list, 1)
+
+        bottom = QWidget()
+        blay = QVBoxLayout(bottom)
+        blay.setContentsMargins(0, 0, 0, 0)
+        blay.setSpacing(0)
+        blay.addWidget(separator())
+        lbl2 = QLabel("  INFÓ AZ INTERNETRŐL")
+        lbl2.setObjectName("sectionTitle")
+        lbl2.setFixedHeight(32)
+        blay.addWidget(lbl2)
+        blay.addWidget(separator())
+
+        info = QWidget()
+        ilay = QVBoxLayout(info)
+        ilay.setContentsMargins(14, 12, 14, 12)
+        self.info_cover = QLabel()
+        self.info_cover.setPixmap(cover_pixmap(*COVER_COLORS[1], 150))
+        self.info_cover.setFixedSize(150, 150)
+        ilay.addWidget(self.info_cover, 0, Qt.AlignHCenter)
+        text = QLabel("Itt lesz majd az előadóról és az albumról szóló, "
+                      "internetről letöltött leírás.")
+        text.setObjectName("dim")
+        text.setWordWrap(True)
+        ilay.addWidget(text)
+        ilay.addStretch(1)
+        blay.addWidget(info, 1)
+
+        self.right_splitter = QSplitter(Qt.Vertical)
+        self.right_splitter.setChildrenCollapsible(False)
+        self.right_splitter.addWidget(top)
+        self.right_splitter.addWidget(bottom)
+        self.right_splitter.setSizes([300, 200])
+        lay.addWidget(self.right_splitter, 1)
+        return box
+
+    # ---------- lejátszósáv ----------
+    def _build_player_bar(self) -> QWidget:
+        bar = QFrame()
+        bar.setObjectName("playerBar")
+        bar.setFixedHeight(76)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(18, 0, 18, 0)
+        row.setSpacing(18)
+
+        # most szól
+        np = QHBoxLayout()
+        self.np_cover = QLabel()
+        self.np_cover.setFixedSize(46, 46)
+        np.addWidget(self.np_cover)
+        txt = QVBoxLayout()
+        txt.setSpacing(0)
+        self.np_title = QLabel("Nincs lejátszás")
+        self.np_title.setStyleSheet("font-weight: 600;")
+        self.np_artist = QLabel("")
+        self.np_artist.setObjectName("dim")
+        txt.addStretch(1)
+        txt.addWidget(self.np_title)
+        txt.addWidget(self.np_artist)
+        txt.addStretch(1)
+        np.addLayout(txt)
+        npw = QWidget()
+        npw.setFixedWidth(240)
+        npw.setLayout(np)
+        row.addWidget(npw)
+
+        # gombok + haladássáv
+        mid = QVBoxLayout()
+        mid.setSpacing(4)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        for sym, name in (("⇄", "Kevert"), ("⏮", "Előző"), ("▶", "Lejátszás"),
+                          ("⏭", "Következő"), ("⟳", "Ismétlés")):
+            b = QPushButton(sym)
+            b.setToolTip(name)
+            b.setObjectName("play" if name == "Lejátszás" else "flat")
+            btns.addWidget(b)
+            if name == "Kevert":
+                b.setToolTip("Kevert lejátszás")
+                b.setCheckable(True)
+                b.setChecked(self.shuffle)
+                b.toggled.connect(self._set_shuffle)
+                self.shuffle_btn = b
+            elif name == "Ismétlés":
+                b.setToolTip("Lejátszási lista ismétlése")
+                b.setCheckable(True)
+                b.setChecked(self.repeat)
+                b.toggled.connect(self._set_repeat)
+                self.repeat_btn = b
+            elif name == "Előző":
+                b.clicked.connect(self.previous_track)
+            elif name == "Lejátszás":
+                self.play_btn = b
+                b.clicked.connect(self.toggle_play)
+            elif name == "Következő":
+                b.clicked.connect(self.next_track)
+        btns.addStretch(1)
+        mid.addLayout(btns)
+
+        scrub = QHBoxLayout()
+        self.time_left = QLabel("0:00")
+        self.time_left.setObjectName("dim")
+        self.time_right = QLabel("0:00")
+        self.time_right.setObjectName("dim")
+        self.seek_slider = ClickSlider(Qt.Horizontal)
+        self.seek_slider.setRange(0, 1000)
+        self.seek_slider.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
+        self.seek_slider.sliderReleased.connect(self._seek_released)
+        scrub.addWidget(self.time_left)
+        scrub.addWidget(self.seek_slider, 1)
+        scrub.addWidget(self.time_right)
+        mid.addLayout(scrub)
+        row.addLayout(mid, 1)
+
+        # hangerő + némítás
+        vol = QHBoxLayout()
+        self.mute_btn = QPushButton()
+        self.mute_btn.setObjectName("flat")
+        self.mute_btn.clicked.connect(lambda: self.set_muted(not self.muted))
+        vol.addWidget(self.mute_btn)
+        self.vol_slider = ClickSlider(Qt.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(self.settings.value("volume", 65, type=int))
+        self.vol_slider.setFixedWidth(90)
+        self.vol_slider.valueChanged.connect(self._volume_changed)
+        vol.addWidget(self.vol_slider)
+        volw = QWidget()
+        volw.setFixedWidth(150)
+        volw.setLayout(vol)
+        row.addWidget(volw)
+        self._update_mute_button()
+        return bar
+
+    # ---------- hangerő ----------
+    def _volume_changed(self, value: int) -> None:
+        self.settings.setValue("volume", value)
+        if self.player:
+            self.player.set_volume(value)
+        if self.muted:  # hangerőt állítani = visszahangosítás
+            self.set_muted(False)
+
+    def set_muted(self, muted: bool) -> None:
+        self.muted = muted
+        self.settings.setValue("muted", muted)
+        if self.player:
+            self.player.set_muted(muted)
+        self._update_mute_button()
+
+    def _update_mute_button(self) -> None:
+        self.mute_btn.setText("🔇" if self.muted else "🔊")
+        self.mute_btn.setToolTip("Némítás feloldása" if self.muted else "Némítás")
+
+    # ---------- lejátszás ----------
+    def play_tracks(self, tracks: list[dict], start: int) -> None:
+        """A megadott számok lesznek a lejátszási lista, és a start-adiknál indul."""
+        if not tracks:
+            return
+        self.queue = list(tracks)
+        self.playlist_list.clear()
+        for n, t in enumerate(self.queue, 1):
+            self.playlist_list.addItem(f"{n:02d}   {t['title']}")
+        self._play_index(start)
+
+    # ---------- sorrend: kevert / ismétlés ----------
+    def _rebuild_order(self, current: int) -> None:
+        """A lejátszási sorrend újragyártása úgy, hogy a `current` szám az aktuális.
+        Kevertnél ez az első, utána jön a többi véletlen sorrendben (mindegyik egyszer)."""
+        n = len(self.queue)
+        if not n:
+            self.order, self.order_pos = [], 0
+            return
+        current = min(max(current, 0), n - 1)
+        if self.shuffle:
+            rest = [i for i in range(n) if i != current]
+            random.shuffle(rest)
+            self.order, self.order_pos = [current, *rest], 0
+        else:
+            self.order, self.order_pos = list(range(n)), current
+
+    def _set_shuffle(self, on: bool) -> None:
+        self.shuffle = on
+        self.settings.setValue("shuffle", on)
+        if self.queue:  # a most szóló szám marad, a hátralévők sorrendje változik
+            self._rebuild_order(self.queue_index)
+
+    def _set_repeat(self, on: bool) -> None:
+        self.repeat = on
+        self.settings.setValue("repeat", on)
+
+    def _step(self, step: int) -> bool:
+        """Lépés a sorrendben (+1 következő, -1 előző). Hamis, ha nincs hová lépni."""
+        n = len(self.order)
+        if not n:
+            return False
+        pos = self.order_pos + step
+        if not 0 <= pos < n:
+            if not self.repeat:
+                return False
+            if step > 0:  # a lista végén elölről
+                if self.shuffle:
+                    self._reshuffle(avoid_first=self.order[self.order_pos])
+                pos = 0
+            else:
+                pos = n - 1
+        self.order_pos = pos
+        self._play_index(self.order[pos], rebuild=False)
+        return True
+
+    def _reshuffle(self, avoid_first: int) -> None:
+        """Új véletlen sorrend a következő körre; a most szólt szám ne nyisson megint."""
+        order = list(range(len(self.queue)))
+        random.shuffle(order)
+        if len(order) > 1 and order[0] == avoid_first:
+            k = random.randrange(1, len(order))
+            order[0], order[k] = order[k], order[0]
+        self.order = order
+
+    def _play_index(self, i: int, rebuild: bool = True) -> None:
+        if not self.player or not (0 <= i < len(self.queue)):
+            return
+        if rebuild:  # kézi választásnál (dupla kattintás stb.) innen számoljuk a sorrendet
+            self._rebuild_order(i)
+        self.queue_index = i
+        t = self.queue[i]
+        self.player.play(t["path"])
+        if self.analyzer:
+            self.analyzer.load(t["path"])
+            self.visualizer.start()
+        self.playlist_list.setCurrentRow(i)
+        self.np_title.setText(t["title"])
+        self.np_artist.setText(f"{t['artist']} — {t['album']}")
+        if self.tray:
+            self.tray.setToolTip(f"Vinyl\n{t['title']} — {t['artist']}")
+        self._notify_track(t)
+        self.np_cover.setPixmap(cover_for(t["album"], 46, t["path"]))
+        self.info_cover.setPixmap(cover_for(t["album"], 150, t["path"]))
+        self.time_left.setText("0:00")
+        self.seek_slider.setValue(0)
+
+    def toggle_play(self) -> None:
+        if not self.player:
+            return
+        if self.player.is_idle:
+            if self.queue:
+                self._play_index(max(self.queue_index, 0))
+            elif self.track_list.count():
+                self._play_from_album(0)
+        else:
+            self.player.toggle_pause()
+
+    def next_track(self) -> None:
+        self._step(+1)
+
+    def previous_track(self) -> None:
+        if not self.player:
+            return
+        # a szám elején az előzőre ugrik, később a szám elejére
+        if self.seek_slider.value() > 0 and self._duration and \
+                self.seek_slider.value() / 1000 * self._duration > 3:
+            self.player.seek(0)
+        elif not self._step(-1):
+            self.player.seek(0)
+
+    def _play_from_album(self, row: int) -> None:
+        tracks = [self.track_list.item(i).data(Qt.UserRole) for i in range(self.track_list.count())]
+        self.play_tracks(tracks, row)
+
+    def _on_position(self, pos: float) -> None:
+        self.time_left.setText(fmt_time(pos))
+        if self._duration and not self._seeking:
+            self.seek_slider.setValue(int(pos / self._duration * 1000))
+
+    def _on_duration(self, dur: float) -> None:
+        self._duration = dur
+        self.time_right.setText(fmt_time(dur))
+
+    def _viz_unavailable(self, reason: str) -> None:
+        """Kiírja, miért nem működik a vizualizáció – hogy ne tűnjön úgy, mintha nem is lenne."""
+        msg = f"Vizualizáció nem elérhető: {reason}"
+        self.visualizer.message = msg
+        self.viz_source.message = reason
+        self.visualizer.update()
+        self.statusBar().showMessage(f"{msg}. A requirements.txt telepítése pótolja.", 15000)
+
+    # ---------- Winamp-szerű vizualizáció: külön ablak vagy a bal oldalra dokkolva ----------
+    def _open_visualizer(self) -> None:
+        """Jobb kattintás a sávon: külön ablak (ha dokkolva volt, kiemeli onnan)."""
+        self._undock_viz()
+
+    def _set_viz_docked(self, docked: bool) -> None:
+        self.viz_canvas.docked = docked
+        self.settings.setValue("viz/docked", docked)
+        self.dock_action.blockSignals(True)
+        self.dock_action.setChecked(docked)
+        self.dock_action.blockSignals(False)
+
+    def _remember_dock_height(self) -> None:
+        if self.viz_dock.isVisible() and self.viz_dock.height() > 40:
+            self.viz_dock_height = self.viz_dock.height()
+            self.settings.setValue("viz/dock_height", self.viz_dock_height)
+
+    def _apply_dock_height(self) -> None:
+        total = self.sidebar_splitter.height()
+        h = min(self.viz_dock_height, max(total - 140, 80))
+        self.sidebar_splitter.setSizes([max(total - h, 1), h])
+
+    def _dock_viz(self) -> None:
+        """A látvány a bal oldali lista aljára kerül."""
+        self.viz_window.hide()
+        self.viz_dock_body.addWidget(self.viz_canvas)
+        self.viz_dock.show()
+        self.viz_canvas.show()
+        self._set_viz_docked(True)
+        QTimer.singleShot(0, self._apply_dock_height)  # a méretezéshez már kész elrendezés kell
+
+    def _undock_viz(self) -> None:
+        """A látvány külön ablakba kerül."""
+        self._remember_dock_height()
+        self.viz_dock.hide()
+        self._set_viz_docked(False)
+        self.viz_window.attach_canvas()
+        self.viz_window.show()
+        self.viz_window.raise_()
+        self.viz_window.activateWindow()
+
+    def _close_viz_dock(self) -> None:
+        self._remember_dock_height()
+        self.viz_dock.hide()  # a vászon vele elrejtőzik, az időzítője leáll
+        self._set_viz_docked(False)
+
+    def _close_viz(self) -> None:
+        if self.viz_canvas.docked:
+            self._close_viz_dock()
+        else:
+            self.viz_window.close()
+
+    def _viz_dock_toggled(self, on: bool) -> None:
+        self._dock_viz() if on else self._close_viz_dock()
+
+    def _on_playing_changed(self, playing: bool) -> None:
+        self.play_btn.setText("⏸" if playing else "▶")
+        if playing:
+            self.visualizer.start()
+
+    def _on_track_ended(self) -> None:
+        if not self._step(+1):
+            self.seek_slider.setValue(0)
+            self.time_left.setText("0:00")
+
+    def _seek_released(self) -> None:
+        self._seeking = False
+        if self.player and self._duration:
+            self.player.seek(self.seek_slider.value() / 1000 * self._duration)

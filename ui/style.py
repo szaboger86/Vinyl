@@ -1,0 +1,197 @@
+"""Témák: sötét (a docs/player.html színei) és világos (docs/player_light.html).
+
+A színek modul-szintű nevek (BG0, ACCENT, …), amelyeket a program futás közben kérdez le
+(`style.ACCENT`). Téma váltásához: `apply_theme("light")`, majd a `STYLESHEET`-et és a
+`make_palette()`-et kell az alkalmazásra tenni.
+"""
+
+PALETTES = {
+    "dark": {
+        "BG0": "#15171c", "BG1": "#1b1e25", "BG2": "#22262f", "LINE": "#2c313c",
+        "TEXT0": "#e8e6df", "TEXT1": "#9ea3ad", "TEXT2": "#5c6270",
+        "ACCENT": "#d9a441", "ACCENT_DIM": "#7a6230",
+        "BORDER": "#4a5160", "BORDER_HOVER": "#3a4150", "CHECKED_TEXT": "#f2e2b8",
+        # a vizualizáció színei: alul sötétebb, fent világosabb
+        "VIZ_LOW": "#7a6230", "VIZ_HIGH": "#ffc14c",
+        # formátumcímkék: neonszínek a sötét háttéren
+        "FORMAT_COLORS": {
+            "MP3": "#00d4ff", "FLAC": "#39ff88", "MKA": "#ff4fd8",
+            "M4A": "#ff9f1c", "AAC": "#ff9f1c", "OGG": "#b388ff", "OPUS": "#b388ff",
+            "WAV": "#ffe600", "AIFF": "#ffe600", "WV": "#2dffd0", "APE": "#2dffd0",
+            "WMA": "#ff5e5e",
+        },
+        "FORMAT_MIXED": "#e8e6df", "FORMAT_OTHER": "#9ea3ad", "GLOW_ALPHA": 190,
+    },
+    "light": {
+        "BG0": "#f4f2ee", "BG1": "#fbfaf8", "BG2": "#eeece6", "LINE": "#ddd9d0",
+        "TEXT0": "#2b2a26", "TEXT1": "#6b675e", "TEXT2": "#9a958a",
+        "ACCENT": "#b5792e", "ACCENT_DIM": "#eddcc0",
+        "BORDER": "#bdb8ac", "BORDER_HOVER": "#a39d90", "CHECKED_TEXT": "#7a5220",
+        "VIZ_LOW": "#dcbf8e", "VIZ_HIGH": "#e0922a",
+        # a világos háttéren a neonszínek elmosódnának: ugyanezek sötétebb, telített változatban
+        "FORMAT_COLORS": {
+            "MP3": "#0077b6", "FLAC": "#17924a", "MKA": "#c2189e",
+            "M4A": "#d9730d", "AAC": "#d9730d", "OGG": "#7b4fd6", "OPUS": "#7b4fd6",
+            "WAV": "#a58b00", "AIFF": "#a58b00", "WV": "#0f9f86", "APE": "#0f9f86",
+            "WMA": "#d63b3b",
+        },
+        "FORMAT_MIXED": "#4a463d", "FORMAT_OTHER": "#6b675e", "GLOW_ALPHA": 90,
+    },
+}
+
+THEME = "dark"
+STYLESHEET = ""
+
+
+def apply_theme(name: str) -> None:
+    """Átállítja a modul színeit és újraépíti a stíluslapot."""
+    global THEME, STYLESHEET
+    if name not in PALETTES:
+        name = "dark"
+    THEME = name
+    globals().update(PALETTES[name])
+    STYLESHEET = build_stylesheet()
+
+
+def make_palette():
+    """Qt-paletta a témához: ami nincs a stíluslapban (pl. rendszerdialógok), ahhoz igazodik."""
+    from PySide6.QtGui import QColor, QPalette
+
+    p = QPalette()
+    roles = {
+        QPalette.Window: BG0, QPalette.WindowText: TEXT0, QPalette.Base: BG1,
+        QPalette.AlternateBase: BG2, QPalette.Text: TEXT0, QPalette.Button: BG2,
+        QPalette.ButtonText: TEXT0, QPalette.ToolTipBase: BG2, QPalette.ToolTipText: TEXT0,
+        QPalette.Highlight: ACCENT, QPalette.HighlightedText: BG0,
+        QPalette.PlaceholderText: TEXT2, QPalette.Link: ACCENT,
+    }
+    for role, color in roles.items():
+        p.setColor(role, QColor(color))
+    for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
+        p.setColor(QPalette.Disabled, role, QColor(TEXT2))
+    return p
+
+
+def build_stylesheet() -> str:
+    return f"""
+QWidget {{ background: {BG0}; color: {TEXT0}; font-size: 13px; }}
+QMainWindow, QSplitter {{ background: {BG0}; }}
+QSplitter::handle {{ background: {BG0}; }}
+QSplitter::handle:horizontal {{ width: 5px; }}
+QSplitter::handle:vertical {{ height: 5px; }}
+QSplitter::handle:hover, QSplitter::handle:pressed {{ background: {ACCENT_DIM}; }}
+
+QMenuBar {{ background: {BG1}; color: {TEXT1}; }}
+QMenuBar::item {{ padding: 5px 10px; border-radius: 4px; background: transparent; }}
+QMenuBar::item:selected {{ background: {BG2}; color: {TEXT0}; }}
+QMenu {{ background: {BG2}; border: 1px solid {LINE}; padding: 4px; }}
+QMenu::item {{ padding: 6px 22px; border-radius: 4px; }}
+QMenu::item:selected {{ background: {LINE}; }}
+QMenu::separator {{ height: 1px; background: {LINE}; margin: 4px; }}
+
+QLineEdit {{
+    background: {BG0}; border: 1px solid {LINE}; border-radius: 6px;
+    padding: 4px 10px; color: {TEXT0};
+}}
+QLineEdit:focus {{ border-color: {ACCENT_DIM}; }}
+
+QPushButton {{
+    background: transparent; border: 1px solid {LINE}; color: {TEXT1};
+    border-radius: 5px; padding: 6px 8px;
+}}
+QPushButton:hover {{ color: {TEXT0}; border-color: {BORDER_HOVER}; }}
+QPushButton:checked {{
+    background: {ACCENT_DIM}; border-color: {ACCENT}; color: {CHECKED_TEXT};
+}}
+
+QListWidget {{ background: transparent; border: none; outline: none; }}
+QListWidget::item {{ padding: 6px 10px; color: {TEXT1}; }}
+QListWidget::item:hover {{ background: {BG2}; color: {TEXT0}; }}
+QListWidget::item:selected {{
+    background: {BG2}; color: {TEXT0}; border-left: 2px solid {ACCENT};
+}}
+
+QTreeWidget {{ background: transparent; border: none; outline: none; }}
+QTreeWidget::item {{ padding: 5px 2px; color: {TEXT1}; }}
+QTreeWidget::item:hover {{ background: {BG2}; color: {TEXT0}; }}
+QTreeWidget::item:selected {{ background: {BG2}; color: {TEXT0}; }}
+QStackedWidget {{ background: transparent; }}
+
+QWidget:disabled {{ color: {TEXT2}; }}
+
+QTabWidget::pane {{ border: 1px solid {LINE}; border-radius: 6px; top: -1px; background: {BG1}; }}
+QTabBar::tab {{
+    background: transparent; color: {TEXT1}; padding: 8px 20px;
+    border: none; border-bottom: 2px solid transparent;
+}}
+QTabBar::tab:selected {{ color: {TEXT0}; border-bottom: 2px solid {ACCENT}; }}
+QTabBar::tab:hover:!selected {{ color: {TEXT0}; }}
+QWidget#page {{ background: transparent; }}
+QListWidget#settingsNav {{ background: {BG1}; border: 1px solid {LINE}; border-radius: 6px; padding: 4px; }}
+QListWidget#settingsNav::item {{ padding: 9px 12px; border-radius: 4px; border-left: 2px solid transparent; }}
+QListWidget#settingsNav::item:selected {{ background: {BG2}; color: {TEXT0}; border-left: 2px solid {ACCENT}; }}
+QFrame#settingsPane {{ background: {BG1}; border: 1px solid {LINE}; border-radius: 6px; }}
+
+QCheckBox, QRadioButton {{ spacing: 10px; background: transparent; }}
+QCheckBox::indicator, QRadioButton::indicator {{ width: 16px; height: 16px; }}
+QCheckBox::indicator {{ border: 1px solid {BORDER}; border-radius: 4px; background: {BG0}; }}
+QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
+QCheckBox::indicator:disabled {{ border-color: {LINE}; background: {BG1}; }}
+QCheckBox::indicator:checked:disabled {{ background: {ACCENT_DIM}; border-color: {ACCENT_DIM}; }}
+QRadioButton::indicator {{ border: 1px solid {BORDER}; border-radius: 9px; background: {BG0}; }}
+QRadioButton::indicator:checked {{
+    border-color: {ACCENT};
+    background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+        stop:0 {ACCENT}, stop:0.45 {ACCENT}, stop:0.55 {BG0}, stop:1 {BG0});
+}}
+QRadioButton::indicator:disabled {{ border-color: {LINE}; }}
+
+QScrollBar:vertical {{ background: transparent; width: 8px; }}
+QScrollBar::handle:vertical {{ background: {LINE}; border-radius: 4px; min-height: 20px; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+
+QSlider::groove:horizontal {{ height: 4px; background: {LINE}; border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
+QSlider::handle:horizontal {{
+    background: {TEXT0}; width: 10px; height: 10px; margin: -3px 0; border-radius: 5px;
+}}
+
+QLabel {{ background: transparent; }}
+QLabel#dim {{ color: {TEXT2}; font-size: 11px; }}
+QLabel#title {{ font-size: 19px; font-weight: 600; }}
+QLabel#sectionTitle {{ color: {TEXT2}; font-size: 10px; letter-spacing: 1px; }}
+
+QFrame#sidebar, QFrame#rightPanel, QFrame#playerBar {{ background: {BG1}; }}
+QFrame#playerBar QWidget, QFrame#sidebar QWidget, QFrame#rightPanel QWidget,
+QWidget#topbar QWidget {{ background: transparent; }}
+/* a fenti átlátszó háttér a menüket is érintené (a menüsor menüi a felső sáv gyerekei) */
+QWidget#topbar QMenu, QFrame#sidebar QMenu, QFrame#rightPanel QMenu,
+QFrame#playerBar QMenu {{ background: {BG2}; }}
+QFrame#playerBar QPushButton#flat:checked {{
+    background: {ACCENT_DIM}; color: {CHECKED_TEXT}; border-radius: 6px;
+}}
+QFrame#playerBar QPushButton#play {{ background: {ACCENT}; color: {BG0}; }}
+QFrame#sidebar QFrame#sep, QFrame#rightPanel QFrame#sep {{ background: {LINE}; }}
+QFrame#sidebar QPushButton:checked {{ background: {ACCENT_DIM}; }}
+QFrame#visualizer {{ background: {BG1}; border-top: 1px solid {LINE}; }}
+QFrame#playerBar {{ border-top: 1px solid {LINE}; }}
+QFrame#sidebar {{ border-right: 1px solid {LINE}; }}
+QFrame#rightPanel {{ border-left: 1px solid {LINE}; }}
+QFrame#sep {{ background: {LINE}; max-height: 1px; }}
+QWidget#topbar {{ background: {BG1}; border-bottom: 1px solid {LINE}; }}
+QFrame#opened {{ border-top: 1px solid {LINE}; }}
+
+QToolTip {{
+    background: {BG2}; color: {TEXT0}; border: 1px solid {LINE}; padding: 4px 6px;
+}}
+
+QPushButton#play {{
+    background: {ACCENT}; color: {BG0}; border: none; border-radius: 17px;
+    min-width: 34px; max-width: 34px; min-height: 34px; max-height: 34px; padding: 0;
+}}
+QPushButton#flat {{ border: none; color: {TEXT1}; font-size: 15px; padding: 4px 8px; }}
+QPushButton#flat:hover {{ color: {TEXT0}; }}
+"""
+
+
+apply_theme("dark")  # alapértelmezés; az indításkor a mentett téma felülírja

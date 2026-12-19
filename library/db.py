@@ -1,0 +1,186 @@
+"""A zenetár SQLite-adatbázisa (cache): mappák és számok."""
+
+import os
+import sqlite3
+import unicodedata
+from pathlib import Path
+
+DB_PATH = (
+    Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    / "vinyl"
+    / "library.db"
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS folders (
+    id   INTEGER PRIMARY KEY,
+    path TEXT UNIQUE NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tracks (
+    id           INTEGER PRIMARY KEY,
+    path         TEXT UNIQUE NOT NULL,
+    folder_id    INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    artist       TEXT,
+    album_artist TEXT,
+    group_artist TEXT NOT NULL,   -- amelyik előadó alatt a bal listában megjelenik
+    album        TEXT NOT NULL,
+    title        TEXT NOT NULL,
+    track_no     INTEGER,
+    disc_no      INTEGER,
+    year         INTEGER,
+    duration     REAL,
+    format       TEXT,
+    mtime        REAL,
+    size         INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_tracks_group ON tracks(group_artist, album);
+"""
+
+
+def fold(text: str) -> str:
+    """Kisbetű és ékezet nélküli alak a kereséshez („Árvíztűrő” -> „arvizturo”)."""
+    decomposed = unicodedata.normalize("NFD", text.casefold())
+    return "".join(c for c in decomposed if not unicodedata.combining(c))
+
+
+def _haystack(group_artist, artist, album, title, path) -> str:
+    """Amiben a keresés keres: előadó, album, szám címe és fájlnév."""
+    name = (path or "").rsplit("/", 1)[-1]
+    return fold(f"{group_artist or ''} {artist or ''} {album or ''} {title or ''} {name}")
+
+
+class Library:
+    def __init__(self, path: Path | str = DB_PATH) -> None:
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(path)
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.executescript(SCHEMA)
+        self.conn.create_function("haystack", 5, _haystack, deterministic=True)
+
+    @staticmethod
+    def _filter(query: str) -> tuple[str, list[str]]:
+        """SQL-feltétel a keresőszövegből: minden beírt szónak szerepelnie kell."""
+        words = fold(query).split()
+        cond = " AND ".join(
+            "instr(haystack(group_artist, artist, album, title, path), ?) > 0" for _ in words
+        )
+        return (f" AND {cond}" if cond else ""), words
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # ---------- mappák ----------
+    def folders(self) -> list[tuple[int, str]]:
+        return self.conn.execute("SELECT id, path FROM folders ORDER BY path").fetchall()
+
+    def add_folder(self, path: str) -> tuple[int | None, str]:
+        """Mappa felvétele. Visszaad: (id, állapot) – az állapot 'added' vagy 'exists'."""
+        new = Path(path).resolve()
+        for _, existing in self.folders():
+            ex = Path(existing)
+            if new == ex or ex in new.parents:
+                return None, "exists"
+        # ha a most felvett mappa már felvett mappákat tartalmaz, azok beolvadnak
+        for fid, existing in self.folders():
+            if new in Path(existing).parents:
+                self.conn.execute("DELETE FROM folders WHERE id = ?", (fid,))
+        cur = self.conn.execute("INSERT INTO folders(path) VALUES (?)", (str(new),))
+        self.conn.commit()
+        return cur.lastrowid, "added"
+
+    # ---------- lekérdezések a felülethez ----------
+    def totals(self, query: str = "") -> tuple[int, int, int]:
+        """(előadók, albumok, számok) – a keresésre szűrve, ha van."""
+        cond, args = self._filter(query)
+        return self.conn.execute(
+            f"""SELECT COUNT(DISTINCT group_artist),
+                       COUNT(DISTINCT group_artist || char(0) || album),
+                       COUNT(*) FROM tracks WHERE 1=1{cond}""",
+            args,
+        ).fetchone()
+
+    def artists(self, query: str = "") -> list[tuple[str, int]]:
+        """(előadó, albumok száma), ábécé szerint."""
+        cond, args = self._filter(query)
+        rows = self.conn.execute(
+            f"""SELECT group_artist, COUNT(DISTINCT album) FROM tracks
+                WHERE 1=1{cond} GROUP BY group_artist""",
+            args,
+        ).fetchall()
+        return sorted(rows, key=lambda r: r[0].casefold())
+
+    def albums(self, artist: str, query: str = "") -> list[tuple[str, int | None, int, float, str]]:
+        """(album, év, számok száma, hossz mp, egy példa-fájl útja) – évszám, majd név szerint."""
+        cond, args = self._filter(query)
+        rows = self.conn.execute(
+            f"""SELECT album, MIN(year), COUNT(*), COALESCE(SUM(duration), 0), MIN(path)
+                FROM tracks WHERE group_artist = ?{cond} GROUP BY album""",
+            [artist, *args],
+        ).fetchall()
+        return sorted(rows, key=lambda r: (r[1] or 9999, r[0].casefold()))
+
+    def tracks(
+        self, artist: str, album: str, query: str = ""
+    ) -> list[tuple[int, str, str, float, str]]:
+        """(sorszám, cím, előadó, hossz mp, útvonal)"""
+        cond, args = self._filter(query)
+        rows = self.conn.execute(
+            f"""SELECT COALESCE(track_no, 0), title, COALESCE(NULLIF(artist, ''), group_artist),
+                       COALESCE(duration, 0), path
+                FROM tracks WHERE group_artist = ? AND album = ?{cond}
+                ORDER BY COALESCE(disc_no, 1), COALESCE(track_no, 9999), path""",
+            [artist, album, *args],
+        ).fetchall()
+        return rows
+
+    # ---------- album- és mappanézethez ----------
+    def all_albums(self, query: str = "") -> list[tuple[str, str, int | None, int, float, str]]:
+        """(album, előadó, év, számok száma, hossz mp, példa-fájl) – album neve szerint."""
+        cond, args = self._filter(query)
+        rows = self.conn.execute(
+            f"""SELECT album, group_artist, MIN(year), COUNT(*), COALESCE(SUM(duration), 0), MIN(path)
+                FROM tracks WHERE 1=1{cond} GROUP BY group_artist, album""",
+            args,
+        ).fetchall()
+        return sorted(rows, key=lambda r: (r[0].casefold(), r[1].casefold()))
+
+    def folder_rows(self, query: str = "") -> list[tuple[str, str]]:
+        """(útvonal, formátum) minden találathoz – ebből épül a mappafa."""
+        cond, args = self._filter(query)
+        return self.conn.execute(
+            f"SELECT path, COALESCE(format, '') FROM tracks WHERE 1=1{cond}", args
+        ).fetchall()
+
+    def dir_tracks(self, directory: str, query: str = "", limit: int = 5000):
+        """Egy mappa fájljai. Előbb csak a közvetlenül benne lévők; ha nincs ilyen
+        (pl. előadómappa), akkor az almappákkal együtt.
+
+        Visszaad: (sorok, almappákkal-e). Sor: (sorszám, cím, előadó, hossz mp, útvonal, formátum).
+        """
+        prefix = directory.rstrip("/") + "/"
+        cond, words = self._filter(query)
+        base = f"""SELECT COALESCE(track_no, 0), title, COALESCE(NULLIF(artist, ''), group_artist),
+                          COALESCE(duration, 0), path, COALESCE(format, '')
+                   FROM tracks WHERE substr(path, 1, ?) = ?{cond}"""
+        head = [len(prefix), prefix, *words]
+        direct = self.conn.execute(
+            base + " AND instr(substr(path, ?), '/') = 0 LIMIT ?", [*head, len(prefix) + 1, limit]
+        ).fetchall()
+        recursive = False
+        rows = direct
+        if not direct:
+            rows = self.conn.execute(base + " LIMIT ?", [*head, limit]).fetchall()
+            recursive = True
+        rows.sort(key=lambda r: r[4].casefold())
+        return rows, recursive
+
+    def artist_dirs(self, artist: str) -> list[str]:
+        """Azok a mappák, amelyekben az előadó számai vannak (a fájlnév levágva)."""
+        rows = self.conn.execute(
+            # a rtrim a fájlnevet vágja le: a „nem perjel” karaktereket szedi le a végéről
+            """SELECT DISTINCT rtrim(path, replace(path, '/', ''))
+               FROM tracks WHERE group_artist = ?""",
+            (artist,),
+        ).fetchall()
+        return sorted(d.rstrip("/") for (d,) in rows)
