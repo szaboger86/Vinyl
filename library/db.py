@@ -133,3 +133,44 @@ class Library:
             [artist, album, *args],
         ).fetchall()
         return rows
+
+    # ---------- album- és mappanézethez ----------
+    def all_albums(self, query: str = "") -> list[tuple[str, str, int | None, int, float, str]]:
+        """(album, előadó, év, számok száma, hossz mp, példa-fájl) – album neve szerint."""
+        cond, args = self._filter(query)
+        rows = self.conn.execute(
+            f"""SELECT album, group_artist, MIN(year), COUNT(*), COALESCE(SUM(duration), 0), MIN(path)
+                FROM tracks WHERE 1=1{cond} GROUP BY group_artist, album""",
+            args,
+        ).fetchall()
+        return sorted(rows, key=lambda r: (r[0].casefold(), r[1].casefold()))
+
+    def folder_rows(self, query: str = "") -> list[tuple[str, str]]:
+        """(útvonal, formátum) minden találathoz – ebből épül a mappafa."""
+        cond, args = self._filter(query)
+        return self.conn.execute(
+            f"SELECT path, COALESCE(format, '') FROM tracks WHERE 1=1{cond}", args
+        ).fetchall()
+
+    def dir_tracks(self, directory: str, query: str = "", limit: int = 5000):
+        """Egy mappa fájljai. Előbb csak a közvetlenül benne lévők; ha nincs ilyen
+        (pl. előadómappa), akkor az almappákkal együtt.
+
+        Visszaad: (sorok, almappákkal-e). Sor: (sorszám, cím, előadó, hossz mp, útvonal, formátum).
+        """
+        prefix = directory.rstrip("/") + "/"
+        cond, words = self._filter(query)
+        base = f"""SELECT COALESCE(track_no, 0), title, COALESCE(NULLIF(artist, ''), group_artist),
+                          COALESCE(duration, 0), path, COALESCE(format, '')
+                   FROM tracks WHERE substr(path, 1, ?) = ?{cond}"""
+        head = [len(prefix), prefix, *words]
+        direct = self.conn.execute(
+            base + " AND instr(substr(path, ?), '/') = 0 LIMIT ?", [*head, len(prefix) + 1, limit]
+        ).fetchall()
+        recursive = False
+        rows = direct
+        if not direct:
+            rows = self.conn.execute(base + " LIMIT ?", [*head, limit]).fetchall()
+            recursive = True
+        rows.sort(key=lambda r: r[4].casefold())
+        return rows, recursive

@@ -48,6 +48,12 @@ QListWidget::item:selected {{
     background: {BG2}; color: {TEXT0}; border-left: 2px solid {ACCENT};
 }}
 
+QTreeWidget {{ background: transparent; border: none; outline: none; }}
+QTreeWidget::item {{ padding: 5px 2px; color: {TEXT1}; }}
+QTreeWidget::item:hover {{ background: {BG2}; color: {TEXT0}; }}
+QTreeWidget::item:selected {{ background: {BG2}; color: {TEXT0}; }}
+QStackedWidget {{ background: transparent; }}
+
 QScrollBar:vertical {{ background: transparent; width: 8px; }}
 QScrollBar::handle:vertical {{ background: {LINE}; border-radius: 4px; min-height: 20px; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}

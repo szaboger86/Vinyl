@@ -1,11 +1,13 @@
 """A Vinyl főablak váza: csak helykitöltők, zene és lejátszás még nincs."""
 
+import os
 import zlib
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QAction,
+    QActionGroup,
     QColor,
     QIcon,
     QImageReader,
@@ -30,7 +32,9 @@ from PySide6.QtWidgets import (
     QSlider,
     QStyle,
     QStyleOptionSlider,
+    QTreeWidget,
     QSplitter,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -46,6 +50,9 @@ try:
 except ImportError:  # nincs numpy: a vizualizáció nélkül is megy a program
     SpectrumAnalyzer = None
 from ui import style
+from ui.folder_tree import fill_tree
+
+VIEWS = ("artist", "album", "folder")  # Előadó / Album / Mappa
 
 # Helykitöltő borítók színei
 COVER_COLORS = [
@@ -237,6 +244,11 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("Vinyl", "Vinyl")
         self.muted = self.settings.value("muted", False, type=bool)
         self.query = ""  # a szűrősáv aktuális szövege
+        self.view = self.settings.value("view", "artist")
+        if self.view not in VIEWS:
+            self.view = "artist"
+        self.current_dir: str | None = None
+        self._grid_sizes: list[int] | None = None
         self.queue: list[dict] = []
         self.queue_index = -1
         self._duration = 0.0
@@ -296,6 +308,7 @@ class MainWindow(QMainWindow):
                 "A lejátszás nem érhető el: hiányzik a python-mpv vagy a libmpv2 "
                 f"({MPV_ERROR})")
 
+        self._set_view(self.view, reload=False)
         self.reload_library()
 
     # ---------- felső sáv: menü + keresés ----------
@@ -318,9 +331,15 @@ class MainWindow(QMainWindow):
         file_menu.addAction(quit_action)
 
         view_menu = menubar.addMenu("Nézet")
-        view_menu.addAction("Előadó szerint")
-        view_menu.addAction("Album szerint")
-        view_menu.addAction("Mappa szerint")
+        self.view_actions = {}
+        view_group = QActionGroup(self)
+        for key, label in zip(VIEWS, ("Előadó szerint", "Album szerint", "Mappa szerint")):
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setActionGroup(view_group)
+            act.triggered.connect(lambda _checked=False, k=key: self._set_view(k))
+            view_menu.addAction(act)
+            self.view_actions[key] = act
         view_menu.addSeparator()
         self.toggle_right = QAction("Jobb panel", self)
         self.toggle_right.setCheckable(True)
@@ -377,18 +396,34 @@ class MainWindow(QMainWindow):
         switch.setSpacing(4)
         group = QButtonGroup(self)
         group.setExclusive(True)
-        for i, name in enumerate(("Előadó", "Album", "Mappa")):
+        self.view_buttons = {}
+        for key, name in zip(VIEWS, ("Előadó", "Album", "Mappa")):
             b = QPushButton(name)
             b.setCheckable(True)
-            b.setChecked(i == 0)
+            b.clicked.connect(lambda _c=False, k=key: self._set_view(k))
             group.addButton(b)
             switch.addWidget(b)
+            self.view_buttons[key] = b
         lay.addLayout(switch)
         lay.addWidget(separator())
 
+        # a három nézet három külön lista, ugyanazon a helyen
         self.artist_list = QListWidget()
         self.artist_list.currentItemChanged.connect(self._artist_selected)
-        lay.addWidget(self.artist_list, 1)
+        self.album_list = QListWidget()
+        self.album_list.currentItemChanged.connect(self._album_list_selected)
+        self.folder_tree = QTreeWidget()
+        self.folder_tree.setColumnCount(2)
+        self.folder_tree.setHeaderHidden(True)
+        self.folder_tree.setIndentation(16)
+        self.folder_tree.header().setStretchLastSection(False)
+        self.folder_tree.header().setSectionResizeMode(0, self.folder_tree.header().ResizeMode.Stretch)
+        self.folder_tree.header().setSectionResizeMode(1, self.folder_tree.header().ResizeMode.ResizeToContents)
+        self.folder_tree.currentItemChanged.connect(self._folder_selected)
+        self.side_stack = QStackedWidget()
+        for w in (self.artist_list, self.album_list, self.folder_tree):
+            self.side_stack.addWidget(w)
+        lay.addWidget(self.side_stack, 1)
 
         lay.addWidget(separator())
         self.sidebar_footer = QLabel()
@@ -514,13 +549,62 @@ class MainWindow(QMainWindow):
             msg += f", {stats.unreadable} fájl címkéje nem olvasható"
         self.statusBar().showMessage(msg, 10000)
 
+    # ---------- nézetváltás ----------
+    def _set_view(self, view: str, reload: bool = True) -> None:
+        self.view = view
+        self.settings.setValue("view", view)
+        self.view_buttons[view].setChecked(True)
+        self.view_actions[view].setChecked(True)
+        self.side_stack.setCurrentIndex(VIEWS.index(view))
+        # albumrács csak az Előadó nézetben van; a másik kettőben a megnyitott album tölti ki a közepet
+        self._show_grid(view == "artist")
+        if reload:
+            self.reload_library()
+
+    def _show_grid(self, show: bool) -> None:
+        if show == (not self.album_grid.isHidden()):
+            return
+        if show:
+            self.album_grid.show()
+            if self._grid_sizes:
+                self.center_splitter.setSizes(self._grid_sizes)
+        else:
+            self._grid_sizes = self.center_splitter.sizes()
+            self.album_grid.hide()
+
+    def _clear_center(self) -> None:
+        self.album_grid.clear()
+        self.track_list.clear()
+        self.open_cover.clear()
+        self.open_title.clear()
+        self.open_meta.clear()
+
     def reload_library(self) -> None:
-        """A bal lista és a számlálók újratöltése az adatbázisból."""
+        """A bal lista és a számlálók újratöltése az adatbázisból (az aktuális nézetben)."""
         artists, albums, tracks = self.library.totals(self.query)
         all_tracks = self.library.totals()[2] if self.query else tracks
         note = "  (szűrve)" if self.query else ""
         self.sidebar_footer.setText(
             f"  {artists} előadó  ·  {albums} album  ·  {tracks} szám{note}")
+
+        if not tracks:
+            for w in (self.artist_list, self.album_list, self.folder_tree):
+                w.blockSignals(True)
+                w.clear()
+                w.blockSignals(False)
+            self.current_artist = None
+            self._clear_center()
+            if all_tracks:
+                self.center_title.setText("Nincs találat")
+                self.center_sub.setText(f"Nincs a(z) „{self.query.strip()}” szűrésnek megfelelő szám")
+            else:
+                self.center_title.setText("Üres a zenetár")
+                self.center_sub.setText("Fájl → Mappa hozzáadása a tárhoz…")
+            return
+        {"artist": self._reload_artists, "album": self._reload_albums,
+         "folder": self._reload_folders}[self.view]()
+
+    def _reload_artists(self) -> None:
         keep = self.current_artist
         self.artist_list.blockSignals(True)
         self.artist_list.clear()
@@ -530,21 +614,6 @@ class MainWindow(QMainWindow):
             item.setToolTip(f"{n_albums} album")
             self.artist_list.addItem(item)
         self.artist_list.blockSignals(False)
-
-        if not tracks:
-            self.current_artist = None
-            self.album_grid.clear()
-            self.track_list.clear()
-            self.open_cover.clear()
-            self.open_title.clear()
-            self.open_meta.clear()
-            if all_tracks:
-                self.center_title.setText("Nincs találat")
-                self.center_sub.setText(f"Nincs a(z) „{self.query.strip()}” szűrésnek megfelelő szám")
-            else:
-                self.center_title.setText("Üres a zenetár")
-                self.center_sub.setText("Fájl → Mappa hozzáadása a tárhoz…")
-            return
         row = 0
         for i in range(self.artist_list.count()):
             if self.artist_list.item(i).data(Qt.UserRole) == keep:
@@ -552,6 +621,36 @@ class MainWindow(QMainWindow):
                 break
         self.artist_list.setCurrentRow(row)
         self._artist_selected(self.artist_list.currentItem(), None)
+
+    def _reload_albums(self) -> None:
+        keep = (self.current_artist, self.open_title.text())
+        self.album_list.blockSignals(True)
+        self.album_list.clear()
+        for album, artist, year, n, _dur, _sample in self.library.all_albums(self.query):
+            item = QListWidgetItem(f"{album}\n{artist}")
+            item.setData(Qt.UserRole, (artist, album, year))
+            item.setToolTip(f"{n} szám")
+            self.album_list.addItem(item)
+        self.album_list.blockSignals(False)
+        row = 0
+        for i in range(self.album_list.count()):
+            artist, album, _y = self.album_list.item(i).data(Qt.UserRole)
+            if (artist, album) == keep:
+                row = i
+                break
+        self.album_list.setCurrentRow(row)
+        self._album_list_selected(self.album_list.currentItem(), None)
+
+    def _reload_folders(self) -> None:
+        self.folder_tree.blockSignals(True)
+        self.folder_tree.clear()
+        roots = [path for _id, path in self.library.folders()]
+        chosen = fill_tree(self.folder_tree, roots, self.library.folder_rows(self.query),
+                           expand_all=bool(self.query), keep_dir=self.current_dir)
+        self.folder_tree.blockSignals(False)
+        if chosen:
+            self.folder_tree.setCurrentItem(chosen)
+            self._folder_selected(chosen, None)
 
     def _artist_selected(self, item, _previous) -> None:
         if item is None:
@@ -585,21 +684,64 @@ class MainWindow(QMainWindow):
             self._album_selected(self.album_grid.currentItem(), None)
 
     def _album_selected(self, item, _previous) -> None:
+        """Albumrács: az előadó egyik albuma."""
         if item is None or self.current_artist is None:
             return
-        album = item.data(Qt.UserRole)
-        tracks = self.library.tracks(self.current_artist, album, self.query)
+        self._show_album(self.current_artist, item.data(Qt.UserRole))
+
+    def _album_list_selected(self, item, _previous) -> None:
+        """Album nézet: a bal oldali albumlista egy eleme."""
+        if item is None:
+            return
+        artist, album, year = item.data(Qt.UserRole)
+        self.current_artist = artist
+        self.center_title.setText(album)
+        self.center_sub.setText(f"{artist}{f' · {year}' if year else ''}")
+        self._show_album(artist, album)
+
+    def _show_album(self, artist: str, album: str) -> None:
+        tracks = self.library.tracks(artist, album, self.query)
         total = sum(t[3] for t in tracks)
-        sample = tracks[0][4] if tracks else None
-        self.open_cover.setPixmap(cover_for(album, 120, sample))
-        self.open_title.setText(album)
-        self.open_meta.setText(f"{self.current_artist} · {len(tracks)} szám · {fmt_time(total)}")
+        rows = []
+        for n, (no, title, track_artist, dur, path) in enumerate(tracks, 1):
+            rows.append((f"{no or n:02d}    {title}    —    {fmt_time(dur)}", path,
+                         {"path": path, "title": title, "artist": track_artist,
+                          "album": album, "duration": dur}))
+        self._show_rows(album, f"{artist} · {len(tracks)} szám · {fmt_time(total)}", rows)
+
+    def _folder_selected(self, item, _previous) -> None:
+        """Mappa nézet: egy mappa fájljai."""
+        if item is None:
+            return
+        directory = item.data(0, Qt.UserRole)
+        self.current_dir = directory
+        files, recursive = self.library.dir_tracks(directory, self.query)
+        rows, formats, total = [], set(), 0.0
+        for n, (no, title, artist, dur, path, fmt) in enumerate(files, 1):
+            name = os.path.relpath(path, directory)
+            formats.add(fmt or "?")
+            total += dur
+            rows.append((f"{n:02d}    {name}    {fmt}    {fmt_time(dur)}", path,
+                         {"path": path, "title": title, "artist": artist,
+                          "album": os.path.basename(os.path.dirname(path)), "duration": dur}))
+        name = os.path.basename(directory) or directory
+        self.center_title.setText(name)
+        self.center_sub.setText(directory)
+        extra = " · almappákkal együtt" if recursive else ""
+        self._show_rows(name, f"{len(files)} fájl · {'/'.join(sorted(formats))} · "
+                              f"{fmt_time(total)}{extra}", rows)
+
+    def _show_rows(self, title: str, meta: str, rows: list[tuple[str, str, dict]]) -> None:
+        """A közepén lévő megnyitott panel: borító, cím, és a lejátszható sorok."""
+        sample = rows[0][1] if rows else None
+        self.open_cover.setPixmap(cover_for(title, 120, sample))
+        self.open_title.setText(title)
+        self.open_meta.setText(meta)
         self.track_list.clear()
-        for n, (no, title, _artist, dur, path) in enumerate(tracks, 1):
-            row = QListWidgetItem(f"{no or n:02d}    {title}    —    {fmt_time(dur)}")
+        for text, path, data in rows:
+            row = QListWidgetItem(text)
             row.setToolTip(path)
-            row.setData(Qt.UserRole, {"path": path, "title": title, "artist": _artist,
-                                      "album": album, "duration": dur})
+            row.setData(Qt.UserRole, data)
             self.track_list.addItem(row)
 
     def _focus_search(self) -> None:
@@ -616,6 +758,9 @@ class MainWindow(QMainWindow):
             # rejtett jobb panelnél az oszlopok mérete torz lenne: azt nem írjuk felül
             if key == "layout/columns" and self.right_panel.isHidden():
                 continue
+            # rejtett albumrácsnál (Album/Mappa nézet) a közép felosztása nem értelmezhető
+            if key == "layout/center" and self.album_grid.isHidden():
+                continue
             self.settings.setValue(key, sp.saveState())
 
     def _toggle_right_panel(self, on: bool) -> None:
@@ -628,8 +773,8 @@ class MainWindow(QMainWindow):
             self.worker.stop()
             self.worker.wait()
         # bezáráskor a listák már ne kérdezzenek az (épp lezárt) adatbázisból
-        self.artist_list.blockSignals(True)
-        self.album_grid.blockSignals(True)
+        for w in (self.artist_list, self.album_list, self.folder_tree, self.album_grid):
+            w.blockSignals(True)
         self._save_layout()
         self.settings.sync()
         if self.analyzer:
