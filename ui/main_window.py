@@ -1,6 +1,7 @@
 """A Vinyl főablak váza: csak helykitöltők, zene és lejátszás még nincs."""
 
 import os
+import random
 import zlib
 from pathlib import Path
 
@@ -287,6 +288,10 @@ class MainWindow(QMainWindow):
         self._grid_sizes: list[int] | None = None
         self.queue: list[dict] = []
         self.queue_index = -1
+        self.shuffle = self.settings.value("shuffle", False, type=bool)
+        self.repeat = self.settings.value("repeat", False, type=bool)
+        self.order: list[int] = []  # a lejátszás sorrendje (a queue indexei); kevertnél véletlen
+        self.order_pos = 0
         self._duration = 0.0
         self._seeking = False
         try:
@@ -985,7 +990,19 @@ class MainWindow(QMainWindow):
             b.setToolTip(name)
             b.setObjectName("play" if name == "Lejátszás" else "flat")
             btns.addWidget(b)
-            if name == "Előző":
+            if name == "Kevert":
+                b.setToolTip("Kevert lejátszás")
+                b.setCheckable(True)
+                b.setChecked(self.shuffle)
+                b.toggled.connect(self._set_shuffle)
+                self.shuffle_btn = b
+            elif name == "Ismétlés":
+                b.setToolTip("Lejátszási lista ismétlése")
+                b.setCheckable(True)
+                b.setChecked(self.repeat)
+                b.toggled.connect(self._set_repeat)
+                self.repeat_btn = b
+            elif name == "Előző":
                 b.clicked.connect(self.previous_track)
             elif name == "Lejátszás":
                 self.play_btn = b
@@ -1059,9 +1076,65 @@ class MainWindow(QMainWindow):
             self.playlist_list.addItem(f"{n:02d}   {t['title']}")
         self._play_index(start)
 
-    def _play_index(self, i: int) -> None:
+    # ---------- sorrend: kevert / ismétlés ----------
+    def _rebuild_order(self, current: int) -> None:
+        """A lejátszási sorrend újragyártása úgy, hogy a `current` szám az aktuális.
+        Kevertnél ez az első, utána jön a többi véletlen sorrendben (mindegyik egyszer)."""
+        n = len(self.queue)
+        if not n:
+            self.order, self.order_pos = [], 0
+            return
+        current = min(max(current, 0), n - 1)
+        if self.shuffle:
+            rest = [i for i in range(n) if i != current]
+            random.shuffle(rest)
+            self.order, self.order_pos = [current, *rest], 0
+        else:
+            self.order, self.order_pos = list(range(n)), current
+
+    def _set_shuffle(self, on: bool) -> None:
+        self.shuffle = on
+        self.settings.setValue("shuffle", on)
+        if self.queue:  # a most szóló szám marad, a hátralévők sorrendje változik
+            self._rebuild_order(self.queue_index)
+
+    def _set_repeat(self, on: bool) -> None:
+        self.repeat = on
+        self.settings.setValue("repeat", on)
+
+    def _step(self, step: int) -> bool:
+        """Lépés a sorrendben (+1 következő, -1 előző). Hamis, ha nincs hová lépni."""
+        n = len(self.order)
+        if not n:
+            return False
+        pos = self.order_pos + step
+        if not 0 <= pos < n:
+            if not self.repeat:
+                return False
+            if step > 0:  # a lista végén elölről
+                if self.shuffle:
+                    self._reshuffle(avoid_first=self.order[self.order_pos])
+                pos = 0
+            else:
+                pos = n - 1
+        self.order_pos = pos
+        self._play_index(self.order[pos], rebuild=False)
+        return True
+
+    def _reshuffle(self, avoid_first: int) -> None:
+        """Új véletlen sorrend a következő körre; a most szólt szám ne nyisson megint."""
+        order = list(range(len(self.queue)))
+        random.shuffle(order)
+        if len(order) > 1 and order[0] == avoid_first:
+            k = random.randrange(1, len(order))
+            order[0], order[k] = order[k], order[0]
+        self.order = order
+
+    def _play_index(self, i: int, rebuild: bool = True) -> None:
         if not self.player or not (0 <= i < len(self.queue)):
             return
+        if rebuild:  # kézi választásnál (dupla kattintás stb.) innen számoljuk a sorrendet
+            self._rebuild_order(i)
         self.queue_index = i
         t = self.queue[i]
         self.player.play(t["path"])
@@ -1088,8 +1161,7 @@ class MainWindow(QMainWindow):
             self.player.toggle_pause()
 
     def next_track(self) -> None:
-        if self.queue_index + 1 < len(self.queue):
-            self._play_index(self.queue_index + 1)
+        self._step(+1)
 
     def previous_track(self) -> None:
         if not self.player:
@@ -1098,9 +1170,7 @@ class MainWindow(QMainWindow):
         if self.seek_slider.value() > 0 and self._duration and \
                 self.seek_slider.value() / 1000 * self._duration > 3:
             self.player.seek(0)
-        elif self.queue_index > 0:
-            self._play_index(self.queue_index - 1)
-        else:
+        elif not self._step(-1):
             self.player.seek(0)
 
     def _play_from_album(self, row: int) -> None:
@@ -1138,9 +1208,7 @@ class MainWindow(QMainWindow):
             self.visualizer.start()
 
     def _on_track_ended(self) -> None:
-        if self.queue_index + 1 < len(self.queue):
-            self._play_index(self.queue_index + 1)
-        else:
+        if not self._step(+1):
             self.seek_slider.setValue(0)
             self.time_left.setText("0:00")
 

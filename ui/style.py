@@ -72,6 +72,9 @@ QLabel#sectionTitle {{ color: {TEXT2}; font-size: 10px; letter-spacing: 1px; }}
 QFrame#sidebar, QFrame#rightPanel, QFrame#playerBar {{ background: {BG1}; }}
 QFrame#playerBar QWidget, QFrame#sidebar QWidget, QFrame#rightPanel QWidget,
 QWidget#topbar QWidget {{ background: transparent; }}
+QFrame#playerBar QPushButton#flat:checked {{
+    background: {ACCENT_DIM}; color: #f2e2b8; border-radius: 6px;
+}}
 QFrame#playerBar QPushButton#play {{ background: {ACCENT}; color: {BG0}; }}
 QFrame#sidebar QFrame#sep, QFrame#rightPanel QFrame#sep {{ background: {LINE}; }}
 QFrame#sidebar QPushButton:checked {{ background: {ACCENT_DIM}; }}
