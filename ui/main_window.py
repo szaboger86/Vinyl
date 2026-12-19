@@ -55,7 +55,7 @@ except ImportError as exc:  # nincs numpy: a vizualizáció nélkül is megy a p
     SPECTRUM_ERROR = f"hiányzik a numpy ({exc})"
 from ui import style
 from ui.folder_tree import fill_tree
-from ui.visualizer import VisualizerBar, VizSource, WinampWindow
+from ui.visualizer import VisualizerBar, VizSource, WinampCanvas, WinampWindow
 
 VIEWS = ("artist", "album", "folder")  # Előadó / Album / Mappa
 ICON_KEY = Qt.UserRole + 1     # a lista elemének „honnan töltsük az ikont” adata
@@ -255,7 +255,15 @@ class MainWindow(QMainWindow):
         self.analyzer = SpectrumAnalyzer() if SpectrumAnalyzer else None
         self.viz_source = VizSource(self.player, self.analyzer)
         self.viz_source.on_unavailable = self._viz_unavailable
-        self.viz_window: WinampWindow | None = None
+        self.viz_canvas = WinampCanvas(self.viz_source)
+        self.viz_window = WinampWindow(self.viz_canvas, self.settings, self)
+        self.viz_canvas.dock_requested.connect(self._dock_viz)
+        self.viz_canvas.undock_requested.connect(self._undock_viz)
+        self.viz_canvas.fullscreen_requested.connect(self.viz_window.toggle_fullscreen)
+        self.viz_canvas.close_requested.connect(self._close_viz)
+        self.viz_canvas.double_clicked.connect(
+            lambda: self._undock_viz() if self.viz_canvas.docked
+            else self.viz_window.toggle_fullscreen())
         self.visualizer = VisualizerBar(self.settings, self.viz_source)
         self.visualizer.winamp_requested.connect(self._open_visualizer)
         lay.addWidget(self.visualizer)
@@ -281,6 +289,8 @@ class MainWindow(QMainWindow):
 
         self._set_view(self.view, reload=False)
         self.reload_library()
+        if self.settings.value("viz/docked", False, type=bool):
+            self._dock_viz()  # legutóbb dokkolva maradt: úgy indul
 
     # ---------- felső sáv: menü + keresés ----------
     def _build_top_bar(self) -> None:
@@ -317,6 +327,10 @@ class MainWindow(QMainWindow):
         self.toggle_right.setChecked(True)
         self.toggle_right.toggled.connect(self._toggle_right_panel)
         view_menu.addAction(self.toggle_right)
+        self.dock_action = QAction("Vizualizáció a bal oldalon", self)
+        self.dock_action.setCheckable(True)
+        self.dock_action.toggled.connect(self._viz_dock_toggled)
+        view_menu.addAction(self.dock_action)
 
         tools_menu = menubar.addMenu("Eszközök")
         tools_menu.addAction("Equalizer…")
@@ -397,7 +411,42 @@ class MainWindow(QMainWindow):
         self.side_stack = QStackedWidget()
         for w in (self.artist_list, self.album_list, self.folder_tree):
             self.side_stack.addWidget(w)
-        lay.addWidget(self.side_stack, 1)
+
+        # a lista alatt dokkolható vizualizáció-panel, húzható elválasztóval
+        self.viz_dock = QFrame()
+        self.viz_dock.setObjectName("vizDock")
+        dock_lay = QVBoxLayout(self.viz_dock)
+        dock_lay.setContentsMargins(0, 0, 0, 0)
+        dock_lay.setSpacing(0)
+        head = QWidget()
+        head.setFixedHeight(28)
+        hrow = QHBoxLayout(head)
+        hrow.setContentsMargins(10, 0, 2, 0)
+        title = QLabel("VIZUALIZÁCIÓ")
+        title.setObjectName("sectionTitle")
+        hrow.addWidget(title)
+        hrow.addStretch(1)
+        for text, tip, slot in (("↗", "Kiemelés külön ablakba", lambda: self._undock_viz()),
+                                ("✕", "Bezárás", lambda: self._close_viz_dock())):
+            btn = QPushButton(text)
+            btn.setObjectName("flat")
+            btn.setToolTip(tip)
+            btn.clicked.connect(slot)
+            hrow.addWidget(btn)
+        dock_lay.addWidget(head)
+        dock_lay.addWidget(separator())
+        self.viz_dock_body = QVBoxLayout()
+        self.viz_dock_body.setContentsMargins(0, 0, 0, 0)
+        dock_lay.addLayout(self.viz_dock_body, 1)
+        self.viz_dock.hide()
+        self.viz_dock_height = self.settings.value("viz/dock_height", 190, type=int)
+
+        self.sidebar_splitter = QSplitter(Qt.Vertical)
+        self.sidebar_splitter.setChildrenCollapsible(False)
+        self.sidebar_splitter.addWidget(self.side_stack)
+        self.sidebar_splitter.addWidget(self.viz_dock)
+        self.sidebar_splitter.setStretchFactor(0, 1)
+        lay.addWidget(self.sidebar_splitter, 1)
 
         lay.addWidget(separator())
         self.sidebar_footer = QLabel()
@@ -844,8 +893,9 @@ class MainWindow(QMainWindow):
         self._icon_timer.stop()
         for w in (self.artist_list, self.album_list, self.folder_tree, self.album_grid):
             w.blockSignals(True)
-        if self.viz_window:
-            self.viz_window.close()  # bezáráskor elmenti a méretét is
+        self._remember_dock_height()
+        self.viz_window.close()  # bezáráskor elmenti a méretét is
+        self.viz_canvas.stop()
         self.visualizer.stop()  # a lejátszó leállítása előtt: ne kérdezzen rá még egyszer
         self._save_layout()
         self.settings.sync()
@@ -1158,13 +1208,60 @@ class MainWindow(QMainWindow):
         self.visualizer.update()
         self.statusBar().showMessage(f"{msg}. A requirements.txt telepítése pótolja.", 15000)
 
+    # ---------- Winamp-szerű vizualizáció: külön ablak vagy a bal oldalra dokkolva ----------
     def _open_visualizer(self) -> None:
-        """Jobb kattintás a sávon: a Winamp-szerű vizualizáció külön ablakban."""
-        if self.viz_window is None:
-            self.viz_window = WinampWindow(self.viz_source, self.settings, self)
+        """Jobb kattintás a sávon: külön ablak (ha dokkolva volt, kiemeli onnan)."""
+        self._undock_viz()
+
+    def _set_viz_docked(self, docked: bool) -> None:
+        self.viz_canvas.docked = docked
+        self.settings.setValue("viz/docked", docked)
+        self.dock_action.blockSignals(True)
+        self.dock_action.setChecked(docked)
+        self.dock_action.blockSignals(False)
+
+    def _remember_dock_height(self) -> None:
+        if self.viz_dock.isVisible() and self.viz_dock.height() > 40:
+            self.viz_dock_height = self.viz_dock.height()
+            self.settings.setValue("viz/dock_height", self.viz_dock_height)
+
+    def _apply_dock_height(self) -> None:
+        total = self.sidebar_splitter.height()
+        h = min(self.viz_dock_height, max(total - 140, 80))
+        self.sidebar_splitter.setSizes([max(total - h, 1), h])
+
+    def _dock_viz(self) -> None:
+        """A látvány a bal oldali lista aljára kerül."""
+        self.viz_window.hide()
+        self.viz_dock_body.addWidget(self.viz_canvas)
+        self.viz_dock.show()
+        self.viz_canvas.show()
+        self._set_viz_docked(True)
+        QTimer.singleShot(0, self._apply_dock_height)  # a méretezéshez már kész elrendezés kell
+
+    def _undock_viz(self) -> None:
+        """A látvány külön ablakba kerül."""
+        self._remember_dock_height()
+        self.viz_dock.hide()
+        self._set_viz_docked(False)
+        self.viz_window.attach_canvas()
         self.viz_window.show()
         self.viz_window.raise_()
         self.viz_window.activateWindow()
+
+    def _close_viz_dock(self) -> None:
+        self._remember_dock_height()
+        self.viz_dock.hide()  # a vászon vele elrejtőzik, az időzítője leáll
+        self._set_viz_docked(False)
+
+    def _close_viz(self) -> None:
+        if self.viz_canvas.docked:
+            self._close_viz_dock()
+        else:
+            self.viz_window.close()
+
+    def _viz_dock_toggled(self, on: bool) -> None:
+        self._dock_viz() if on else self._close_viz_dock()
 
     def _on_playing_changed(self, playing: bool) -> None:
         self.play_btn.setText("⏸" if playing else "▶")

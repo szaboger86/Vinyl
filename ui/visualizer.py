@@ -2,8 +2,9 @@
 
 * A lejátszósáv fölötti sáv: bal kattintásra vált a típusok között (oszlopok, spektrum,
   hullámforma, oszcilloszkóp), jobb kattintásra megnyílik a Winamp-szerű ablak.
-* A Winamp-szerű ablak: önálló, átméretezhető ablak, amelyben egy visszacsatolásos látvány
-  (MilkDrop-féle) fut. Egyelőre egy van, de a `WINAMP_PRESETS` listába újak is vehetők.
+* A Winamp-szerű látvány: visszacsatolásos (MilkDrop-féle). Egyelőre egy van, de a
+  `WINAMP_PRESETS` listába újak is vehetők. Ugyanaz a rajzvászon (`WinampCanvas`) vagy önálló,
+  átméretezhető ablakban fut, vagy a bal oldali lista aljára dokkolva – a főablak költözteti.
 
 A modul nem importálja a numpy-t: az adatot a `VizSource` hozza a hangelemzőtől, ez csak
 rajzol. Így numpy nélkül is betölthető (csak nincs mit mutatnia).
@@ -22,7 +23,7 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
 )
-from PySide6.QtWidgets import QFrame, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QMenu, QVBoxLayout, QWidget
 
 from ui import style
 
@@ -452,16 +453,23 @@ WINAMP_PRESETS = (("swirl", SwirlPreset.name, SwirlPreset),)
 
 
 class WinampCanvas(QWidget):
-    """A Winamp-szerű ablak rajzfelülete."""
+    """A Winamp-szerű látvány rajzfelülete. Önállóan mozgatható: ablakban vagy dokkolva él."""
+
+    dock_requested = Signal()
+    undock_requested = Signal()
+    fullscreen_requested = Signal()
+    close_requested = Signal()
+    double_clicked = Signal()
 
     def __init__(self, source: VizSource) -> None:
         super().__init__()
         self.source = source
         self.preset = SwirlPreset()
+        self.docked = False  # a gazda állítja; ettől függ a helyi menü
         self._timer = QTimer(self)
         self._timer.setInterval(1000 // FPS)
         self._timer.timeout.connect(self._tick)
-        self.setMinimumSize(240, 160)
+        self.setMinimumSize(120, 80)
 
     def set_preset(self, key: str) -> None:
         for k, _name, cls in WINAMP_PRESETS:
@@ -470,18 +478,38 @@ class WinampCanvas(QWidget):
                 self.update()
                 return
 
-    def start(self) -> None:
+    # az időzítő csak akkor fut, ha a vászon látszik (ablakban vagy dokkolva)
+    def showEvent(self, event) -> None:  # noqa: N802
         self._timer.start()
+        super().showEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._timer.stop()
+        super().hideEvent(event)
 
     def stop(self) -> None:
         self._timer.stop()
 
     def _tick(self) -> None:
-        # belső felbontás: az ablak fele (gyorsabb, és a puhaság a hatáshoz is illik)
-        w, h = max(self.width() // 2, 160), max(self.height() // 2, 100)
+        # belső felbontás: a méret fele (gyorsabb, és a puhaság a hatáshoz is illik)
+        w, h = max(self.width() // 2, 100), max(self.height() // 2, 60)
         if not self.source.message:
             self.preset.step(self.source, w, h)
         self.update()
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        menu = QMenu(self)
+        if self.docked:
+            menu.addAction("Kiemelés külön ablakba").triggered.connect(self.undock_requested)
+        else:
+            menu.addAction("Dokkolás a bal oldali lista aljára").triggered.connect(self.dock_requested)
+            menu.addAction("Teljes képernyő (F11)").triggered.connect(self.fullscreen_requested)
+        menu.addSeparator()
+        menu.addAction("Bezárás").triggered.connect(self.close_requested)
+        menu.exec(event.globalPos())
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        self.double_clicked.emit()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -494,7 +522,7 @@ class WinampCanvas(QWidget):
             p.setPen(QColor(style.TEXT2))
             text = self.source.message and f"Vizualizáció nem elérhető: {self.source.message}" \
                 or "Indíts el egy számot"
-            p.drawText(self.rect(), Qt.AlignCenter, text)
+            p.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, text)
         p.end()
 
 
@@ -502,28 +530,32 @@ class WinampWindow(QWidget):
     """Önálló, átméretezhető ablak a Winamp-szerű vizualizációnak.
 
     Dupla kattintás vagy F11: teljes képernyő. Esc: kilép a teljes képernyőből, vagy bezár.
-    ←/→: másik látvány (ha több van).
+    D: dokkolás a bal oldali lista aljára. ←/→: másik látvány (ha több van).
     """
 
-    def __init__(self, source: VizSource, settings, parent=None) -> None:
+    def __init__(self, canvas: WinampCanvas, settings, parent=None) -> None:
         super().__init__(parent, Qt.Window)
         self._settings = settings
+        self.canvas = canvas
         self.setWindowTitle("Vinyl – Vizualizáció")
         self.setMinimumSize(320, 220)
         self.resize(900, 560)
-        self.canvas = WinampCanvas(source)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(self.canvas)
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(0, 0, 0, 0)
         self._keys = [k for k, _n, _c in WINAMP_PRESETS]
         key = settings.value("viz/winamp_preset", self._keys[0])
         self._index = self._keys.index(key) if key in self._keys else 0
-        self.canvas.set_preset(self._keys[self._index])
+        canvas.set_preset(self._keys[self._index])
         geometry = settings.value("viz/winamp_geometry")
         if geometry:
             self.restoreGeometry(geometry)
 
-    def _toggle_fullscreen(self) -> None:
+    def attach_canvas(self) -> None:
+        """A vászon ide költözik (dokkolásból kiemeléskor)."""
+        self._lay.addWidget(self.canvas)
+        self.canvas.show()
+
+    def toggle_fullscreen(self) -> None:
         self.showNormal() if self.isFullScreen() else self.showFullScreen()
 
     def _switch_preset(self, step: int) -> None:
@@ -531,25 +563,19 @@ class WinampWindow(QWidget):
         self.canvas.set_preset(self._keys[self._index])
         self._settings.setValue("viz/winamp_preset", self._keys[self._index])
 
-    def showEvent(self, event) -> None:  # noqa: N802
-        self.canvas.start()
-        super().showEvent(event)
-
     def hideEvent(self, event) -> None:  # noqa: N802
-        self.canvas.stop()
         if not self.isFullScreen():
             self._settings.setValue("viz/winamp_geometry", self.saveGeometry())
         super().hideEvent(event)
-
-    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
-        self._toggle_fullscreen()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         key = event.key()
         if key == Qt.Key_Escape:
             self.showNormal() if self.isFullScreen() else self.close()
         elif key == Qt.Key_F11:
-            self._toggle_fullscreen()
+            self.toggle_fullscreen()
+        elif key == Qt.Key_D:
+            self.canvas.dock_requested.emit()
         elif key == Qt.Key_Right and len(self._keys) > 1:
             self._switch_preset(+1)
         elif key == Qt.Key_Left and len(self._keys) > 1:
