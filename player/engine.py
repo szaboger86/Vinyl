@@ -64,6 +64,14 @@ class Player(QObject):
     def is_playing(self) -> bool:
         return not self._mpv.idle_active and not self._mpv.pause
 
+    def position(self) -> float | None:
+        """A jelenlegi lejátszási pozíció másodpercben (azonnal, nem a jelből)."""
+        try:
+            value = self._mpv.time_pos
+        except Exception:
+            return None
+        return float(value) if value is not None else None
+
     @property
     def is_idle(self) -> bool:
         return bool(self._mpv.idle_active)

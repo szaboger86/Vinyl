@@ -40,6 +40,11 @@ from library.covers import cover_for_track, embedded_cover, forget_covers
 from library.db import Library
 from library.worker import ScanWorker
 from player.engine import MPV_ERROR, Player
+
+try:
+    from player.spectrum import SpectrumAnalyzer
+except ImportError:  # nincs numpy: a vizualizáció nélkül is megy a program
+    SpectrumAnalyzer = None
 from ui import style
 
 # Helykitöltő borítók színei
@@ -150,25 +155,72 @@ def separator() -> QFrame:
 
 
 class VisualizerBar(QFrame):
-    """Helykitöltő vizualizáció-sáv: halvány, mozdulatlan oszlopok."""
+    """Vizualizáció-sáv: a lejátszott hang színképe oszlopokként.
+
+    A `provider(n)` függvény n oszlopmagasságot (0..1) ad, vagy None-t, ha nincs mit mutatni.
+    A sáv simítja a mozgást, és magától leáll, ha minden oszlop elült.
+    """
+
+    BAR_W, GAP, FPS = 4, 3, 30
 
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("visualizer")
         self.setFixedHeight(48)
+        self.provider = None
+        self._levels = []
+        self._grace = 0  # indítás után ennyi képkockáig akkor is fut, ha még nincs adat
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000 // self.FPS)
+        self._timer.timeout.connect(self._tick)
+
+    def _bar_count(self) -> int:
+        return max((self.width() - 16) // (self.BAR_W + self.GAP), 1)
+
+    def start(self) -> None:
+        self._grace = self.FPS * 3  # az ffmpeg-nek és az mpv-nek kell egy kis idő az induláshoz
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def _tick(self) -> None:
+        n = self._bar_count()
+        target = self.provider(n) if self.provider else None
+        if len(self._levels) != n:
+            self._levels = [0.0] * n
+        moving = False
+        for i in range(n):
+            t = float(target[i]) if target is not None else 0.0
+            cur = self._levels[i]
+            # gyors felfutás, lassú lecsengés – ettől „él” a kijelző
+            cur += (t - cur) * (0.65 if t > cur else 0.12)
+            if cur < 0.004:
+                cur = 0.0
+            moving = moving or cur > 0 or t > 0
+            self._levels[i] = cur
+        self.update()
+        self._grace = max(self._grace - 1, 0)
+        if not moving and target is None and not self._grace:
+            self._timer.stop()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         super().paintEvent(event)
         p = QPainter(self)
-        color = QColor(style.ACCENT_DIM)
-        w, h = self.width(), self.height()
-        bar_w, gap = 4, 3
-        n = w // (bar_w + gap)
-        for i in range(n):
-            # kiszámítható, szép hullámforma – nem valódi hang
-            level = 0.15 + 0.5 * abs(((i * 7) % 23) / 23 - 0.5) * 2 * (1 - i / (n * 1.4))
-            bh = int(level * (h - 10))
-            p.fillRect(i * (bar_w + gap) + 8, h - 4 - bh, bar_w, bh, color)
+        low, high = QColor(style.ACCENT_DIM), QColor(style.ACCENT)
+        h = self.height()
+        n = len(self._levels)
+        for i, lv in enumerate(self._levels):
+            bh = max(int(lv * (h - 8)), 2)  # álló helyzetben is látszik egy vékony csík
+            if lv < 0.01:  # csendben csak egy halvány vonal
+                p.fillRect(8 + i * (self.BAR_W + self.GAP), h - 6, self.BAR_W, 2, QColor(style.LINE))
+                continue
+            color = QColor(
+                int(low.red() + (high.red() - low.red()) * lv),
+                int(low.green() + (high.green() - low.green()) * lv),
+                int(low.blue() + (high.blue() - low.blue()) * lv),
+            )
+            p.fillRect(8 + i * (self.BAR_W + self.GAP), h - 4 - bh, self.BAR_W, bh, color)
+        if not n:
+            p.fillRect(8, h - 6, self.width() - 16, 2, QColor(style.LINE))
         p.end()
 
 
@@ -222,9 +274,13 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(splitter, 1)
-        lay.addWidget(VisualizerBar())
+        self.visualizer = VisualizerBar()
+        lay.addWidget(self.visualizer)
         lay.addWidget(self._build_player_bar())
         self.setCentralWidget(central)
+
+        self.analyzer = SpectrumAnalyzer() if SpectrumAnalyzer else None
+        self.visualizer.provider = self._viz_frame
 
         if self.player:
             p = self.player
@@ -576,6 +632,8 @@ class MainWindow(QMainWindow):
         self.album_grid.blockSignals(True)
         self._save_layout()
         self.settings.sync()
+        if self.analyzer:
+            self.analyzer.shutdown()
         if self.player:
             self.player.shutdown()
         self.library.close()
@@ -759,6 +817,9 @@ class MainWindow(QMainWindow):
         self.queue_index = i
         t = self.queue[i]
         self.player.play(t["path"])
+        if self.analyzer:
+            self.analyzer.load(t["path"])
+            self.visualizer.start()
         self.playlist_list.setCurrentRow(i)
         self.np_title.setText(t["title"])
         self.np_artist.setText(f"{t['artist']} — {t['album']}")
@@ -807,8 +868,17 @@ class MainWindow(QMainWindow):
         self._duration = dur
         self.time_right.setText(fmt_time(dur))
 
+    def _viz_frame(self, n: int):
+        """A vizualizációnak: a pillanatnyi oszlopmagasságok (szünetben/megállva None)."""
+        if not (self.analyzer and self.player and self.player.is_playing):
+            return None
+        pos = self.player.position()
+        return self.analyzer.frame(pos, n) if pos is not None else None
+
     def _on_playing_changed(self, playing: bool) -> None:
         self.play_btn.setText("⏸" if playing else "▶")
+        if playing:
+            self.visualizer.start()
 
     def _on_track_ended(self) -> None:
         if self.queue_index + 1 < len(self.queue):
