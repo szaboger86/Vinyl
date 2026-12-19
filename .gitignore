@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Virtuális környezet
+venv/
+.venv/
+
+# Build
+build/
+dist/
+
+# Szerkesztő / rendszer
+.pystudio/
+.vscode/
+.idea/
+*.swp
+.DS_Store
