@@ -72,6 +72,14 @@ class Player(QObject):
             return None
         return float(value) if value is not None else None
 
+    def duration(self) -> float:
+        """A szám hossza másodpercben (0, ha még nem ismert)."""
+        try:
+            value = self._mpv.duration
+        except Exception:
+            return 0.0
+        return float(value) if value else 0.0
+
     @property
     def is_idle(self) -> bool:
         return bool(self._mpv.idle_active)

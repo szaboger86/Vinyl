@@ -55,6 +55,7 @@ except ImportError as exc:  # nincs numpy: a vizualizáció nélkül is megy a p
     SPECTRUM_ERROR = f"hiányzik a numpy ({exc})"
 from ui import style
 from ui.folder_tree import fill_tree
+from ui.visualizer import VisualizerBar, VisualizerWindow, VizSource
 
 VIEWS = ("artist", "album", "folder")  # Előadó / Album / Mappa
 ICON_KEY = Qt.UserRole + 1     # a lista elemének „honnan töltsük az ikont” adata
@@ -188,83 +189,6 @@ def separator() -> QFrame:
     return line
 
 
-class VisualizerBar(QFrame):
-    """Vizualizáció-sáv: a lejátszott hang színképe oszlopokként.
-
-    A `provider(n)` függvény n oszlopmagasságot (0..1) ad, vagy None-t, ha nincs mit mutatni.
-    A sáv simítja a mozgást, és magától leáll, ha minden oszlop elült.
-    """
-
-    BAR_W, GAP, FPS = 4, 3, 30
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setObjectName("visualizer")
-        self.setFixedHeight(48)
-        self.provider = None
-        self._levels = []
-        self.message = ""  # ha nem tud működni, ez áll a sávban (pl. hiányzó csomag)
-        self._grace = 0  # indítás után ennyi képkockáig akkor is fut, ha még nincs adat
-        self._timer = QTimer(self)
-        self._timer.setInterval(1000 // self.FPS)
-        self._timer.timeout.connect(self._tick)
-
-    def _bar_count(self) -> int:
-        return max((self.width() - 16) // (self.BAR_W + self.GAP), 1)
-
-    def start(self) -> None:
-        self._grace = self.FPS * 3  # az ffmpeg-nek és az mpv-nek kell egy kis idő az induláshoz
-        if not self._timer.isActive():
-            self._timer.start()
-
-    def _tick(self) -> None:
-        n = self._bar_count()
-        target = self.provider(n) if self.provider else None
-        if len(self._levels) != n:
-            self._levels = [0.0] * n
-        moving = False
-        for i in range(n):
-            t = float(target[i]) if target is not None else 0.0
-            cur = self._levels[i]
-            # gyors felfutás, lassú lecsengés – ettől „él” a kijelző
-            cur += (t - cur) * (0.65 if t > cur else 0.12)
-            if cur < 0.004:
-                cur = 0.0
-            moving = moving or cur > 0 or t > 0
-            self._levels[i] = cur
-        self.update()
-        self._grace = max(self._grace - 1, 0)
-        if not moving and target is None and not self._grace:
-            self._timer.stop()
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        super().paintEvent(event)
-        p = QPainter(self)
-        low, high = QColor(style.ACCENT_DIM), QColor(style.ACCENT)
-        idle = QColor(style.ACCENT_DIM)
-        idle.setAlpha(170)
-        h = self.height()
-        n = len(self._levels)
-        for i, lv in enumerate(self._levels):
-            bh = max(int(lv * (h - 8)), 2)  # álló helyzetben is látszik egy vékony csík
-            if lv < 0.01:  # csendben alacsony, halvány oszlopok: látszik, hogy itt a vizualizáció
-                p.fillRect(8 + i * (self.BAR_W + self.GAP), h - 8, self.BAR_W, 4, idle)
-                continue
-            color = QColor(
-                int(low.red() + (high.red() - low.red()) * lv),
-                int(low.green() + (high.green() - low.green()) * lv),
-                int(low.blue() + (high.blue() - low.blue()) * lv),
-            )
-            p.fillRect(8 + i * (self.BAR_W + self.GAP), h - 4 - bh, self.BAR_W, bh, color)
-        if not n:  # az első kirajzolás előtt: ugyanaz a halvány sáv
-            for i in range(self._bar_count()):
-                p.fillRect(8 + i * (self.BAR_W + self.GAP), h - 8, self.BAR_W, 4, idle)
-        if self.message:
-            p.setPen(QColor(style.TEXT1))
-            p.drawText(self.rect(), Qt.AlignCenter, self.message)
-        p.end()
-
-
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -334,7 +258,10 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         self.analyzer = SpectrumAnalyzer() if SpectrumAnalyzer else None
+        self.viz_source = VizSource(self.player, self.analyzer)
+        self.viz_window: VisualizerWindow | None = None
         self.visualizer.provider = self._viz_frame
+        self.visualizer.clicked.connect(self._open_visualizer)
         if not self.analyzer:
             self._viz_unavailable(SPECTRUM_ERROR)
 
@@ -917,6 +844,8 @@ class MainWindow(QMainWindow):
         self._icon_timer.stop()
         for w in (self.artist_list, self.album_list, self.folder_tree, self.album_grid):
             w.blockSignals(True)
+        if self.viz_window:
+            self.viz_window.close()  # bezáráskor elmenti a méretét és a típust is
         self._save_layout()
         self.settings.sync()
         if self.analyzer:
@@ -1222,19 +1151,25 @@ class MainWindow(QMainWindow):
 
     def _viz_unavailable(self, reason: str) -> None:
         """Kiírja, miért nem működik a vizualizáció – hogy ne tűnjön úgy, mintha nem is lenne."""
-        self.visualizer.message = f"Vizualizáció nem elérhető: {reason}"
+        msg = f"Vizualizáció nem elérhető: {reason}"
+        self.visualizer.message = msg
+        self.viz_source.message = msg
         self.visualizer.update()
-        self.statusBar().showMessage(
-            f"Vizualizáció nem elérhető: {reason}. A requirements.txt telepítése pótolja.", 15000)
+        self.statusBar().showMessage(f"{msg}. A requirements.txt telepítése pótolja.", 15000)
 
     def _viz_frame(self, n: int):
-        """A vizualizációnak: a pillanatnyi oszlopmagasságok (szünetben/megállva None)."""
+        """A kis sávnak: a pillanatnyi oszlopmagasságok (szünetben/megállva None)."""
         if self.analyzer and not self.analyzer.available and not self.visualizer.message:
             self._viz_unavailable("nem található az ffmpeg (sudo apt install ffmpeg)")
-        if not (self.analyzer and self.player and self.player.is_playing):
-            return None
-        pos = self.player.position()
-        return self.analyzer.frame(pos, n) if pos is not None else None
+        return self.viz_source.bars(n)
+
+    def _open_visualizer(self) -> None:
+        """A sávra kattintva: a nagy, átméretezhető vizualizációs ablak."""
+        if self.viz_window is None:
+            self.viz_window = VisualizerWindow(self.viz_source, self.settings, self)
+        self.viz_window.show()
+        self.viz_window.raise_()
+        self.viz_window.activateWindow()
 
     def _on_playing_changed(self, playing: bool) -> None:
         self.play_btn.setText("⏸" if playing else "▶")
