@@ -38,6 +38,7 @@ class Player(QObject):
         self._mpv.observe_property("idle-active", self._on_pause)
         self._mpv.event_callback("end-file")(self._on_end)
         self.volume = 100
+        self._closed = False  # leállítás után minden lekérdezés biztonságos alapértéket ad
 
     # ---------- visszahívások (az mpv szálából) ----------
     def _on_pos(self, _name, value) -> None:
@@ -49,7 +50,8 @@ class Player(QObject):
             self.duration_changed.emit(float(value))
 
     def _on_pause(self, _name, _value) -> None:
-        self.playing_changed.emit(self.is_playing)
+        if not self._closed:
+            self.playing_changed.emit(self.is_playing)
 
     def _on_end(self, event) -> None:
         info = event.as_dict()
@@ -62,10 +64,14 @@ class Player(QObject):
     # ---------- vezérlés ----------
     @property
     def is_playing(self) -> bool:
+        if self._closed:
+            return False
         return not self._mpv.idle_active and not self._mpv.pause
 
     def position(self) -> float | None:
         """A jelenlegi lejátszási pozíció másodpercben (azonnal, nem a jelből)."""
+        if self._closed:
+            return None
         try:
             value = self._mpv.time_pos
         except Exception:
@@ -74,6 +80,8 @@ class Player(QObject):
 
     def duration(self) -> float:
         """A szám hossza másodpercben (0, ha még nem ismert)."""
+        if self._closed:
+            return 0.0
         try:
             value = self._mpv.duration
         except Exception:
@@ -82,29 +90,37 @@ class Player(QObject):
 
     @property
     def is_idle(self) -> bool:
-        return bool(self._mpv.idle_active)
+        return self._closed or bool(self._mpv.idle_active)
 
     def play(self, path: str) -> None:
+        if self._closed:
+            return
         self._mpv.pause = False
         self._mpv.play(path)
 
     def toggle_pause(self) -> None:
-        if not self._mpv.idle_active:
+        if not self._closed and not self._mpv.idle_active:
             self._mpv.pause = not self._mpv.pause
 
     def stop(self) -> None:
-        self._mpv.stop()
+        if not self._closed:
+            self._mpv.stop()
 
     def seek(self, seconds: float) -> None:
-        if not self._mpv.idle_active:
+        if not self._closed and not self._mpv.idle_active:
             self._mpv.seek(seconds, reference="absolute")
 
     def set_volume(self, percent: int) -> None:
         self.volume = percent
-        self._mpv.volume = percent
+        if not self._closed:
+            self._mpv.volume = percent
 
     def set_muted(self, muted: bool) -> None:
-        self._mpv.mute = muted
+        if not self._closed:
+            self._mpv.mute = muted
 
     def shutdown(self) -> None:
+        if self._closed:
+            return
+        self._closed = True  # innentől semmi sem nyúl az mpv-hez
         self._mpv.terminate()

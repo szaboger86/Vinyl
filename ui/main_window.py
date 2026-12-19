@@ -846,6 +846,7 @@ class MainWindow(QMainWindow):
             w.blockSignals(True)
         if self.viz_window:
             self.viz_window.close()  # bezáráskor elmenti a méretét is
+        self.visualizer.stop()  # a lejátszó leállítása előtt: ne kérdezzen rá még egyszer
         self._save_layout()
         self.settings.sync()
         if self.analyzer:

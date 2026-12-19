@@ -309,6 +309,9 @@ class VisualizerBar(QFrame):
         if not self._timer.isActive():
             self._timer.start()
 
+    def stop(self) -> None:
+        self._timer.stop()
+
     def _tick(self) -> None:
         moving = self.renderer.tick(self.source, self._rect())
         self.update()
