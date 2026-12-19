@@ -208,6 +208,7 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("Vinyl", "Vinyl")
         self.muted = self.settings.value("muted", False, type=bool)
         self.query = ""  # a szűrősáv aktuális szövege
+        self._badge_paths: list[str] = []
         self.tray: QSystemTrayIcon | None = None
         self._quitting = False       # igaz, ha tényleg ki akarunk lépni (nem csak a tálcára zárni)
         self._close_to_tray = False
@@ -369,7 +370,6 @@ class MainWindow(QMainWindow):
 
         bar = QWidget()
         bar.setObjectName("topbar")
-        bar.setStyleSheet(f"QWidget#topbar {{ background: {style.BG1}; border-bottom: 1px solid {style.LINE}; }}")
         row = QHBoxLayout(bar)
         row.setContentsMargins(6, 3, 6, 3)
         row.addWidget(menubar)
@@ -511,7 +511,6 @@ class MainWindow(QMainWindow):
         # „kinyitott” album: számlista
         opened = QFrame()
         opened.setObjectName("opened")
-        opened.setStyleSheet(f"QFrame#opened {{ border-top: 1px solid {style.LINE}; }}")
         orow = QHBoxLayout(opened)
         orow.setContentsMargins(24, 14, 24, 14)
         orow.setSpacing(18)
@@ -839,6 +838,7 @@ class MainWindow(QMainWindow):
 
     def _set_format_badge(self, paths: list[str]) -> None:
         """Neon címke a számok formátumáról: egy formátumnál annak neve, többnél „Többféle formátum”."""
+        self._badge_paths = paths
         formats = sorted({os.path.splitext(p)[1].lstrip(".").upper() or "?" for p in paths})
         if not formats:
             self.format_badge.hide()
@@ -856,7 +856,7 @@ class MainWindow(QMainWindow):
             f" border: 1px solid {color}; border-radius: 4px; padding: 1px 8px;"
             f" font-size: 11px; font-weight: 700; letter-spacing: 1px; }}")
         glow = QGraphicsDropShadowEffect(self.format_badge)  # a „neon” fénylés
-        glow.setColor(QColor(c.red(), c.green(), c.blue(), 190))
+        glow.setColor(QColor(c.red(), c.green(), c.blue(), style.GLOW_ALPHA))
         glow.setBlurRadius(14)
         glow.setOffset(0, 0)
         self.format_badge.setGraphicsEffect(glow)
@@ -928,6 +928,20 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(self.settings, QSystemTrayIcon.isSystemTrayAvailable(), self)
         if dialog.exec():
             self.apply_general_settings()
+            theme = self.settings.value("appearance/theme", "dark")
+            if theme != style.THEME:
+                self.change_theme(theme)
+
+    def change_theme(self, theme: str) -> None:
+        """Téma váltása futás közben: stíluslap, paletta, és ami a színeket előre kiszámolva tárolja."""
+        style.apply_theme(theme)
+        app = QApplication.instance()
+        app.setPalette(style.make_palette())
+        app.setStyleSheet(style.STYLESHEET)
+        _tile_cache.clear()                    # a betűcsempék a régi színekkel készültek
+        self._set_format_badge(self._badge_paths)  # a címke színe is témafüggő
+        self.reload_library()                  # a listák ikonjai újra készülnek
+        self.visualizer.update()
 
     def _toggle_window(self) -> None:
         if self.isVisible() and not self.isMinimized():

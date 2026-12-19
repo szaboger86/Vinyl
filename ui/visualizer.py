@@ -175,7 +175,7 @@ class StripRenderer:
             self._scope(p, r)
 
     def _baseline(self, p: QPainter, r: QRectF) -> None:
-        idle = QColor(style.ACCENT_DIM)
+        idle = QColor(style.VIZ_LOW)
         idle.setAlpha(170)
         p.fillRect(QRectF(r.left(), r.bottom() - 2, r.width(), 2), idle)
 
@@ -184,12 +184,12 @@ class StripRenderer:
         if len(self.state.levels) != n:
             self.state.update(None, n)
         grad = QLinearGradient(r.left(), r.bottom(), r.left(), r.top())
-        grad.setColorAt(0.0, QColor(style.ACCENT_DIM))
+        grad.setColorAt(0.0, QColor(style.VIZ_LOW))
         grad.setColorAt(0.55, QColor(style.ACCENT))
-        grad.setColorAt(1.0, QColor(style.ACCENT).lighter(140))
+        grad.setColorAt(1.0, QColor(style.VIZ_HIGH))
         brush = QBrush(grad)
-        cap = QColor(style.ACCENT).lighter(150)
-        idle = QColor(style.ACCENT_DIM)
+        cap = QColor(style.VIZ_HIGH)
+        idle = QColor(style.VIZ_LOW)
         idle.setAlpha(170)
         for i, lv in enumerate(self.state.levels):
             x = r.left() + i * (self.BAR_W + self.GAP)
@@ -217,13 +217,13 @@ class StripRenderer:
         fill.lineTo(r.left(), r.bottom())
         fill.closeSubpath()
         grad = QLinearGradient(0, r.bottom(), 0, r.top())
-        top, bottom = QColor(style.ACCENT), QColor(style.ACCENT_DIM)
+        top, bottom = QColor(style.ACCENT), QColor(style.VIZ_LOW)
         top.setAlpha(190)
         bottom.setAlpha(30)
         grad.setColorAt(0, bottom)
         grad.setColorAt(1, top)
         p.fillPath(fill, QBrush(grad))
-        p.setPen(QPen(QColor(style.ACCENT).lighter(135), 1.5))
+        p.setPen(QPen(QColor(style.VIZ_HIGH), 1.5))
         p.setBrush(Qt.NoBrush)
         p.drawPath(line)
 
@@ -237,7 +237,7 @@ class StripRenderer:
         n = len(lo)
         step = r.width() / n
         play_x = r.left() + r.width() * min(self.pos / dur, 1.0)
-        played, rest, loading = QColor(style.ACCENT), QColor(style.ACCENT_DIM), QColor(style.LINE)
+        played, rest, loading = QColor(style.ACCENT), QColor(style.VIZ_LOW), QColor(style.LINE)
         half = r.height() / 2 - 1
         for i in range(n):
             x = r.left() + i * step
@@ -254,7 +254,7 @@ class StripRenderer:
         mid = r.center().y()
         w = self.scope
         if w is None or len(w) < 2:
-            p.setPen(QPen(QColor(style.ACCENT_DIM), 1.5))
+            p.setPen(QPen(QColor(style.VIZ_LOW), 1.5))
             p.drawLine(int(r.left()), int(mid), int(r.right()), int(mid))
             return
         peak = max(float(max(w)), float(-min(w)))
@@ -270,7 +270,7 @@ class StripRenderer:
         p.setBrush(Qt.NoBrush)
         p.setPen(QPen(glow, 5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.drawPath(path)  # fénylés
-        p.setPen(QPen(QColor(style.ACCENT).lighter(140), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setPen(QPen(QColor(style.VIZ_HIGH), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.drawPath(path)
 
 

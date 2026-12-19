@@ -82,12 +82,10 @@ class SettingsDialog(QDialog):
         group.addButton(self.light_rb)
         a.addWidget(self.dark_rb)
         a.addWidget(self.light_rb)
-        # a világos téma még nincs kész: látszik, de nem választható
-        self.light_rb.setEnabled(False)
-        a.addWidget(_hint("A világos téma később érkezik.", 24))
+        a.addWidget(_hint("A téma az OK gombra azonnal érvénybe lép, újraindítás nélkül.", 24))
         theme = settings.value("appearance/theme", "dark")
         self.dark_rb.setChecked(theme != "light")
-        self.light_rb.setChecked(False)
+        self.light_rb.setChecked(theme == "light")
         a.addStretch(1)
         tabs.addTab(look, "Megjelenés")
 
