@@ -1,29 +1,39 @@
-"""Vizualizáció: a lejátszósáv fölötti sáv, és a belőle nyíló, többféle nézetű lebegő ablak.
+"""Vizualizáció.
+
+* A lejátszósáv fölötti sáv: bal kattintásra vált a típusok között (oszlopok, spektrum,
+  hullámforma, oszcilloszkóp), jobb kattintásra megnyílik a Winamp-szerű ablak.
+* A Winamp-szerű ablak: önálló, átméretezhető ablak, amelyben egy visszacsatolásos látvány
+  (MilkDrop-féle) fut. Egyelőre egy van, de a `WINAMP_PRESETS` listába újak is vehetők.
 
 A modul nem importálja a numpy-t: az adatot a `VizSource` hozza a hangelemzőtől, ez csak
 rajzol. Így numpy nélkül is betölthető (csak nincs mit mutatnia).
 """
 
 import math
+import time
 
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QImage,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
+from PySide6.QtWidgets import QFrame, QVBoxLayout, QWidget
 
 from ui import style
 
 FPS = 30
+# a sáv típusai, ebben a sorrendben vált a bal kattintás
 KINDS = (
     ("bars", "Oszlopok"),
     ("spectrum", "Spektrum"),
     ("wave", "Hullámforma"),
     ("scope", "Oszcilloszkóp"),
 )
-
-
-def fmt_clock(seconds: float) -> str:
-    seconds = max(int(seconds), 0)
-    return f"{seconds // 60}:{seconds % 60:02d}"
 
 
 # ---------------------------------------------------------------- adatforrás
@@ -33,7 +43,14 @@ class VizSource:
     def __init__(self, player, analyzer) -> None:
         self.player = player
         self.analyzer = analyzer
-        self.message = ""  # ha nem tud működni, ez áll a kijelzőn
+        self.message = ""        # ha nem tud működni, ez áll a kijelzőn
+        self.on_unavailable = None  # hívás: egyszer, ha az ffmpeg hiányzik
+
+    def _check(self) -> None:
+        if self.analyzer and not self.analyzer.available and not self.message:
+            self.message = "nem található az ffmpeg (sudo apt install ffmpeg)"
+            if self.on_unavailable:
+                self.on_unavailable(self.message)
 
     @property
     def playing(self) -> bool:
@@ -46,6 +63,7 @@ class VizSource:
         return self.player.duration() if self.player else 0.0
 
     def bars(self, n: int):
+        self._check()
         pos = self.position() if self.playing else None
         return self.analyzer.frame(pos, n) if pos is not None else None
 
@@ -57,10 +75,6 @@ class VizSource:
         if not (self.analyzer and self.player):
             return None
         return self.analyzer.overview(bins, self.duration())
-
-    def seek(self, seconds: float) -> None:
-        if self.player:
-            self.player.seek(seconds)
 
 
 # ---------------------------------------------------------------- oszlopok simítása
@@ -109,258 +123,142 @@ class BarState:
         return moving
 
 
-def _bar_brush(rect: QRectF) -> QBrush:
-    grad = QLinearGradient(rect.left(), rect.bottom(), rect.left(), rect.top())
-    grad.setColorAt(0.0, QColor(style.ACCENT_DIM))
-    grad.setColorAt(0.55, QColor(style.ACCENT))
-    grad.setColorAt(1.0, QColor(style.ACCENT).lighter(140))
-    return QBrush(grad)
+# ---------------------------------------------------------------- a sáv rajzolója
+class StripRenderer:
+    """A sáv négy típusa. A `rect` a rajzterület, ezért tetszőleges méretben használható."""
 
-
-def draw_bars(p: QPainter, rect: QRectF, state: BarState, bar_w: float, gap: float) -> None:
-    """Oszlopok csúcsjelzővel. A szín a magassággal változik (alul sötétebb, fent világosabb)."""
-    brush = _bar_brush(rect)
-    cap = QColor(style.ACCENT).lighter(150)
-    idle = QColor(style.ACCENT_DIM)
-    idle.setAlpha(170)
-    bottom = rect.bottom()
-    for i, lv in enumerate(state.levels):
-        x = rect.left() + i * (bar_w + gap)
-        if lv < 0.01:
-            p.fillRect(QRectF(x, bottom - 4, bar_w, 4), idle)  # csendben halvány, alacsony oszlop
-        else:
-            bh = max(lv * rect.height(), 2.0)
-            p.fillRect(QRectF(x, bottom - bh, bar_w, bh), brush)
-        if state.peaks[i] > 0.03:
-            p.fillRect(QRectF(x, bottom - state.peaks[i] * rect.height() - 3, bar_w, 2), cap)
-
-
-# ---------------------------------------------------------------- a lejátszósáv fölötti sáv
-class VisualizerBar(QFrame):
-    """A kis vizualizáció-sáv. Rákattintva nagy ablakban nyílik meg."""
-
-    clicked = Signal()
     BAR_W, GAP = 4, 3
 
     def __init__(self) -> None:
-        super().__init__()
-        self.setObjectName("visualizer")
-        self.setFixedHeight(48)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip("Kattints a nagy vizualizációhoz (több típus közül választhatsz)")
-        self.provider = None
-        self.message = ""
-        self.state = BarState()
-        self._grace = 0  # indítás után ennyi képkockáig akkor is fut, ha még nincs adat
-        self._timer = QTimer(self)
-        self._timer.setInterval(1000 // FPS)
-        self._timer.timeout.connect(self._tick)
-
-    def _bar_count(self) -> int:
-        return max(int((self.width() - 16 + self.GAP) // (self.BAR_W + self.GAP)), 1)
-
-    def start(self) -> None:
-        self._grace = FPS * 3  # az ffmpeg-nek és az mpv-nek kell egy kis idő az induláshoz
-        if not self._timer.isActive():
-            self._timer.start()
-
-    def _tick(self) -> None:
-        n = self._bar_count()
-        target = self.provider(n) if self.provider else None
-        moving = self.state.update(target, n)
-        self.update()
-        self._grace = max(self._grace - 1, 0)
-        if not moving and target is None and not self._grace:
-            self._timer.stop()
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.LeftButton:
-            self.clicked.emit()
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        super().paintEvent(event)
-        p = QPainter(self)
-        if not self.state.levels:  # az első kirajzolás előtt is a halvány sáv látszik
-            self.state.update(None, self._bar_count())
-        draw_bars(p, QRectF(8, 4, self.width() - 16, self.height() - 8),
-                  self.state, self.BAR_W, self.GAP)
-        if self.message:
-            p.setPen(QColor(style.TEXT1))
-            p.drawText(self.rect(), Qt.AlignCenter, self.message)
-        p.end()
-
-
-# ---------------------------------------------------------------- a nagy ablak rajzvászna
-class VizCanvas(QWidget):
-    """A nagy ablak rajzfelülete: négy megjelenítési típus."""
-
-    def __init__(self, source: VizSource) -> None:
-        super().__init__()
-        self.source = source
         self.kind = "bars"
         self.state = BarState()
-        self._overview = None
-        self._scope = None
-        self._scope_ref = 0.2
-        self._pos = 0.0
-        self._timer = QTimer(self)
-        self._timer.setInterval(1000 // FPS)
-        self._timer.timeout.connect(self._tick)
-        self.setMinimumHeight(160)
+        self.overview = None
+        self.scope = None
+        self.scope_ref = 0.2
+        self.pos = 0.0
 
-    # ---------- vezérlés ----------
     def set_kind(self, kind: str) -> None:
         self.kind = kind
         self.state = BarState()
-        self._overview = self._scope = None
-        self.setCursor(Qt.PointingHandCursor if kind == "wave" else Qt.ArrowCursor)
-        self.update()
+        self.overview = self.scope = None
 
-    def start(self) -> None:
-        self._timer.start()
-
-    def stop(self) -> None:
-        self._timer.stop()
-
-    def _plot_rect(self) -> QRectF:
-        return QRectF(16, 14, self.width() - 32, self.height() - 28)
-
-    def _tick(self) -> None:
-        r = self._plot_rect()
-        pos = self.source.position() if self.source.playing else None
+    # ---------- adat ----------
+    def _n(self, r: QRectF) -> int:
         if self.kind == "bars":
-            n = min(max(int(r.width() // 16), 24), 80)
-            self.state.update(self.source.bars(n), n)
+            return max(int((r.width() + self.GAP) // (self.BAR_W + self.GAP)), 1)
+        return min(max(int(r.width() // 3), 64), 400)
+
+    def tick(self, source: VizSource, r: QRectF) -> bool:
+        """Új adat a kirajzoláshoz. Igaz, ha még mozog valami (különben leállhat az időzítő)."""
+        playing = source.playing
+        if self.kind in ("bars", "spectrum"):
+            n = self._n(r)
+            return self.state.update(source.bars(n), n)
+        if self.kind == "wave":
+            self.overview = source.overview(min(max(int(r.width() // 3), 40), 1200))
+            if playing:
+                self.pos = source.position() or 0.0
+            return playing
+        self.scope = source.wave(1024)
+        return self.scope is not None
+
+    # ---------- rajz ----------
+    def paint(self, p: QPainter, r: QRectF, source: VizSource) -> None:
+        if self.kind == "bars":
+            self._bars(p, r)
         elif self.kind == "spectrum":
-            n = min(max(int(r.width() // 3), 64), 400)
-            self.state.update(self.source.bars(n), n)
+            self._spectrum(p, r)
         elif self.kind == "wave":
-            self._overview = self.source.overview(min(max(int(r.width() // 3), 40), 1200))
-            if pos is not None:
-                self._pos = pos
-        elif self.kind == "scope":
-            self._scope = self.source.wave(1024)
-        self.update()
-
-    # ---------- egér: a hullámformán kattintva tekerünk ----------
-    def _seek_to(self, x: float) -> None:
-        dur = self.source.duration()
-        r = self._plot_rect()
-        if self.kind == "wave" and dur > 0 and r.width() > 0:
-            frac = min(max((x - r.left()) / r.width(), 0.0), 1.0)
-            self._pos = frac * dur
-            self.source.seek(self._pos)
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.LeftButton:
-            self._seek_to(event.position().x())
-
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if event.buttons() & Qt.LeftButton:
-            self._seek_to(event.position().x())
-
-    # ---------- rajzolás ----------
-    def paintEvent(self, event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(QPen(QColor(style.LINE), 1))
-        p.setBrush(QColor(style.BG1))
-        p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), 8, 8)
-        r = self._plot_rect()
-        if self.source.message:
-            p.setPen(QColor(style.TEXT1))
-            p.drawText(self.rect(), Qt.AlignCenter, self.source.message)
-        elif self.kind == "bars":
-            self._paint_bars(p, r)
-        elif self.kind == "spectrum":
-            self._paint_spectrum(p, r)
-        elif self.kind == "wave":
-            self._paint_wave(p, r)
+            self._wave(p, r, source.duration())
         else:
-            self._paint_scope(p, r)
-        p.end()
+            self._scope(p, r)
 
-    def _paint_bars(self, p: QPainter, r: QRectF) -> None:
-        n = len(self.state.levels) or min(max(int(r.width() // 16), 24), 80)
-        if not self.state.levels:
+    def _baseline(self, p: QPainter, r: QRectF) -> None:
+        idle = QColor(style.ACCENT_DIM)
+        idle.setAlpha(170)
+        p.fillRect(QRectF(r.left(), r.bottom() - 2, r.width(), 2), idle)
+
+    def _bars(self, p: QPainter, r: QRectF) -> None:
+        n = self._n(r)
+        if len(self.state.levels) != n:
             self.state.update(None, n)
-        gap = max(2.0, r.width() / n * 0.22)
-        bar_w = (r.width() - gap * (n - 1)) / n
-        draw_bars(p, r, self.state, bar_w, gap)
+        grad = QLinearGradient(r.left(), r.bottom(), r.left(), r.top())
+        grad.setColorAt(0.0, QColor(style.ACCENT_DIM))
+        grad.setColorAt(0.55, QColor(style.ACCENT))
+        grad.setColorAt(1.0, QColor(style.ACCENT).lighter(140))
+        brush = QBrush(grad)
+        cap = QColor(style.ACCENT).lighter(150)
+        idle = QColor(style.ACCENT_DIM)
+        idle.setAlpha(170)
+        for i, lv in enumerate(self.state.levels):
+            x = r.left() + i * (self.BAR_W + self.GAP)
+            if lv < 0.01:  # csendben halvány, alacsony oszlop
+                p.fillRect(QRectF(x, r.bottom() - 4, self.BAR_W, 4), idle)
+            else:
+                bh = max(lv * r.height(), 2.0)
+                p.fillRect(QRectF(x, r.bottom() - bh, self.BAR_W, bh), brush)
+            if self.state.peaks[i] > 0.03:  # eső csúcsjelző
+                p.fillRect(QRectF(x, r.bottom() - self.state.peaks[i] * r.height() - 3,
+                                  self.BAR_W, 2), cap)
 
-    def _paint_spectrum(self, p: QPainter, r: QRectF) -> None:
+    def _spectrum(self, p: QPainter, r: QRectF) -> None:
         lv = self.state.levels
-        # vezetővonalak és címkék a logaritmikus frekvenciatengelyen (35 Hz – 16 kHz)
-        lo, hi = math.log(35.0), math.log(16000.0)
-        p.setFont(self.font())
-        for f, label in ((100, "100"), (1000, "1k"), (10000, "10k")):
-            x = r.left() + r.width() * (math.log(f) - lo) / (hi - lo)
-            p.setPen(QPen(QColor(style.LINE), 1))
-            p.drawLine(int(x), int(r.top()), int(x), int(r.bottom()))
-            p.setPen(QColor(style.TEXT2))
-            p.drawText(int(x) + 4, int(r.bottom()) - 4, label)
-        if not lv:
+        if not lv or max(lv) < 0.01:
+            self._baseline(p, r)
             return
         step = r.width() / max(len(lv) - 1, 1)
         line = QPainterPath()
         for i, v in enumerate(lv):
-            pt = (r.left() + i * step, r.bottom() - max(v, 0.012) * r.height())
-            line.moveTo(*pt) if i == 0 else line.lineTo(*pt)
+            x, y = r.left() + i * step, r.bottom() - max(v, 0.02) * r.height()
+            line.moveTo(x, y) if i == 0 else line.lineTo(x, y)
         fill = QPainterPath(line)
         fill.lineTo(r.right(), r.bottom())
         fill.lineTo(r.left(), r.bottom())
         fill.closeSubpath()
         grad = QLinearGradient(0, r.bottom(), 0, r.top())
-        top = QColor(style.ACCENT)
+        top, bottom = QColor(style.ACCENT), QColor(style.ACCENT_DIM)
         top.setAlpha(190)
-        bottom = QColor(style.ACCENT_DIM)
-        bottom.setAlpha(25)
+        bottom.setAlpha(30)
         grad.setColorAt(0, bottom)
         grad.setColorAt(1, top)
         p.fillPath(fill, QBrush(grad))
-        p.setPen(QPen(QColor(style.ACCENT).lighter(135), 2))
+        p.setPen(QPen(QColor(style.ACCENT).lighter(135), 1.5))
         p.setBrush(Qt.NoBrush)
         p.drawPath(line)
 
-    def _paint_wave(self, p: QPainter, r: QRectF) -> None:
+    def _wave(self, p: QPainter, r: QRectF, dur: float) -> None:
+        ov = self.overview
         mid = r.center().y()
-        ov = self._overview
-        dur = self.source.duration()
         if not ov or dur <= 0:
-            p.setPen(QPen(QColor(style.LINE), 2))
-            p.drawLine(int(r.left()), int(mid), int(r.right()), int(mid))
+            self._baseline(p, r)
             return
         lo, hi, ready = ov
         n = len(lo)
         step = r.width() / n
-        play_x = r.left() + r.width() * min(self._pos / dur, 1.0)
+        play_x = r.left() + r.width() * min(self.pos / dur, 1.0)
         played, rest, loading = QColor(style.ACCENT), QColor(style.ACCENT_DIM), QColor(style.LINE)
-        half = r.height() / 2 - 14
+        half = r.height() / 2 - 1
         for i in range(n):
             x = r.left() + i * step
             if i >= ready:  # még nincs kibontva
-                p.fillRect(QRectF(x, mid - 1, max(step - 1, 1), 2), loading)
+                p.fillRect(QRectF(x, mid - 0.5, max(step - 1, 1), 1), loading)
                 continue
             top, bot = mid - hi[i] * half, mid - lo[i] * half
-            color = played if x + step <= play_x else rest
-            p.fillRect(QRectF(x, top, max(step - 1, 1), max(bot - top, 1.5)), color)
-        p.setPen(QPen(QColor(style.TEXT0), 2))
-        p.drawLine(int(play_x), int(r.top()), int(play_x), int(r.bottom() - 14))
-        p.setPen(QColor(style.TEXT2))
-        p.drawText(int(r.left()), int(r.bottom()), fmt_clock(self._pos))
-        p.drawText(QRectF(r.left(), r.bottom() - 14, r.width(), 16),
-                   Qt.AlignRight | Qt.AlignVCenter, fmt_clock(dur))
+            p.fillRect(QRectF(x, top, max(step - 1, 1), max(bot - top, 1.0)),
+                       played if x + step <= play_x else rest)
+        p.setPen(QPen(QColor(style.TEXT0), 1.5))
+        p.drawLine(int(play_x), int(r.top()), int(play_x), int(r.bottom()))
 
-    def _paint_scope(self, p: QPainter, r: QRectF) -> None:
+    def _scope(self, p: QPainter, r: QRectF) -> None:
         mid = r.center().y()
-        p.setPen(QPen(QColor(style.LINE), 1))
-        p.drawLine(int(r.left()), int(mid), int(r.right()), int(mid))
-        w = self._scope
+        w = self.scope
         if w is None or len(w) < 2:
+            p.setPen(QPen(QColor(style.ACCENT_DIM), 1.5))
+            p.drawLine(int(r.left()), int(mid), int(r.right()), int(mid))
             return
         peak = max(float(max(w)), float(-min(w)))
-        self._scope_ref = max(peak, self._scope_ref * 0.97)  # lassan igazodó erősítés
-        gain = min(0.9 / max(self._scope_ref, 0.08), 8.0)
+        self.scope_ref = max(peak, self.scope_ref * 0.97)  # lassan igazodó erősítés
+        gain = min(0.9 / max(self.scope_ref, 0.08), 8.0)
         step = r.width() / (len(w) - 1)
         path = QPainterPath()
         for i, v in enumerate(w):
@@ -369,55 +267,266 @@ class VizCanvas(QWidget):
         glow = QColor(style.ACCENT)
         glow.setAlpha(45)
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(glow, 7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setPen(QPen(glow, 5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.drawPath(path)  # fénylés
-        p.setPen(QPen(QColor(style.ACCENT).lighter(140), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setPen(QPen(QColor(style.ACCENT).lighter(140), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.drawPath(path)
 
 
-# ---------------------------------------------------------------- a lebegő ablak
-class VisualizerWindow(QWidget):
-    """Önálló, átméretezhető ablak, a típus (oszlopok, spektrum…) választható."""
+# ---------------------------------------------------------------- a lejátszósáv fölötti sáv
+class VisualizerBar(QFrame):
+    """A kis vizualizáció-sáv.
+
+    Bal kattintás: vált a típusok között. Jobb kattintás: `winamp_requested` jel.
+    """
+
+    winamp_requested = Signal()
+
+    def __init__(self, settings, source: VizSource) -> None:
+        super().__init__()
+        self.setObjectName("visualizer")
+        self.setFixedHeight(48)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Bal kattintás: váltás a típusok között\n"
+                        "Jobb kattintás: Winamp-szerű vizualizáció külön ablakban")
+        self._settings = settings
+        self.source = source
+        self.message = ""
+        self.renderer = StripRenderer()
+        kind = settings.value("viz/kind", "bars")
+        self.renderer.set_kind(kind if kind in dict(KINDS) else "bars")
+        self._label_until = 0.0  # a típus neve ennyi ideig látszik váltás után
+        self._grace = 0          # indítás után ennyi képkockáig akkor is fut, ha még nincs adat
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000 // FPS)
+        self._timer.timeout.connect(self._tick)
+
+    def _rect(self) -> QRectF:
+        return QRectF(8, 5, self.width() - 16, self.height() - 10)
+
+    def start(self) -> None:
+        self._grace = FPS * 3  # az ffmpeg-nek és az mpv-nek kell egy kis idő az induláshoz
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def _tick(self) -> None:
+        moving = self.renderer.tick(self.source, self._rect())
+        self.update()
+        self._grace = max(self._grace - 1, 0)
+        if not moving and not self._grace:
+            self._timer.stop()
+
+    def next_kind(self) -> None:
+        keys = [k for k, _ in KINDS]
+        nxt = keys[(keys.index(self.renderer.kind) + 1) % len(keys)]
+        self.renderer.set_kind(nxt)
+        self._settings.setValue("viz/kind", nxt)
+        self._label_until = time.monotonic() + 1.4  # röviden kiírjuk, mire váltottunk
+        QTimer.singleShot(1500, self.update)
+        self._tick()  # azonnal rajzolja az új típust, akkor is, ha épp nem szól semmi
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self.next_kind()
+        elif event.button() == Qt.RightButton:
+            self.winamp_requested.emit()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        self.renderer.paint(p, self._rect(), self.source)
+        p.setRenderHint(QPainter.Antialiasing, False)
+        if self.message:
+            p.setPen(QColor(style.TEXT1))
+            p.drawText(self.rect(), Qt.AlignCenter, self.message)
+        elif time.monotonic() < self._label_until:
+            p.setPen(QColor(style.TEXT1))
+            p.drawText(14, 16, dict(KINDS)[self.renderer.kind])
+        p.end()
+
+
+# ---------------------------------------------------------------- Winamp-szerű látvány
+class SwirlPreset:
+    """„Örvény”: visszacsatolásos látvány (MilkDrop-féle). Minden képkocka az előző elforgatott,
+    nagyított, elhalványított másolatára rajzol, ettől lesz a nyomvonalas, alagút-szerű hatás.
+    A hullámforma gyűrűként, a spektrum sugarakként jelenik meg, az ütemre pedig felvillan."""
+
+    name = "Örvény"
+
+    def __init__(self) -> None:
+        self.img: QImage | None = None
+        self._tmp: QImage | None = None
+        self.hue = 0.0
+        self.t = 0.0
+        self.dir = 1
+        self.bass_avg = 0.15
+        self.kick = 0.0
+        self.wave_ref = 0.2
+
+    def step(self, source: VizSource, w: int, h: int) -> None:
+        if self.img is None or (self.img.width(), self.img.height()) != (w, h):
+            self.img = QImage(w, h, QImage.Format_RGB32)
+            self.img.fill(QColor(5, 6, 10))
+            self._tmp = QImage(w, h, QImage.Format_RGB32)
+
+        bars = source.bars(32)
+        wave = source.wave(512)
+        live = bars is not None
+        b = [float(v) for v in bars] if live else [0.0] * 32
+        bass = sum(b[:4]) / 4
+        mid = sum(b[4:14]) / 10
+        treble = sum(b[14:]) / 18
+
+        # ütemérzékelés: a mély hang hirtelen kiugrik az átlagához képest
+        if live and bass > 0.28 and bass > self.bass_avg * 1.3 and self.kick < 0.5:
+            self.kick = 1.0
+            self.hue += 0.07
+            self.dir = -self.dir
+        self.bass_avg = self.bass_avg * 0.94 + bass * 0.06
+        self.kick *= 0.82
+        self.hue = (self.hue + 0.003 + 0.012 * mid) % 1.0
+        self.t += 0.03
+
+        rot = self.dir * (0.4 + 2.2 * treble)           # fok / képkocka
+        zoom = 1.012 + 0.03 * bass + 0.05 * self.kick
+        fade = 0.905 if live else 0.84
+        cx, cy = w / 2, h / 2
+
+        p = QPainter(self._tmp)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.fillRect(0, 0, w, h, QColor(5, 6, 10))
+        p.setOpacity(fade)
+        p.translate(cx, cy)
+        p.rotate(rot)
+        p.scale(zoom, zoom)
+        p.translate(-cx, -cy)
+        p.drawImage(0, 0, self.img)
+        p.resetTransform()
+        p.setOpacity(1.0)
+
+        if live:
+            p.setCompositionMode(QPainter.CompositionMode_Plus)  # a fények összeadódnak
+            p.setRenderHint(QPainter.Antialiasing)
+            radius = min(w, h) * 0.17 * (1 + 0.35 * bass + 0.5 * self.kick)
+            # sugarak: a spektrum
+            for k in range(32):
+                ang = 2 * math.pi * k / 32 + self.t * 0.4
+                length = b[k] * radius * 1.7
+                color = QColor.fromHsvF((self.hue + k / 64) % 1.0, 0.9, 1.0, 0.7)
+                p.setPen(QPen(color, max(2.0, w / 200)))
+                p.drawLine(int(cx + math.cos(ang) * radius), int(cy + math.sin(ang) * radius),
+                           int(cx + math.cos(ang) * (radius + length)),
+                           int(cy + math.sin(ang) * (radius + length)))
+            # gyűrű: a hullámforma
+            if wave is not None and len(wave) > 8:
+                peak = max(float(max(wave)), float(-min(wave)))
+                self.wave_ref = max(peak, self.wave_ref * 0.98)
+                gain = min(0.9 / max(self.wave_ref, 0.1), 6.0)
+                ring = QPainterPath()
+                n = len(wave)
+                for i in range(n + 1):
+                    v = float(wave[i % n]) * gain
+                    ang = 2 * math.pi * i / n
+                    rr = radius * (1 + 0.55 * max(min(v, 1.0), -1.0))
+                    x, y = cx + math.cos(ang) * rr, cy + math.sin(ang) * rr
+                    ring.moveTo(x, y) if i == 0 else ring.lineTo(x, y)
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(QColor.fromHsvF(self.hue, 0.7, 1.0, 0.9), max(2.0, w / 190)))
+                p.drawPath(ring)
+            if self.kick > 0.05:  # ütemre felvillanó, kifelé táguló fényes körvonal
+                flash = QColor.fromHsvF((self.hue + 0.5) % 1.0, 0.75, 1.0, 0.55 * self.kick)
+                p.setBrush(Qt.NoBrush)
+                p.setPen(QPen(flash, max(3.0, w / 90) * self.kick))
+                rr = radius * (1.1 + 1.3 * (1.0 - self.kick))
+                p.drawEllipse(int(cx - rr), int(cy - rr), int(2 * rr), int(2 * rr))
+        p.end()
+        self.img, self._tmp = self._tmp, self.img
+
+
+# Újabb látványok ide vehetők fel: (kulcs, név, osztály). A ←/→ billentyű vált köztük.
+WINAMP_PRESETS = (("swirl", SwirlPreset.name, SwirlPreset),)
+
+
+class WinampCanvas(QWidget):
+    """A Winamp-szerű ablak rajzfelülete."""
+
+    def __init__(self, source: VizSource) -> None:
+        super().__init__()
+        self.source = source
+        self.preset = SwirlPreset()
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000 // FPS)
+        self._timer.timeout.connect(self._tick)
+        self.setMinimumSize(240, 160)
+
+    def set_preset(self, key: str) -> None:
+        for k, _name, cls in WINAMP_PRESETS:
+            if k == key:
+                self.preset = cls()
+                self.update()
+                return
+
+    def start(self) -> None:
+        self._timer.start()
+
+    def stop(self) -> None:
+        self._timer.stop()
+
+    def _tick(self) -> None:
+        # belső felbontás: az ablak fele (gyorsabb, és a puhaság a hatáshoz is illik)
+        w, h = max(self.width() // 2, 160), max(self.height() // 2, 100)
+        if not self.source.message:
+            self.preset.step(self.source, w, h)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(5, 6, 10))
+        img = self.preset.img
+        if img is not None:
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.drawImage(self.rect(), img)
+        if self.source.message or not self.source.playing:
+            p.setPen(QColor(style.TEXT2))
+            text = self.source.message and f"Vizualizáció nem elérhető: {self.source.message}" \
+                or "Indíts el egy számot"
+            p.drawText(self.rect(), Qt.AlignCenter, text)
+        p.end()
+
+
+class WinampWindow(QWidget):
+    """Önálló, átméretezhető ablak a Winamp-szerű vizualizációnak.
+
+    Dupla kattintás vagy F11: teljes képernyő. Esc: kilép a teljes képernyőből, vagy bezár.
+    ←/→: másik látvány (ha több van).
+    """
 
     def __init__(self, source: VizSource, settings, parent=None) -> None:
         super().__init__(parent, Qt.Window)
         self._settings = settings
         self.setWindowTitle("Vinyl – Vizualizáció")
-        self.setMinimumSize(420, 260)
-        self.resize(860, 440)
-
-        self.canvas = VizCanvas(source)
-        kind = settings.value("viz/kind", "bars")
-        if kind not in dict(KINDS):
-            kind = "bars"
-        self.canvas.set_kind(kind)
-
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        group = QButtonGroup(self)
-        group.setExclusive(True)
-        for key, label in KINDS:
-            b = QPushButton(label)
-            b.setCheckable(True)
-            b.setChecked(key == kind)
-            b.clicked.connect(lambda _c=False, k=key: self._set_kind(k))
-            group.addButton(b)
-            row.addWidget(b)
-        row.addStretch(1)
-
+        self.setMinimumSize(320, 220)
+        self.resize(900, 560)
+        self.canvas = WinampCanvas(source)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(10)
-        lay.addLayout(row)
-        lay.addWidget(self.canvas, 1)
-
-        geometry = settings.value("viz/geometry")
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.canvas)
+        self._keys = [k for k, _n, _c in WINAMP_PRESETS]
+        key = settings.value("viz/winamp_preset", self._keys[0])
+        self._index = self._keys.index(key) if key in self._keys else 0
+        self.canvas.set_preset(self._keys[self._index])
+        geometry = settings.value("viz/winamp_geometry")
         if geometry:
             self.restoreGeometry(geometry)
 
-    def _set_kind(self, key: str) -> None:
-        self.canvas.set_kind(key)
-        self._settings.setValue("viz/kind", key)
+    def _toggle_fullscreen(self) -> None:
+        self.showNormal() if self.isFullScreen() else self.showFullScreen()
+
+    def _switch_preset(self, step: int) -> None:
+        self._index = (self._index + step) % len(self._keys)
+        self.canvas.set_preset(self._keys[self._index])
+        self._settings.setValue("viz/winamp_preset", self._keys[self._index])
 
     def showEvent(self, event) -> None:  # noqa: N802
         self.canvas.start()
@@ -425,11 +534,22 @@ class VisualizerWindow(QWidget):
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self.canvas.stop()
-        self._settings.setValue("viz/geometry", self.saveGeometry())
+        if not self.isFullScreen():
+            self._settings.setValue("viz/winamp_geometry", self.saveGeometry())
         super().hideEvent(event)
 
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        self._toggle_fullscreen()
+
     def keyPressEvent(self, event) -> None:  # noqa: N802
-        if event.key() == Qt.Key_Escape:
-            self.close()
+        key = event.key()
+        if key == Qt.Key_Escape:
+            self.showNormal() if self.isFullScreen() else self.close()
+        elif key == Qt.Key_F11:
+            self._toggle_fullscreen()
+        elif key == Qt.Key_Right and len(self._keys) > 1:
+            self._switch_preset(+1)
+        elif key == Qt.Key_Left and len(self._keys) > 1:
+            self._switch_preset(-1)
         else:
             super().keyPressEvent(event)

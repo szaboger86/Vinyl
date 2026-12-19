@@ -55,7 +55,7 @@ except ImportError as exc:  # nincs numpy: a vizualizáció nélkül is megy a p
     SPECTRUM_ERROR = f"hiányzik a numpy ({exc})"
 from ui import style
 from ui.folder_tree import fill_tree
-from ui.visualizer import VisualizerBar, VisualizerWindow, VizSource
+from ui.visualizer import VisualizerBar, VizSource, WinampWindow
 
 VIEWS = ("artist", "album", "folder")  # Előadó / Album / Mappa
 ICON_KEY = Qt.UserRole + 1     # a lista elemének „honnan töltsük az ikont” adata
@@ -252,16 +252,16 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(splitter, 1)
-        self.visualizer = VisualizerBar()
+        self.analyzer = SpectrumAnalyzer() if SpectrumAnalyzer else None
+        self.viz_source = VizSource(self.player, self.analyzer)
+        self.viz_source.on_unavailable = self._viz_unavailable
+        self.viz_window: WinampWindow | None = None
+        self.visualizer = VisualizerBar(self.settings, self.viz_source)
+        self.visualizer.winamp_requested.connect(self._open_visualizer)
         lay.addWidget(self.visualizer)
         lay.addWidget(self._build_player_bar())
         self.setCentralWidget(central)
 
-        self.analyzer = SpectrumAnalyzer() if SpectrumAnalyzer else None
-        self.viz_source = VizSource(self.player, self.analyzer)
-        self.viz_window: VisualizerWindow | None = None
-        self.visualizer.provider = self._viz_frame
-        self.visualizer.clicked.connect(self._open_visualizer)
         if not self.analyzer:
             self._viz_unavailable(SPECTRUM_ERROR)
 
@@ -845,7 +845,7 @@ class MainWindow(QMainWindow):
         for w in (self.artist_list, self.album_list, self.folder_tree, self.album_grid):
             w.blockSignals(True)
         if self.viz_window:
-            self.viz_window.close()  # bezáráskor elmenti a méretét és a típust is
+            self.viz_window.close()  # bezáráskor elmenti a méretét is
         self._save_layout()
         self.settings.sync()
         if self.analyzer:
@@ -1153,20 +1153,14 @@ class MainWindow(QMainWindow):
         """Kiírja, miért nem működik a vizualizáció – hogy ne tűnjön úgy, mintha nem is lenne."""
         msg = f"Vizualizáció nem elérhető: {reason}"
         self.visualizer.message = msg
-        self.viz_source.message = msg
+        self.viz_source.message = reason
         self.visualizer.update()
         self.statusBar().showMessage(f"{msg}. A requirements.txt telepítése pótolja.", 15000)
 
-    def _viz_frame(self, n: int):
-        """A kis sávnak: a pillanatnyi oszlopmagasságok (szünetben/megállva None)."""
-        if self.analyzer and not self.analyzer.available and not self.visualizer.message:
-            self._viz_unavailable("nem található az ffmpeg (sudo apt install ffmpeg)")
-        return self.viz_source.bars(n)
-
     def _open_visualizer(self) -> None:
-        """A sávra kattintva: a nagy, átméretezhető vizualizációs ablak."""
+        """Jobb kattintás a sávon: a Winamp-szerű vizualizáció külön ablakban."""
         if self.viz_window is None:
-            self.viz_window = VisualizerWindow(self.viz_source, self.settings, self)
+            self.viz_window = WinampWindow(self.viz_source, self.settings, self)
         self.viz_window.show()
         self.viz_window.raise_()
         self.viz_window.activateWindow()
