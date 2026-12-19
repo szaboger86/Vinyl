@@ -160,6 +160,9 @@ QLabel#sectionTitle {{ color: {TEXT2}; font-size: 10px; letter-spacing: 1px; }}
 QFrame#sidebar, QFrame#rightPanel, QFrame#playerBar {{ background: {BG1}; }}
 QFrame#playerBar QWidget, QFrame#sidebar QWidget, QFrame#rightPanel QWidget,
 QWidget#topbar QWidget {{ background: transparent; }}
+/* a fenti átlátszó háttér a menüket is érintené (a menüsor menüi a felső sáv gyerekei) */
+QWidget#topbar QMenu, QFrame#sidebar QMenu, QFrame#rightPanel QMenu,
+QFrame#playerBar QMenu {{ background: {BG2}; }}
 QFrame#playerBar QPushButton#flat:checked {{
     background: {ACCENT_DIM}; color: {CHECKED_TEXT}; border-radius: 6px;
 }}
