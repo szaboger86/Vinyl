@@ -1,9 +1,13 @@
 """A Vinyl főablak váza: csak helykitöltők, zene és lejátszás még nincs."""
 
+import zlib
+from pathlib import Path
+
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QLinearGradient, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -20,6 +24,8 @@ from PySide6.QtWidgets import (
 )
 
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
+from library.db import Library
+from library.worker import ScanWorker
 from ui import style
 
 # Helykitöltő borítók színei
@@ -40,6 +46,19 @@ def cover_pixmap(c1: str, c2: str, size: int) -> QPixmap:
     p.fillRect(0, 0, size, size, grad)
     p.end()
     return pm
+
+
+def cover_for(name: str, size: int) -> QPixmap:
+    """Amíg nincs valódi borító: az album nevéből képzett, mindig ugyanaz a színátmenet."""
+    c1, c2 = COVER_COLORS[zlib.crc32(name.encode()) % len(COVER_COLORS)]
+    return cover_pixmap(c1, c2, size)
+
+
+def fmt_time(seconds: float) -> str:
+    seconds = int(round(seconds or 0))
+    h, rest = divmod(seconds, 3600)
+    m, sec = divmod(rest, 60)
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
 
 
 def separator() -> QFrame:
@@ -79,6 +98,10 @@ class MainWindow(QMainWindow):
         self.resize(1280, 780)
         self.setMinimumSize(900, 560)
 
+        self.library = Library()
+        self.worker: ScanWorker | None = None
+        self.current_artist: str | None = None
+
         self._build_top_bar()
 
         # --- három oszlop ---
@@ -101,13 +124,21 @@ class MainWindow(QMainWindow):
         lay.addWidget(self._build_player_bar())
         self.setCentralWidget(central)
 
+        self.reload_library()
+
     # ---------- felső sáv: menü + keresés ----------
     def _build_top_bar(self) -> None:
         menubar = QMenuBar()
 
         file_menu = menubar.addMenu("Fájl")
-        file_menu.addAction("Mappa hozzáadása a tárhoz…")
-        file_menu.addAction("Könyvtár frissítése").setShortcut(QKeySequence("F5"))
+        self.add_folder_action = QAction("Mappa hozzáadása a tárhoz…", self)
+        self.add_folder_action.setShortcut(QKeySequence("Ctrl+O"))
+        self.add_folder_action.triggered.connect(self.add_folder)
+        file_menu.addAction(self.add_folder_action)
+        self.rescan_action = QAction("Könyvtár frissítése", self)
+        self.rescan_action.setShortcut(QKeySequence("F5"))
+        self.rescan_action.triggered.connect(self.rescan)
+        file_menu.addAction(self.rescan_action)
         file_menu.addSeparator()
         quit_action = QAction("Kilépés", self)
         quit_action.setShortcut(QKeySequence("Ctrl+Q"))
@@ -173,18 +204,15 @@ class MainWindow(QMainWindow):
         lay.addLayout(switch)
         lay.addWidget(separator())
 
-        lst = QListWidget()
-        for name in ("Amon Tobin", "Aphex Twin", "Boards of Canada", "Bonobo",
-                     "Cornelius", "Four Tet", "Fennesz", "Mogwai", "Nils Frahm", "Tycho"):
-            lst.addItem(name)
-        lst.setCurrentRow(4)
-        lay.addWidget(lst, 1)
+        self.artist_list = QListWidget()
+        self.artist_list.currentItemChanged.connect(self._artist_selected)
+        lay.addWidget(self.artist_list, 1)
 
         lay.addWidget(separator())
-        foot = QLabel("  34 előadó  ·  186 album")
-        foot.setObjectName("dim")
-        foot.setFixedHeight(28)
-        lay.addWidget(foot)
+        self.sidebar_footer = QLabel()
+        self.sidebar_footer.setObjectName("dim")
+        self.sidebar_footer.setFixedHeight(28)
+        lay.addWidget(self.sidebar_footer)
         return box
 
     # ---------- közép ----------
@@ -196,19 +224,20 @@ class MainWindow(QMainWindow):
 
         head = QHBoxLayout()
         head.setContentsMargins(24, 14, 24, 10)
-        title = QLabel("Cornelius")
-        title.setObjectName("title")
-        sub = QLabel("3 album · 1997–2006")
-        sub.setObjectName("dim")
+        self.center_title = QLabel()
+        self.center_title.setObjectName("title")
+        self.center_sub = QLabel()
+        self.center_sub.setObjectName("dim")
         head.setSpacing(12)
-        head.addWidget(title)
-        head.addWidget(sub, 0, Qt.AlignBottom)
+        head.addWidget(self.center_title)
+        head.addWidget(self.center_sub, 0, Qt.AlignBottom)
         head.addStretch(1)
         lay.addLayout(head)
         lay.addWidget(separator())
 
         # albumrács
-        grid = QListWidget()
+        self.album_grid = QListWidget()
+        grid = self.album_grid
         grid.setViewMode(QListWidget.IconMode)
         grid.setResizeMode(QListWidget.Adjust)
         grid.setMovement(QListWidget.Static)
@@ -216,44 +245,162 @@ class MainWindow(QMainWindow):
         grid.setGridSize(QSize(172, 200))
         grid.setSpacing(6)
         grid.setWordWrap(True)
-        grid.setContentsMargins(18, 14, 18, 0)
-        albums = [("Fantasma", 1997), ("Point", 2001), ("Sensuous", 2006),
-                  ("Album 4", 2010), ("Album 5", 2012), ("Album 6", 2015),
-                  ("Album 7", 2018), ("Album 8", 2021)]
-        for (name, year), (c1, c2) in zip(albums, COVER_COLORS):
-            item = QListWidgetItem(QIcon(cover_pixmap(c1, c2, 148)), f"{name}\n{year}")
-            item.setTextAlignment(Qt.AlignHCenter)
-            grid.addItem(item)
-        grid.setCurrentRow(1)
+        grid.currentItemChanged.connect(self._album_selected)
         lay.addWidget(grid, 3)
 
-        # „kinyitott” album: számlista (helykitöltő)
+        # „kinyitott” album: számlista
         lay.addWidget(separator())
         opened = QWidget()
         orow = QHBoxLayout(opened)
         orow.setContentsMargins(24, 14, 24, 14)
         orow.setSpacing(18)
-        cover = QLabel()
-        cover.setPixmap(cover_pixmap(*COVER_COLORS[1], 120))
-        cover.setFixedSize(120, 120)
-        orow.addWidget(cover, 0, Qt.AlignTop)
+        self.open_cover = QLabel()
+        self.open_cover.setFixedSize(120, 120)
+        orow.addWidget(self.open_cover, 0, Qt.AlignTop)
 
         info = QVBoxLayout()
-        h = QLabel("Point")
-        h.setStyleSheet("font-size: 17px; font-weight: 600;")
-        meta = QLabel("Cornelius · 2001 · 44:12")
-        meta.setObjectName("dim")
-        info.addWidget(h)
-        info.addWidget(meta)
-        tracks = QListWidget()
-        for n, (t, d) in enumerate([("Bug House", "4:58"), ("Point of View Point", "3:41"),
-                                    ("Brazil", "3:20"), ("Smoke", "4:07"),
-                                    ("Drop", "5:33"), ("Tone Twilight Zone", "4:44")], 1):
-            tracks.addItem(f"{n:02d}    {t}    —    {d}")
-        info.addWidget(tracks, 1)
+        self.open_title = QLabel()
+        self.open_title.setStyleSheet("font-size: 17px; font-weight: 600;")
+        self.open_meta = QLabel()
+        self.open_meta.setObjectName("dim")
+        info.addWidget(self.open_title)
+        info.addWidget(self.open_meta)
+        self.track_list = QListWidget()
+        info.addWidget(self.track_list, 1)
         orow.addLayout(info, 1)
         lay.addWidget(opened, 2)
         return box
+
+    # ---------- zenetár ----------
+    def add_folder(self) -> None:
+        """Mappa-tallózó ablak: kiválasztott mappa felvétele és beolvasása."""
+        if self.worker:
+            return
+        start = str(Path.home() / "Zenék") if (Path.home() / "Zenék").is_dir() else str(Path.home())
+        path = QFileDialog.getExistingDirectory(self, "Zenemappa kiválasztása", start)
+        if not path:
+            return
+        folder_id, state = self.library.add_folder(path)
+        if state == "exists":
+            self.statusBar().showMessage("Ez a mappa (vagy egy fölötte lévő) már a tárban van.", 6000)
+            return
+        self._start_scan([folder_id])
+
+    def rescan(self) -> None:
+        """Az összes felvett mappa újraolvasása (csak a változásokat)."""
+        if self.worker:
+            return
+        if not self.library.folders():
+            self.statusBar().showMessage("Még nincs mappa a tárban – Fájl → Mappa hozzáadása.", 6000)
+            return
+        self._start_scan(None)
+
+    def _start_scan(self, folder_ids: list[int] | None) -> None:
+        self.add_folder_action.setEnabled(False)
+        self.rescan_action.setEnabled(False)
+        self.worker = ScanWorker(folder_ids)
+        self.worker.folder_started.connect(lambda p: self.statusBar().showMessage(f"Beolvasás: {p}"))
+        self.worker.progress.connect(
+            lambda done, total, _f: self.statusBar().showMessage(f"Beolvasás… {done} / {total} fájl")
+        )
+        self.worker.finished_scan.connect(self._scan_finished)
+        self.worker.start()
+
+    def _scan_finished(self, stats) -> None:
+        self.worker.wait()
+        self.worker = None
+        self.add_folder_action.setEnabled(True)
+        self.rescan_action.setEnabled(True)
+        self.reload_library()
+        msg = f"Kész: {stats.new_or_changed} új/módosított szám"
+        if stats.removed:
+            msg += f", {stats.removed} eltűnt"
+        if stats.unreadable:
+            msg += f", {stats.unreadable} fájl címkéje nem olvasható"
+        self.statusBar().showMessage(msg, 10000)
+
+    def reload_library(self) -> None:
+        """A bal lista és a számlálók újratöltése az adatbázisból."""
+        artists, albums, tracks = self.library.totals()
+        self.sidebar_footer.setText(f"  {artists} előadó  ·  {albums} album  ·  {tracks} szám")
+        keep = self.current_artist
+        self.artist_list.blockSignals(True)
+        self.artist_list.clear()
+        for name, n_albums in self.library.artists():
+            item = QListWidgetItem(name)
+            item.setData(Qt.UserRole, name)
+            item.setToolTip(f"{n_albums} album")
+            self.artist_list.addItem(item)
+        self.artist_list.blockSignals(False)
+
+        if not tracks:
+            self.current_artist = None
+            self.album_grid.clear()
+            self.track_list.clear()
+            self.open_cover.clear()
+            self.open_title.clear()
+            self.open_meta.clear()
+            self.center_title.setText("Üres a zenetár")
+            self.center_sub.setText("Fájl → Mappa hozzáadása a tárhoz…")
+            return
+        row = 0
+        for i in range(self.artist_list.count()):
+            if self.artist_list.item(i).data(Qt.UserRole) == keep:
+                row = i
+                break
+        self.artist_list.setCurrentRow(row)
+        self._artist_selected(self.artist_list.currentItem(), None)
+
+    def _artist_selected(self, item, _previous) -> None:
+        if item is None:
+            return
+        artist = item.data(Qt.UserRole)
+        self.current_artist = artist
+        albums = self.library.albums(artist)
+        years = [a[1] for a in albums if a[1]]
+        span = ""
+        if years:
+            span = f" · {min(years)}" if min(years) == max(years) else f" · {min(years)}–{max(years)}"
+        self.center_title.setText(artist)
+        self.center_sub.setText(f"{len(albums)} album{span}")
+
+        self.album_grid.blockSignals(True)
+        self.album_grid.clear()
+        for name, year, n, _dur in albums:
+            it = QListWidgetItem(QIcon(cover_for(name, 148)), f"{name}\n{year or ''}")
+            it.setTextAlignment(Qt.AlignHCenter)
+            it.setData(Qt.UserRole, name)
+            it.setToolTip(f"{n} szám")
+            self.album_grid.addItem(it)
+        self.album_grid.blockSignals(False)
+        if albums:
+            self.album_grid.setCurrentRow(0)
+            self._album_selected(self.album_grid.currentItem(), None)
+
+    def _album_selected(self, item, _previous) -> None:
+        if item is None or self.current_artist is None:
+            return
+        album = item.data(Qt.UserRole)
+        tracks = self.library.tracks(self.current_artist, album)
+        total = sum(t[3] for t in tracks)
+        self.open_cover.setPixmap(cover_for(album, 120))
+        self.open_title.setText(album)
+        self.open_meta.setText(f"{self.current_artist} · {len(tracks)} szám · {fmt_time(total)}")
+        self.track_list.clear()
+        for n, (no, title, _artist, dur, path) in enumerate(tracks, 1):
+            row = QListWidgetItem(f"{no or n:02d}    {title}    —    {fmt_time(dur)}")
+            row.setToolTip(path)
+            self.track_list.addItem(row)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self.worker:
+            self.worker.stop()
+            self.worker.wait()
+        # bezáráskor a listák már ne kérdezzenek az (épp lezárt) adatbázisból
+        self.artist_list.blockSignals(True)
+        self.album_grid.blockSignals(True)
+        self.library.close()
+        super().closeEvent(event)
 
     # ---------- jobb panel ----------
     def _build_right_panel(self) -> QWidget:
