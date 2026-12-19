@@ -47,8 +47,10 @@ from player.engine import MPV_ERROR, Player
 
 try:
     from player.spectrum import SpectrumAnalyzer
-except ImportError:  # nincs numpy: a vizualizáció nélkül is megy a program
+    SPECTRUM_ERROR = ""
+except ImportError as exc:  # nincs numpy: a vizualizáció nélkül is megy a program
     SpectrumAnalyzer = None
+    SPECTRUM_ERROR = f"hiányzik a numpy ({exc})"
 from ui import style
 from ui.folder_tree import fill_tree
 
@@ -199,6 +201,7 @@ class VisualizerBar(QFrame):
         self.setFixedHeight(48)
         self.provider = None
         self._levels = []
+        self.message = ""  # ha nem tud működni, ez áll a sávban (pl. hiányzó csomag)
         self._grace = 0  # indítás után ennyi képkockáig akkor is fut, ha még nincs adat
         self._timer = QTimer(self)
         self._timer.setInterval(1000 // self.FPS)
@@ -236,12 +239,14 @@ class VisualizerBar(QFrame):
         super().paintEvent(event)
         p = QPainter(self)
         low, high = QColor(style.ACCENT_DIM), QColor(style.ACCENT)
+        idle = QColor(style.ACCENT_DIM)
+        idle.setAlpha(170)
         h = self.height()
         n = len(self._levels)
         for i, lv in enumerate(self._levels):
             bh = max(int(lv * (h - 8)), 2)  # álló helyzetben is látszik egy vékony csík
-            if lv < 0.01:  # csendben csak egy halvány vonal
-                p.fillRect(8 + i * (self.BAR_W + self.GAP), h - 6, self.BAR_W, 2, QColor(style.LINE))
+            if lv < 0.01:  # csendben alacsony, halvány oszlopok: látszik, hogy itt a vizualizáció
+                p.fillRect(8 + i * (self.BAR_W + self.GAP), h - 8, self.BAR_W, 4, idle)
                 continue
             color = QColor(
                 int(low.red() + (high.red() - low.red()) * lv),
@@ -249,8 +254,12 @@ class VisualizerBar(QFrame):
                 int(low.blue() + (high.blue() - low.blue()) * lv),
             )
             p.fillRect(8 + i * (self.BAR_W + self.GAP), h - 4 - bh, self.BAR_W, bh, color)
-        if not n:
-            p.fillRect(8, h - 6, self.width() - 16, 2, QColor(style.LINE))
+        if not n:  # az első kirajzolás előtt: ugyanaz a halvány sáv
+            for i in range(self._bar_count()):
+                p.fillRect(8 + i * (self.BAR_W + self.GAP), h - 8, self.BAR_W, 4, idle)
+        if self.message:
+            p.setPen(QColor(style.TEXT1))
+            p.drawText(self.rect(), Qt.AlignCenter, self.message)
         p.end()
 
 
@@ -320,6 +329,8 @@ class MainWindow(QMainWindow):
 
         self.analyzer = SpectrumAnalyzer() if SpectrumAnalyzer else None
         self.visualizer.provider = self._viz_frame
+        if not self.analyzer:
+            self._viz_unavailable(SPECTRUM_ERROR)
 
         if self.player:
             p = self.player
@@ -1105,8 +1116,17 @@ class MainWindow(QMainWindow):
         self._duration = dur
         self.time_right.setText(fmt_time(dur))
 
+    def _viz_unavailable(self, reason: str) -> None:
+        """Kiírja, miért nem működik a vizualizáció – hogy ne tűnjön úgy, mintha nem is lenne."""
+        self.visualizer.message = f"Vizualizáció nem elérhető: {reason}"
+        self.visualizer.update()
+        self.statusBar().showMessage(
+            f"Vizualizáció nem elérhető: {reason}. A requirements.txt telepítése pótolja.", 15000)
+
     def _viz_frame(self, n: int):
         """A vizualizációnak: a pillanatnyi oszlopmagasságok (szünetben/megállva None)."""
+        if self.analyzer and not self.analyzer.available and not self.visualizer.message:
+            self._viz_unavailable("nem található az ffmpeg (sudo apt install ffmpeg)")
         if not (self.analyzer and self.player and self.player.is_playing):
             return None
         pos = self.player.position()
