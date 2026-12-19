@@ -72,6 +72,31 @@ QTreeWidget::item:hover {{ background: {BG2}; color: {TEXT0}; }}
 QTreeWidget::item:selected {{ background: {BG2}; color: {TEXT0}; }}
 QStackedWidget {{ background: transparent; }}
 
+QWidget:disabled {{ color: {TEXT2}; }}
+
+QTabWidget::pane {{ border: 1px solid {LINE}; border-radius: 6px; top: -1px; background: {BG1}; }}
+QTabBar::tab {{
+    background: transparent; color: {TEXT1}; padding: 8px 20px;
+    border: none; border-bottom: 2px solid transparent;
+}}
+QTabBar::tab:selected {{ color: {TEXT0}; border-bottom: 2px solid {ACCENT}; }}
+QTabBar::tab:hover:!selected {{ color: {TEXT0}; }}
+QWidget#page {{ background: transparent; }}
+
+QCheckBox, QRadioButton {{ spacing: 10px; background: transparent; }}
+QCheckBox::indicator, QRadioButton::indicator {{ width: 16px; height: 16px; }}
+QCheckBox::indicator {{ border: 1px solid #4a5160; border-radius: 4px; background: {BG0}; }}
+QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
+QCheckBox::indicator:disabled {{ border-color: {LINE}; background: {BG1}; }}
+QCheckBox::indicator:checked:disabled {{ background: {ACCENT_DIM}; border-color: {ACCENT_DIM}; }}
+QRadioButton::indicator {{ border: 1px solid #4a5160; border-radius: 9px; background: {BG0}; }}
+QRadioButton::indicator:checked {{
+    border-color: {ACCENT};
+    background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+        stop:0 {ACCENT}, stop:0.45 {ACCENT}, stop:0.55 {BG0}, stop:1 {BG0});
+}}
+QRadioButton::indicator:disabled {{ border-color: {LINE}; }}
+
 QScrollBar:vertical {{ background: transparent; width: 8px; }}
 QScrollBar::handle:vertical {{ background: {LINE}; border-radius: 4px; min-height: 20px; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}

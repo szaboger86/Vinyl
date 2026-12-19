@@ -7,6 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import (
+    QGuiApplication,
     QAction,
     QActionGroup,
     QColor,
@@ -19,6 +20,7 @@ from PySide6.QtGui import (
     QShortcut,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QFileDialog,
     QFrame,
@@ -29,11 +31,13 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMenuBar,
     QPushButton,
     QSlider,
     QStyle,
     QStyleOptionSlider,
+    QSystemTrayIcon,
     QTreeWidget,
     QSplitter,
     QStackedWidget,
@@ -55,6 +59,8 @@ except ImportError as exc:  # nincs numpy: a vizualizáció nélkül is megy a p
     SPECTRUM_ERROR = f"hiányzik a numpy ({exc})"
 from ui import style
 from ui.folder_tree import fill_tree
+from ui.icons import app_icon
+from ui.settings_dialog import SettingsDialog
 from ui.visualizer import VisualizerBar, VizSource, WinampCanvas, WinampWindow
 
 VIEWS = ("artist", "album", "folder")  # Előadó / Album / Mappa
@@ -202,6 +208,11 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("Vinyl", "Vinyl")
         self.muted = self.settings.value("muted", False, type=bool)
         self.query = ""  # a szűrősáv aktuális szövege
+        self.tray: QSystemTrayIcon | None = None
+        self._quitting = False       # igaz, ha tényleg ki akarunk lépni (nem csak a tálcára zárni)
+        self._close_to_tray = False
+        self._cleaned = False        # a takarítás csak egyszer fusson le
+        self.setWindowIcon(app_icon())
         self.view = self.settings.value("view", "artist")
         if self.view not in VIEWS:
             self.view = "artist"
@@ -291,6 +302,7 @@ class MainWindow(QMainWindow):
         self.reload_library()
         if self.settings.value("viz/docked", False, type=bool):
             self._dock_viz()  # legutóbb dokkolva maradt: úgy indul
+        self._build_tray()
 
     # ---------- felső sáv: menü + keresés ----------
     def _build_top_bar(self) -> None:
@@ -308,7 +320,7 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         quit_action = QAction("Kilépés", self)
         quit_action.setShortcut(QKeySequence("Ctrl+Q"))
-        quit_action.triggered.connect(self.close)
+        quit_action.triggered.connect(self._quit)
         file_menu.addAction(quit_action)
 
         view_menu = menubar.addMenu("Nézet")
@@ -336,7 +348,10 @@ class MainWindow(QMainWindow):
         tools_menu.addAction("Equalizer…")
         tools_menu.addAction("Audio kimenet…")
         tools_menu.addSeparator()
-        tools_menu.addAction("Beállítások…")
+        settings_action = QAction("Beállítások…", self)
+        settings_action.setShortcut(QKeySequence("Ctrl+,"))
+        settings_action.triggered.connect(self._open_settings)
+        tools_menu.addAction(settings_action)
 
         search = QLineEdit()
         self.search_edit = search
@@ -885,7 +900,75 @@ class MainWindow(QMainWindow):
             self._save_layout()  # elrejtés előtt, amíg a méretek még épek
         self.right_panel.setVisible(on)
 
+    # ---------- tálcaikon, beállítások, kilépés ----------
+    def _build_tray(self) -> None:
+        self.tray = QSystemTrayIcon(app_icon(), self)
+        self.tray.setToolTip("Vinyl")
+        self.tray_menu = QMenu()  # a QSystemTrayIcon nem birtokolja: tartanunk kell
+        self.tray_menu.addAction("Megnyitás / elrejtés").triggered.connect(self._toggle_window)
+        self.tray_menu.addSeparator()
+        self.tray_menu.addAction("Lejátszás / szünet").triggered.connect(self.toggle_play)
+        self.tray_menu.addAction("Előző").triggered.connect(self.previous_track)
+        self.tray_menu.addAction("Következő").triggered.connect(self.next_track)
+        self.tray_menu.addSeparator()
+        self.tray_menu.addAction("Kilépés").triggered.connect(self._quit)
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self._tray_activated)
+        self.apply_general_settings()
+
+    def apply_general_settings(self) -> None:
+        """Az Általános fül beállításainak életbe léptetése."""
+        available = QSystemTrayIcon.isSystemTrayAvailable()
+        show = available and self.settings.value("general/tray_icon", False, type=bool)
+        self.tray.setVisible(show)
+        # tálcaikon nélkül a bezárás a tálcára kizárná magát az ablakból: csak akkor él, ha látszik az ikon
+        self._close_to_tray = show and self.settings.value("general/close_to_tray", False, type=bool)
+
+    def _open_settings(self) -> None:
+        dialog = SettingsDialog(self.settings, QSystemTrayIcon.isSystemTrayAvailable(), self)
+        if dialog.exec():
+            self.apply_general_settings()
+
+    def _toggle_window(self) -> None:
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+    def _tray_activated(self, reason) -> None:
+        if reason == QSystemTrayIcon.Trigger:          # bal kattintás
+            self._toggle_window()
+        elif reason == QSystemTrayIcon.MiddleClick:    # középső: lejátszás / szünet
+            self.toggle_play()
+
+    def _hide_to_tray(self) -> None:
+        self.hide()
+        if not self.settings.value("general/tray_hint_shown", False, type=bool):
+            self.settings.setValue("general/tray_hint_shown", True)
+            self.tray.showMessage("Vinyl", "A program a tálcán fut tovább. "
+                                  "Kilépés: jobb kattintás a tálcaikonon.",
+                                  QSystemTrayIcon.Information, 5000)
+
+    def _quit(self) -> None:
+        """Valódi kilépés (a tálcára zárás megkerülésével)."""
+        self._quitting = True
+        self.close()
+        QApplication.quit()
+
     def closeEvent(self, event) -> None:  # noqa: N802
+        # az ablak bezárása a tálcára küldi, kivéve valódi kilépéskor és munkamenet-lezáráskor
+        if (self._close_to_tray and not self._quitting and self.tray.isVisible()
+                and not QGuiApplication.instance().isSavingSession()):
+            event.ignore()
+            self._hide_to_tray()
+            return
+        if self._cleaned:
+            super().closeEvent(event)
+            return
+        self._cleaned = True
+        self.tray.hide()  # ne maradjon szellemikon a tálcán
         if self.worker:
             self.worker.stop()
             self.worker.wait()
@@ -1158,6 +1241,8 @@ class MainWindow(QMainWindow):
         self.playlist_list.setCurrentRow(i)
         self.np_title.setText(t["title"])
         self.np_artist.setText(f"{t['artist']} — {t['album']}")
+        if self.tray:
+            self.tray.setToolTip(f"Vinyl\n{t['title']} — {t['artist']}")
         self.np_cover.setPixmap(cover_for(t["album"], 46, t["path"]))
         self.info_cover.setPixmap(cover_for(t["album"], 150, t["path"]))
         self.time_left.setText("0:00")

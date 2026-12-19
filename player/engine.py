@@ -26,6 +26,9 @@ class Player(QObject):
         super().__init__()
         if mpv is None:
             raise RuntimeError(MPV_ERROR)
+        # ezeknek az mpv létrehozása előtt kell létezniük: az mpv szála azonnal hívja a figyelőket
+        self._closed = False  # leállítás után minden lekérdezés biztonságos alapértéket ad
+        self.volume = 100
         # az mpv megköveteli a „C” számformátumot (a Qt átállítja)
         locale.setlocale(locale.LC_NUMERIC, "C")
         self._mpv = mpv.MPV(
@@ -37,8 +40,6 @@ class Player(QObject):
         self._mpv.observe_property("pause", self._on_pause)
         self._mpv.observe_property("idle-active", self._on_pause)
         self._mpv.event_callback("end-file")(self._on_end)
-        self.volume = 100
-        self._closed = False  # leállítás után minden lekérdezés biztonságos alapértéket ad
 
     # ---------- visszahívások (az mpv szálából) ----------
     def _on_pos(self, _name, value) -> None:
