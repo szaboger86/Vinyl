@@ -62,8 +62,8 @@ class SettingsDialog(QDialog):
         g.addStretch(1)
         tabs.addTab(general, "Általános")
 
-        self.tray_cb.setChecked(settings.value("general/tray_icon", False, type=bool))
-        self.close_cb.setChecked(settings.value("general/close_to_tray", False, type=bool))
+        self.tray_cb.setChecked(settings.value("options/tray_icon", False, type=bool))
+        self.close_cb.setChecked(settings.value("options/close_to_tray", False, type=bool))
         # a „Bezárás a tálcára” csak akkor kapcsolható, ha van tálcaikon
         self.tray_cb.setEnabled(tray_available)
         self.close_cb.setEnabled(tray_available and self.tray_cb.isChecked())
@@ -104,7 +104,7 @@ class SettingsDialog(QDialog):
 
     def accept(self) -> None:
         s = self._settings
-        s.setValue("general/tray_icon", self.tray_cb.isChecked())
-        s.setValue("general/close_to_tray", self.close_cb.isChecked())
+        s.setValue("options/tray_icon", self.tray_cb.isChecked())
+        s.setValue("options/close_to_tray", self.close_cb.isChecked())
         s.setValue("appearance/theme", "light" if self.light_rb.isChecked() else "dark")
         super().accept()

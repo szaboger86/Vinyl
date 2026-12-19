@@ -74,6 +74,9 @@ def find_audio_files(root: str) -> list[str]:
     found = []
     for dirpath, _dirs, files in os.walk(root):
         for name in files:
+            # „._” = macOS AppleDouble metaadat-fájl (nem zene), csak a nevét kölcsönzi
+            if name.startswith("._"):
+                continue
             if Path(name).suffix.lower() in AUDIO_EXTENSIONS:
                 found.append(os.path.join(dirpath, name))
     return sorted(found)

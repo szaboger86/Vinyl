@@ -207,6 +207,7 @@ class MainWindow(QMainWindow):
         self.current_artist: str | None = None
         self.settings = QSettings("Vinyl", "Vinyl")
         self.muted = self.settings.value("muted", False, type=bool)
+        self._migrate_settings()
         self.query = ""  # a szűrősáv aktuális szövege
         self._badge_paths: list[str] = []
         self.tray: QSystemTrayIcon | None = None
@@ -901,6 +902,16 @@ class MainWindow(QMainWindow):
         self.right_panel.setVisible(on)
 
     # ---------- tálcaikon, beállítások, kilépés ----------
+    def _migrate_settings(self) -> None:
+        """Régi hibás kulcsnevek átemelése. A „general/…” kulcsokat a Qt a fájlba `[%General]`
+        néven írta, de „General/…” (nagy G) néven olvasta vissza, így sosem találta meg őket."""
+        for key in ("tray_icon", "close_to_tray", "tray_hint_shown"):
+            old = f"General/{key}"
+            if self.settings.contains(old):
+                if not self.settings.contains(f"options/{key}"):
+                    self.settings.setValue(f"options/{key}", self.settings.value(old))
+                self.settings.remove(old)
+
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(app_icon(), self)
         self.tray.setToolTip("Vinyl")
@@ -919,10 +930,10 @@ class MainWindow(QMainWindow):
     def apply_general_settings(self) -> None:
         """Az Általános fül beállításainak életbe léptetése."""
         available = QSystemTrayIcon.isSystemTrayAvailable()
-        show = available and self.settings.value("general/tray_icon", False, type=bool)
+        show = available and self.settings.value("options/tray_icon", False, type=bool)
         self.tray.setVisible(show)
         # tálcaikon nélkül a bezárás a tálcára kizárná magát az ablakból: csak akkor él, ha látszik az ikon
-        self._close_to_tray = show and self.settings.value("general/close_to_tray", False, type=bool)
+        self._close_to_tray = show and self.settings.value("options/close_to_tray", False, type=bool)
 
     def _open_settings(self) -> None:
         dialog = SettingsDialog(self.settings, QSystemTrayIcon.isSystemTrayAvailable(), self)
@@ -959,8 +970,8 @@ class MainWindow(QMainWindow):
 
     def _hide_to_tray(self) -> None:
         self.hide()
-        if not self.settings.value("general/tray_hint_shown", False, type=bool):
-            self.settings.setValue("general/tray_hint_shown", True)
+        if not self.settings.value("options/tray_hint_shown", False, type=bool):
+            self.settings.setValue("options/tray_hint_shown", True)
             self.tray.showMessage("Vinyl", "A program a tálcán fut tovább. "
                                   "Kilépés: jobb kattintás a tálcaikonon.",
                                   QSystemTrayIcon.Information, 5000)
