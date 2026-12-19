@@ -110,11 +110,11 @@ class Library:
         ).fetchall()
         return sorted(rows, key=lambda r: r[0].casefold())
 
-    def albums(self, artist: str, query: str = "") -> list[tuple[str, int | None, int, float]]:
-        """(album, év, számok száma, hossz mp) – évszám, majd név szerint."""
+    def albums(self, artist: str, query: str = "") -> list[tuple[str, int | None, int, float, str]]:
+        """(album, év, számok száma, hossz mp, egy példa-fájl útja) – évszám, majd név szerint."""
         cond, args = self._filter(query)
         rows = self.conn.execute(
-            f"""SELECT album, MIN(year), COUNT(*), COALESCE(SUM(duration), 0)
+            f"""SELECT album, MIN(year), COUNT(*), COALESCE(SUM(duration), 0), MIN(path)
                 FROM tracks WHERE group_artist = ?{cond} GROUP BY album""",
             [artist, *args],
         ).fetchall()

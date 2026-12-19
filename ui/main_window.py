@@ -4,7 +4,17 @@ import zlib
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QShortcut, QColor, QIcon, QKeySequence, QLinearGradient, QPainter, QPixmap
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QIcon,
+    QImageReader,
+    QKeySequence,
+    QLinearGradient,
+    QPainter,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFileDialog,
@@ -26,6 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
+from library.covers import cover_for_track, forget_covers
 from library.db import Library
 from library.worker import ScanWorker
 from player.engine import MPV_ERROR, Player
@@ -51,8 +62,43 @@ def cover_pixmap(c1: str, c2: str, size: int) -> QPixmap:
     return pm
 
 
-def cover_for(name: str, size: int) -> QPixmap:
-    """Amíg nincs valódi borító: az album nevéből képzett, mindig ugyanaz a színátmenet."""
+_cover_cache: dict[tuple[str, int], QPixmap] = {}
+
+
+def _load_square(path: str, size: int) -> QPixmap | None:
+    """Képfájl betöltése négyzetre vágva (középen), gyorsan kicsinyítve."""
+    key = (path, size)
+    if key in _cover_cache:
+        return _cover_cache[key]
+    reader = QImageReader(path)
+    reader.setAutoTransform(True)
+    src = reader.size()
+    if src.isValid() and src.width() and src.height():
+        # a rövidebb oldal legyen `size`; dekódolás közben kicsinyít (nagy képnél is gyors)
+        scale = size / min(src.width(), src.height())
+        if scale < 1:
+            reader.setScaledSize(QSize(max(round(src.width() * scale), size),
+                                       max(round(src.height() * scale), size)))
+    img = reader.read()
+    if img.isNull():
+        return None
+    x, y = (img.width() - size) // 2, (img.height() - size) // 2
+    pm = QPixmap.fromImage(img.copy(max(x, 0), max(y, 0), size, size))
+    if pm.width() != size or pm.height() != size:
+        pm = pm.scaled(size, size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    _cover_cache[key] = pm
+    return pm
+
+
+def cover_for(name: str, size: int, track_path: str | None = None) -> QPixmap:
+    """Az album borítója: a mappában talált kép, ennek hiányában az album nevéből
+    képzett (mindig ugyanolyan) színátmenet."""
+    if track_path:
+        image = cover_for_track(track_path)
+        if image:
+            pm = _load_square(image, size)
+            if pm:
+                return pm
     c1, c2 = COVER_COLORS[zlib.crc32(name.encode()) % len(COVER_COLORS)]
     return cover_pixmap(c1, c2, size)
 
@@ -387,6 +433,8 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.add_folder_action.setEnabled(True)
         self.rescan_action.setEnabled(True)
+        forget_covers()
+        _cover_cache.clear()
         self.reload_library()
         msg = f"Kész: {stats.new_or_changed} új/módosított szám"
         if stats.removed:
@@ -453,8 +501,8 @@ class MainWindow(QMainWindow):
 
         self.album_grid.blockSignals(True)
         self.album_grid.clear()
-        for name, year, n, _dur in albums:
-            it = QListWidgetItem(QIcon(cover_for(name, 148)), f"{name}\n{year or ''}")
+        for name, year, n, _dur, sample in albums:
+            it = QListWidgetItem(QIcon(cover_for(name, 148, sample)), f"{name}\n{year or ''}")
             it.setTextAlignment(Qt.AlignHCenter)
             it.setData(Qt.UserRole, name)
             it.setToolTip(f"{n} szám")
@@ -471,7 +519,8 @@ class MainWindow(QMainWindow):
         album = item.data(Qt.UserRole)
         tracks = self.library.tracks(self.current_artist, album, self.query)
         total = sum(t[3] for t in tracks)
-        self.open_cover.setPixmap(cover_for(album, 120))
+        sample = tracks[0][4] if tracks else None
+        self.open_cover.setPixmap(cover_for(album, 120, sample))
         self.open_title.setText(album)
         self.open_meta.setText(f"{self.current_artist} · {len(tracks)} szám · {fmt_time(total)}")
         self.track_list.clear()
@@ -698,8 +747,8 @@ class MainWindow(QMainWindow):
         self.playlist_list.setCurrentRow(i)
         self.np_title.setText(t["title"])
         self.np_artist.setText(f"{t['artist']} — {t['album']}")
-        self.np_cover.setPixmap(cover_for(t["album"], 46))
-        self.info_cover.setPixmap(cover_for(t["album"], 150))
+        self.np_cover.setPixmap(cover_for(t["album"], 46, t["path"]))
+        self.info_cover.setPixmap(cover_for(t["album"], 150, t["path"]))
         self.time_left.setText("0:00")
         self.seek_slider.setValue(0)
 
