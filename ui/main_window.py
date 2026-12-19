@@ -3,7 +3,7 @@
 import zlib
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSettings, QSize, Qt
 from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QLinearGradient, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
     QMenuBar,
     QPushButton,
     QSlider,
+    QStyle,
+    QStyleOptionSlider,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -62,6 +64,23 @@ def fmt_time(seconds: float) -> str:
     return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
 
 
+class ClickSlider(QSlider):
+    """Csúszka, ami kattintásra oda ugrik, ahová kattintottak (és onnan húzható is)."""
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            opt = QStyleOptionSlider()
+            self.initStyleOption(opt)
+            style = self.style()
+            groove = style.subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderGroove, self)
+            handle = style.subControlRect(QStyle.CC_Slider, opt, QStyle.SC_SliderHandle, self)
+            span = max(groove.width() - handle.width(), 1)
+            x = int(event.position().x()) - groove.x() - handle.width() // 2
+            self.setValue(QStyle.sliderValueFromPosition(
+                self.minimum(), self.maximum(), x, span))
+        super().mousePressEvent(event)  # innen indulhat a húzás is
+
+
 def separator() -> QFrame:
     line = QFrame()
     line.setObjectName("sep")
@@ -102,6 +121,8 @@ class MainWindow(QMainWindow):
         self.library = Library()
         self.worker: ScanWorker | None = None
         self.current_artist: str | None = None
+        self.settings = QSettings("Vinyl", "Vinyl")
+        self.muted = self.settings.value("muted", False, type=bool)
         self.queue: list[dict] = []
         self.queue_index = -1
         self._duration = 0.0
@@ -141,6 +162,7 @@ class MainWindow(QMainWindow):
             p.track_ended.connect(self._on_track_ended)
             p.failed.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
             p.set_volume(self.vol_slider.value())
+            p.set_muted(self.muted)
         else:
             self.statusBar().showMessage(
                 "A lejátszás nem érhető el: hiányzik a python-mpv vagy a libmpv2 "
@@ -426,6 +448,7 @@ class MainWindow(QMainWindow):
         # bezáráskor a listák már ne kérdezzenek az (épp lezárt) adatbázisból
         self.artist_list.blockSignals(True)
         self.album_grid.blockSignals(True)
+        self.settings.sync()
         if self.player:
             self.player.shutdown()
         self.library.close()
@@ -529,7 +552,7 @@ class MainWindow(QMainWindow):
         self.time_left.setObjectName("dim")
         self.time_right = QLabel("0:00")
         self.time_right.setObjectName("dim")
-        self.seek_slider = QSlider(Qt.Horizontal)
+        self.seek_slider = ClickSlider(Qt.Horizontal)
         self.seek_slider.setRange(0, 1000)
         self.seek_slider.sliderPressed.connect(lambda: setattr(self, "_seeking", True))
         self.seek_slider.sliderReleased.connect(self._seek_released)
@@ -539,21 +562,43 @@ class MainWindow(QMainWindow):
         mid.addLayout(scrub)
         row.addLayout(mid, 1)
 
-        # hangerő
+        # hangerő + némítás
         vol = QHBoxLayout()
-        vol.addWidget(QLabel("🔊"))
-        self.vol_slider = QSlider(Qt.Horizontal)
+        self.mute_btn = QPushButton()
+        self.mute_btn.setObjectName("flat")
+        self.mute_btn.clicked.connect(lambda: self.set_muted(not self.muted))
+        vol.addWidget(self.mute_btn)
+        self.vol_slider = ClickSlider(Qt.Horizontal)
         self.vol_slider.setRange(0, 100)
-        self.vol_slider.setValue(65)
+        self.vol_slider.setValue(self.settings.value("volume", 65, type=int))
         self.vol_slider.setFixedWidth(90)
-        self.vol_slider.valueChanged.connect(
-            lambda v: self.player.set_volume(v) if self.player else None)
+        self.vol_slider.valueChanged.connect(self._volume_changed)
         vol.addWidget(self.vol_slider)
         volw = QWidget()
         volw.setFixedWidth(150)
         volw.setLayout(vol)
         row.addWidget(volw)
+        self._update_mute_button()
         return bar
+
+    # ---------- hangerő ----------
+    def _volume_changed(self, value: int) -> None:
+        self.settings.setValue("volume", value)
+        if self.player:
+            self.player.set_volume(value)
+        if self.muted:  # hangerőt állítani = visszahangosítás
+            self.set_muted(False)
+
+    def set_muted(self, muted: bool) -> None:
+        self.muted = muted
+        self.settings.setValue("muted", muted)
+        if self.player:
+            self.player.set_muted(muted)
+        self._update_mute_button()
+
+    def _update_mute_button(self) -> None:
+        self.mute_btn.setText("🔇" if self.muted else "🔊")
+        self.mute_btn.setToolTip("Némítás feloldása" if self.muted else "Némítás")
 
     # ---------- lejátszás ----------
     def play_tracks(self, tracks: list[dict], start: int) -> None:

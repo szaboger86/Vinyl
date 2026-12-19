@@ -87,5 +87,8 @@ class Player(QObject):
         self.volume = percent
         self._mpv.volume = percent
 
+    def set_muted(self, muted: bool) -> None:
+        self._mpv.mute = muted
+
     def shutdown(self) -> None:
         self._mpv.terminate()
