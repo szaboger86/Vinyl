@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+import unicodedata
 from pathlib import Path
 
 DB_PATH = (
@@ -36,6 +37,18 @@ CREATE INDEX IF NOT EXISTS idx_tracks_group ON tracks(group_artist, album);
 """
 
 
+def fold(text: str) -> str:
+    """Kisbetű és ékezet nélküli alak a kereséshez („Árvíztűrő” -> „arvizturo”)."""
+    decomposed = unicodedata.normalize("NFD", text.casefold())
+    return "".join(c for c in decomposed if not unicodedata.combining(c))
+
+
+def _haystack(group_artist, artist, album, title, path) -> str:
+    """Amiben a keresés keres: előadó, album, szám címe és fájlnév."""
+    name = (path or "").rsplit("/", 1)[-1]
+    return fold(f"{group_artist or ''} {artist or ''} {album or ''} {title or ''} {name}")
+
+
 class Library:
     def __init__(self, path: Path | str = DB_PATH) -> None:
         if str(path) != ":memory:":
@@ -43,6 +56,16 @@ class Library:
         self.conn = sqlite3.connect(path)
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
+        self.conn.create_function("haystack", 5, _haystack, deterministic=True)
+
+    @staticmethod
+    def _filter(query: str) -> tuple[str, list[str]]:
+        """SQL-feltétel a keresőszövegből: minden beírt szónak szerepelnie kell."""
+        words = fold(query).split()
+        cond = " AND ".join(
+            "instr(haystack(group_artist, artist, album, title, path), ?) > 0" for _ in words
+        )
+        return (f" AND {cond}" if cond else ""), words
 
     def close(self) -> None:
         self.conn.close()
@@ -67,37 +90,46 @@ class Library:
         return cur.lastrowid, "added"
 
     # ---------- lekérdezések a felülethez ----------
-    def totals(self) -> tuple[int, int, int]:
-        """(előadók, albumok, számok)"""
+    def totals(self, query: str = "") -> tuple[int, int, int]:
+        """(előadók, albumok, számok) – a keresésre szűrve, ha van."""
+        cond, args = self._filter(query)
         return self.conn.execute(
-            """SELECT COUNT(DISTINCT group_artist),
-                      COUNT(DISTINCT group_artist || char(0) || album),
-                      COUNT(*) FROM tracks"""
+            f"""SELECT COUNT(DISTINCT group_artist),
+                       COUNT(DISTINCT group_artist || char(0) || album),
+                       COUNT(*) FROM tracks WHERE 1=1{cond}""",
+            args,
         ).fetchone()
 
-    def artists(self) -> list[tuple[str, int]]:
+    def artists(self, query: str = "") -> list[tuple[str, int]]:
         """(előadó, albumok száma), ábécé szerint."""
+        cond, args = self._filter(query)
         rows = self.conn.execute(
-            "SELECT group_artist, COUNT(DISTINCT album) FROM tracks GROUP BY group_artist"
+            f"""SELECT group_artist, COUNT(DISTINCT album) FROM tracks
+                WHERE 1=1{cond} GROUP BY group_artist""",
+            args,
         ).fetchall()
         return sorted(rows, key=lambda r: r[0].casefold())
 
-    def albums(self, artist: str) -> list[tuple[str, int | None, int, float]]:
+    def albums(self, artist: str, query: str = "") -> list[tuple[str, int | None, int, float]]:
         """(album, év, számok száma, hossz mp) – évszám, majd név szerint."""
+        cond, args = self._filter(query)
         rows = self.conn.execute(
-            """SELECT album, MIN(year), COUNT(*), COALESCE(SUM(duration), 0)
-               FROM tracks WHERE group_artist = ? GROUP BY album""",
-            (artist,),
+            f"""SELECT album, MIN(year), COUNT(*), COALESCE(SUM(duration), 0)
+                FROM tracks WHERE group_artist = ?{cond} GROUP BY album""",
+            [artist, *args],
         ).fetchall()
         return sorted(rows, key=lambda r: (r[1] or 9999, r[0].casefold()))
 
-    def tracks(self, artist: str, album: str) -> list[tuple[int, str, str, float, str]]:
+    def tracks(
+        self, artist: str, album: str, query: str = ""
+    ) -> list[tuple[int, str, str, float, str]]:
         """(sorszám, cím, előadó, hossz mp, útvonal)"""
+        cond, args = self._filter(query)
         rows = self.conn.execute(
-            """SELECT COALESCE(track_no, 0), title, COALESCE(NULLIF(artist, ''), group_artist),
-                      COALESCE(duration, 0), path
-               FROM tracks WHERE group_artist = ? AND album = ?
-               ORDER BY COALESCE(disc_no, 1), COALESCE(track_no, 9999), path""",
-            (artist, album),
+            f"""SELECT COALESCE(track_no, 0), title, COALESCE(NULLIF(artist, ''), group_artist),
+                       COALESCE(duration, 0), path
+                FROM tracks WHERE group_artist = ? AND album = ?{cond}
+                ORDER BY COALESCE(disc_no, 1), COALESCE(track_no, 9999), path""",
+            [artist, album, *args],
         ).fetchall()
         return rows

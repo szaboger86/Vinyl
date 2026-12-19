@@ -13,7 +13,10 @@ ACCENT_DIM = "#7a6230"
 STYLESHEET = f"""
 QWidget {{ background: {BG0}; color: {TEXT0}; font-size: 13px; }}
 QMainWindow, QSplitter {{ background: {BG0}; }}
-QSplitter::handle {{ background: {LINE}; width: 1px; }}
+QSplitter::handle {{ background: {BG0}; }}
+QSplitter::handle:horizontal {{ width: 5px; }}
+QSplitter::handle:vertical {{ height: 5px; }}
+QSplitter::handle:hover, QSplitter::handle:pressed {{ background: {ACCENT_DIM}; }}
 
 QMenuBar {{ background: {BG1}; color: {TEXT1}; }}
 QMenuBar::item {{ padding: 5px 10px; border-radius: 4px; background: transparent; }}

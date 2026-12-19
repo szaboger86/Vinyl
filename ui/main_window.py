@@ -3,8 +3,8 @@
 import zlib
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QSize, Qt
-from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QLinearGradient, QPainter, QPixmap
+from PySide6.QtCore import QSettings, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QShortcut, QColor, QIcon, QKeySequence, QLinearGradient, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFileDialog,
@@ -123,6 +123,7 @@ class MainWindow(QMainWindow):
         self.current_artist: str | None = None
         self.settings = QSettings("Vinyl", "Vinyl")
         self.muted = self.settings.value("muted", False, type=bool)
+        self.query = ""  # a szűrősáv aktuális szövege
         self.queue: list[dict] = []
         self.queue_index = -1
         self._duration = 0.0
@@ -143,6 +144,16 @@ class MainWindow(QMainWindow):
         splitter.addWidget(self.right_panel)
         splitter.setSizes([250, 700, 320])
         splitter.setStretchFactor(1, 1)
+        # az állítható felosztások, és amit kilépéskor megjegyzünk
+        self.splitters = {
+            "layout/columns": splitter,
+            "layout/center": self.center_splitter,
+            "layout/right": self.right_splitter,
+        }
+        for key, sp in self.splitters.items():
+            state = self.settings.value(key)
+            if state:
+                sp.restoreState(state)
 
         # --- alsó sávok ---
         central = QWidget()
@@ -197,7 +208,7 @@ class MainWindow(QMainWindow):
         self.toggle_right = QAction("Jobb panel", self)
         self.toggle_right.setCheckable(True)
         self.toggle_right.setChecked(True)
-        self.toggle_right.toggled.connect(lambda on: self.right_panel.setVisible(on))
+        self.toggle_right.toggled.connect(self._toggle_right_panel)
         view_menu.addAction(self.toggle_right)
 
         tools_menu = menubar.addMenu("Eszközök")
@@ -207,8 +218,18 @@ class MainWindow(QMainWindow):
         tools_menu.addAction("Beállítások…")
 
         search = QLineEdit()
-        search.setPlaceholderText("Keresés — előadó, album, szám, fájlnév…")
+        self.search_edit = search
+        search.setPlaceholderText("Szűrés — előadó, album, szám, fájlnév…   (Ctrl+F)")
         search.setMaximumWidth(420)
+        search.setClearButtonEnabled(True)
+        # gépelés közben kis késleltetéssel szűr, hogy ne minden betűre számoljon
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(200)
+        self._search_timer.timeout.connect(self._apply_filter)
+        search.textChanged.connect(lambda _t: self._search_timer.start())
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search)
+        QShortcut(QKeySequence("Escape"), search, activated=search.clear)
 
         bar = QWidget()
         bar.setObjectName("topbar")
@@ -291,11 +312,11 @@ class MainWindow(QMainWindow):
         grid.setWordWrap(True)
         grid.currentItemChanged.connect(self._album_selected)
         grid.itemDoubleClicked.connect(lambda _it: self._play_from_album(0))
-        lay.addWidget(grid, 3)
 
         # „kinyitott” album: számlista
-        lay.addWidget(separator())
-        opened = QWidget()
+        opened = QFrame()
+        opened.setObjectName("opened")
+        opened.setStyleSheet(f"QFrame#opened {{ border-top: 1px solid {style.LINE}; }}")
         orow = QHBoxLayout(opened)
         orow.setContentsMargins(24, 14, 24, 14)
         orow.setSpacing(18)
@@ -315,7 +336,15 @@ class MainWindow(QMainWindow):
             lambda _it: self._play_from_album(self.track_list.currentRow()))
         info.addWidget(self.track_list, 1)
         orow.addLayout(info, 1)
-        lay.addWidget(opened, 2)
+
+        # a két rész között húzható a vízszintes vonal
+        self.center_splitter = QSplitter(Qt.Vertical)
+        self.center_splitter.setChildrenCollapsible(False)
+        self.center_splitter.addWidget(grid)
+        self.center_splitter.addWidget(opened)
+        self.center_splitter.setSizes([300, 200])
+        self.center_splitter.setStretchFactor(0, 1)
+        lay.addWidget(self.center_splitter, 1)
         return box
 
     # ---------- zenetár ----------
@@ -368,12 +397,15 @@ class MainWindow(QMainWindow):
 
     def reload_library(self) -> None:
         """A bal lista és a számlálók újratöltése az adatbázisból."""
-        artists, albums, tracks = self.library.totals()
-        self.sidebar_footer.setText(f"  {artists} előadó  ·  {albums} album  ·  {tracks} szám")
+        artists, albums, tracks = self.library.totals(self.query)
+        all_tracks = self.library.totals()[2] if self.query else tracks
+        note = "  (szűrve)" if self.query else ""
+        self.sidebar_footer.setText(
+            f"  {artists} előadó  ·  {albums} album  ·  {tracks} szám{note}")
         keep = self.current_artist
         self.artist_list.blockSignals(True)
         self.artist_list.clear()
-        for name, n_albums in self.library.artists():
+        for name, n_albums in self.library.artists(self.query):
             item = QListWidgetItem(name)
             item.setData(Qt.UserRole, name)
             item.setToolTip(f"{n_albums} album")
@@ -387,8 +419,12 @@ class MainWindow(QMainWindow):
             self.open_cover.clear()
             self.open_title.clear()
             self.open_meta.clear()
-            self.center_title.setText("Üres a zenetár")
-            self.center_sub.setText("Fájl → Mappa hozzáadása a tárhoz…")
+            if all_tracks:
+                self.center_title.setText("Nincs találat")
+                self.center_sub.setText(f"Nincs a(z) „{self.query.strip()}” szűrésnek megfelelő szám")
+            else:
+                self.center_title.setText("Üres a zenetár")
+                self.center_sub.setText("Fájl → Mappa hozzáadása a tárhoz…")
             return
         row = 0
         for i in range(self.artist_list.count()):
@@ -402,8 +438,12 @@ class MainWindow(QMainWindow):
         if item is None:
             return
         artist = item.data(Qt.UserRole)
+        # ugyanannál az előadónál megtartjuk a kiválasztott albumot (pl. szűrés közben)
+        keep_album = None
+        if artist == self.current_artist and self.album_grid.currentItem():
+            keep_album = self.album_grid.currentItem().data(Qt.UserRole)
         self.current_artist = artist
-        albums = self.library.albums(artist)
+        albums = self.library.albums(artist, self.query)
         years = [a[1] for a in albums if a[1]]
         span = ""
         if years:
@@ -421,14 +461,15 @@ class MainWindow(QMainWindow):
             self.album_grid.addItem(it)
         self.album_grid.blockSignals(False)
         if albums:
-            self.album_grid.setCurrentRow(0)
+            row = next((i for i, a in enumerate(albums) if a[0] == keep_album), 0)
+            self.album_grid.setCurrentRow(row)
             self._album_selected(self.album_grid.currentItem(), None)
 
     def _album_selected(self, item, _previous) -> None:
         if item is None or self.current_artist is None:
             return
         album = item.data(Qt.UserRole)
-        tracks = self.library.tracks(self.current_artist, album)
+        tracks = self.library.tracks(self.current_artist, album, self.query)
         total = sum(t[3] for t in tracks)
         self.open_cover.setPixmap(cover_for(album, 120))
         self.open_title.setText(album)
@@ -441,6 +482,27 @@ class MainWindow(QMainWindow):
                                       "album": album, "duration": dur})
             self.track_list.addItem(row)
 
+    def _focus_search(self) -> None:
+        self.search_edit.setFocus()
+        self.search_edit.selectAll()
+
+    def _apply_filter(self) -> None:
+        self.query = self.search_edit.text().strip()
+        self.reload_library()
+
+    # ---------- felosztások mentése ----------
+    def _save_layout(self) -> None:
+        for key, sp in self.splitters.items():
+            # rejtett jobb panelnél az oszlopok mérete torz lenne: azt nem írjuk felül
+            if key == "layout/columns" and self.right_panel.isHidden():
+                continue
+            self.settings.setValue(key, sp.saveState())
+
+    def _toggle_right_panel(self, on: bool) -> None:
+        if not on:
+            self._save_layout()  # elrejtés előtt, amíg a méretek még épek
+        self.right_panel.setVisible(on)
+
     def closeEvent(self, event) -> None:  # noqa: N802
         if self.worker:
             self.worker.stop()
@@ -448,6 +510,7 @@ class MainWindow(QMainWindow):
         # bezáráskor a listák már ne kérdezzenek az (épp lezárt) adatbázisból
         self.artist_list.blockSignals(True)
         self.album_grid.blockSignals(True)
+        self._save_layout()
         self.settings.sync()
         if self.player:
             self.player.shutdown()
@@ -463,22 +526,30 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
+        top = QWidget()
+        tlay = QVBoxLayout(top)
+        tlay.setContentsMargins(0, 0, 0, 0)
+        tlay.setSpacing(0)
         lbl = QLabel("  LEJÁTSZÁSI LISTA")
         lbl.setObjectName("sectionTitle")
         lbl.setFixedHeight(32)
-        lay.addWidget(lbl)
-        lay.addWidget(separator())
+        tlay.addWidget(lbl)
+        tlay.addWidget(separator())
         self.playlist_list = QListWidget()
         self.playlist_list.itemDoubleClicked.connect(
             lambda _it: self._play_index(self.playlist_list.currentRow()))
-        lay.addWidget(self.playlist_list, 3)
+        tlay.addWidget(self.playlist_list, 1)
 
-        lay.addWidget(separator())
+        bottom = QWidget()
+        blay = QVBoxLayout(bottom)
+        blay.setContentsMargins(0, 0, 0, 0)
+        blay.setSpacing(0)
+        blay.addWidget(separator())
         lbl2 = QLabel("  INFÓ AZ INTERNETRŐL")
         lbl2.setObjectName("sectionTitle")
         lbl2.setFixedHeight(32)
-        lay.addWidget(lbl2)
-        lay.addWidget(separator())
+        blay.addWidget(lbl2)
+        blay.addWidget(separator())
 
         info = QWidget()
         ilay = QVBoxLayout(info)
@@ -493,7 +564,14 @@ class MainWindow(QMainWindow):
         text.setWordWrap(True)
         ilay.addWidget(text)
         ilay.addStretch(1)
-        lay.addWidget(info, 2)
+        blay.addWidget(info, 1)
+
+        self.right_splitter = QSplitter(Qt.Vertical)
+        self.right_splitter.setChildrenCollapsible(False)
+        self.right_splitter.addWidget(top)
+        self.right_splitter.addWidget(bottom)
+        self.right_splitter.setSizes([300, 200])
+        lay.addWidget(self.right_splitter, 1)
         return box
 
     # ---------- lejátszósáv ----------
