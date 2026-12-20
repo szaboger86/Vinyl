@@ -1,11 +1,13 @@
 """A Vinyl főablak váza: csak helykitöltők, zene és lejátszás még nincs."""
 
+import json
+import logging
 import os
 import random
 import zlib
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QGuiApplication,
     QAction,
@@ -31,6 +33,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QAbstractItemView,
     QMenu,
     QMenuBar,
     QPushButton,
@@ -45,11 +48,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import app_log
+from app_paths import CACHE_DIR, app_settings
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
 from library.worker import ScanWorker
 from player.engine import MPV_ERROR, Player
+from player.hdmi import alsa_device_for
 
 try:
     from player.spectrum import SpectrumAnalyzer
@@ -59,10 +65,14 @@ except ImportError as exc:  # nincs numpy: a vizualizáció nélkül is megy a p
     SPECTRUM_ERROR = f"hiányzik a numpy ({exc})"
 from ui import style
 from ui.about_dialog import AboutDialog
+from ui.audio_popup import AudioOutputPopup
+from ui.equalizer_panel import EqualizerPanel, EqualizerWindow
 from ui.folder_tree import fill_tree
 from ui.icons import app_icon
 from ui.notifier import TrackNotifier
-from ui.settings_dialog import SettingsDialog
+from ui.playlist_widget import PlaylistList
+from ui.track_table import ROLE_TRACKS, TrackList, split_mka_name, tracks_from_label
+from ui.settings_dialog import BACKENDS, SettingsDialog, audio_output_args
 from ui.visualizer import VisualizerBar, VizSource, WinampCanvas, WinampWindow
 
 VIEWS = ("artist", "album", "folder")  # Előadó / Album / Mappa
@@ -197,6 +207,9 @@ def separator() -> QFrame:
     return line
 
 
+LOG = logging.getLogger("vinyl.ui")
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -207,7 +220,7 @@ class MainWindow(QMainWindow):
         self.library = Library()
         self.worker: ScanWorker | None = None
         self.current_artist: str | None = None
-        self.settings = QSettings("Vinyl", "Vinyl")
+        self.settings = app_settings()
         self.muted = self.settings.value("muted", False, type=bool)
         self._migrate_settings()
         self.query = ""  # a szűrősáv aktuális szövege
@@ -283,6 +296,7 @@ class MainWindow(QMainWindow):
         self.visualizer = VisualizerBar(self.settings, self.viz_source)
         self.visualizer.winamp_requested.connect(self._open_visualizer)
         lay.addWidget(self.visualizer)
+        self.visualizer.setVisible(self.settings.value("viz/bar_visible", True, type=bool))
         lay.addWidget(self._build_player_bar())
         self.setCentralWidget(central)
 
@@ -296,17 +310,34 @@ class MainWindow(QMainWindow):
             p.playing_changed.connect(self._on_playing_changed)
             p.track_ended.connect(self._on_track_ended)
             p.failed.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
+            p.bitstream_failed.connect(lambda msg: self.statusBar().showMessage(msg, 15000))
+            p.output_status.connect(lambda msg: self.statusBar().showMessage(msg, 0) if msg
+                                    else self.statusBar().clearMessage())
+            p.output_failed.connect(self._audio_output_failed)
+            p.safety_pause.connect(lambda msg: self.statusBar().showMessage(msg, 20000))
             p.set_volume(self.vol_slider.value())
             p.set_muted(self.muted)
+            self.eq_panel.changed.connect(p.set_equalizer)
+            p.output_changed.connect(self._update_audio_status)
+            p.tracks_changed.connect(self._refresh_track_links)
+            self._resolve_direct_device()
+            self._apply_volume_settings()
+            p.set_audio_output(*audio_output_args(self.settings))
+            self.eq_panel.apply()  # a mentett beállítás érvényesítése
         else:
             self.statusBar().showMessage(
                 "A lejátszás nem érhető el: hiányzik a python-mpv vagy a libmpv2 "
                 f"({MPV_ERROR})")
 
+        self._build_status_bar()
+        self._restore_queue()
         self._set_view(self.view, reload=False)
         self.reload_library()
+        QTimer.singleShot(2000, self._fill_missing_durations)
         if self.settings.value("viz/docked", False, type=bool):
             self._dock_viz()  # legutóbb dokkolva maradt: úgy indul
+        if self.settings.value("eq/docked", False, type=bool):
+            self._dock_eq()
         self._build_tray()
 
     # ---------- felső sáv: menü + keresés ----------
@@ -344,14 +375,28 @@ class MainWindow(QMainWindow):
         self.toggle_right.setChecked(True)
         self.toggle_right.toggled.connect(self._toggle_right_panel)
         view_menu.addAction(self.toggle_right)
+        self.toggle_viz_bar = QAction("Vizualizációs sáv (alul)", self)
+        self.toggle_viz_bar.setCheckable(True)
+        self.toggle_viz_bar.setChecked(self.settings.value("viz/bar_visible", True, type=bool))
+        self.toggle_viz_bar.toggled.connect(self._toggle_viz_bar)
+        view_menu.addAction(self.toggle_viz_bar)
         self.dock_action = QAction("Vizualizáció a bal oldalon", self)
         self.dock_action.setCheckable(True)
         self.dock_action.toggled.connect(self._viz_dock_toggled)
         view_menu.addAction(self.dock_action)
+        self.statusbar_action = QAction("Állapotsor", self)
+        self.statusbar_action.setCheckable(True)
+        self.statusbar_action.toggled.connect(self._toggle_status_bar)
+        view_menu.addAction(self.statusbar_action)
+        self.eq_dock_action = QAction("Equalizer a középső rész alján", self)
+        self.eq_dock_action.setCheckable(True)
+        self.eq_dock_action.toggled.connect(lambda on: self._dock_eq() if on else self._close_eq_dock())
+        view_menu.addAction(self.eq_dock_action)
 
         tools_menu = menubar.addMenu("Eszközök")
-        tools_menu.addAction("Equalizer…")
-        tools_menu.addAction("Audio kimenet…")
+        eq_action = QAction("Equalizer…", self)
+        eq_action.triggered.connect(self._open_equalizer)
+        tools_menu.addAction(eq_action)
         tools_menu.addSeparator()
         settings_action = QAction("Beállítások…", self)
         settings_action.setShortcut(QKeySequence("Ctrl+,"))
@@ -516,6 +561,11 @@ class MainWindow(QMainWindow):
         grid.setWordWrap(True)
         grid.currentItemChanged.connect(self._album_selected)
         grid.itemDoubleClicked.connect(lambda _it: self._play_from_album(0))
+        grid.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        grid.setDragEnabled(True)
+        grid.setDragDropMode(QAbstractItemView.DragOnly)
+        grid.setContextMenuPolicy(Qt.CustomContextMenu)
+        grid.customContextMenuRequested.connect(lambda pos: self._source_menu(grid, pos))
 
         # „kinyitott” album: számlista
         opened = QFrame()
@@ -542,9 +592,16 @@ class MainWindow(QMainWindow):
         badge_row.addStretch(1)
         info.addLayout(badge_row)
         info.addWidget(self.open_meta)
-        self.track_list = QListWidget()
+        self.track_list = TrackList()
         self.track_list.itemDoubleClicked.connect(
-            lambda _it: self._play_from_album(self.track_list.currentRow()))
+            lambda _it: self._track_activated(self.track_list.currentRow()))
+        self.track_list.track_link_clicked.connect(self._track_link_menu)
+        self.track_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.track_list.setDragEnabled(True)
+        self.track_list.setDragDropMode(QAbstractItemView.DragOnly)
+        self.track_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.track_list.customContextMenuRequested.connect(
+            lambda pos: self._source_menu(self.track_list, pos))
         info.addWidget(self.track_list, 1)
         orow.addLayout(info, 1)
 
@@ -555,7 +612,46 @@ class MainWindow(QMainWindow):
         self.center_splitter.addWidget(opened)
         self.center_splitter.setSizes([300, 200])
         self.center_splitter.setStretchFactor(0, 1)
-        lay.addWidget(self.center_splitter, 1)
+        # az equalizer a középső rész aljára dokkolható (vagy külön ablakban van)
+        self.eq_panel = EqualizerPanel(self.settings)
+        self.eq_window = EqualizerWindow(self.eq_panel, self.settings, self)
+        self.eq_window.dock_requested.connect(self._dock_eq)
+        self.eq_dock = QFrame()
+        self.eq_dock.setObjectName("vizDock")
+        self.eq_dock.setMinimumHeight(150)
+        self.eq_dock_height = self.settings.value("eq/dock_height", 230, type=int)
+        edock_lay = QVBoxLayout(self.eq_dock)
+        edock_lay.setContentsMargins(0, 0, 0, 0)
+        edock_lay.setSpacing(0)
+        ehead = QWidget()
+        ehead.setFixedHeight(28)
+        erow = QHBoxLayout(ehead)
+        erow.setContentsMargins(10, 0, 2, 0)
+        etitle = QLabel("EQUALIZER")
+        etitle.setObjectName("sectionTitle")
+        erow.addWidget(etitle)
+        erow.addStretch(1)
+        for text, tip, slot in (("↗", "Kiemelés külön ablakba", lambda: self._undock_eq()),
+                                ("✕", "Bezárás", lambda: self._close_eq_dock())):
+            btn = QPushButton(text)
+            btn.setObjectName("flat")
+            btn.setToolTip(tip)
+            btn.clicked.connect(slot)
+            erow.addWidget(btn)
+        edock_lay.addWidget(ehead)
+        edock_lay.addWidget(separator())
+        self.eq_dock_body = QVBoxLayout()
+        self.eq_dock_body.setContentsMargins(0, 0, 0, 0)
+        edock_lay.addLayout(self.eq_dock_body, 1)
+        self.eq_dock.hide()
+        # a dokk magassága az osztóvonallal húzható
+        self.center_outer = QSplitter(Qt.Vertical)
+        self.center_outer.setChildrenCollapsible(False)
+        self.center_outer.addWidget(self.center_splitter)
+        self.center_outer.addWidget(self.eq_dock)
+        self.center_outer.setStretchFactor(0, 1)
+        self.center_outer.setStretchFactor(1, 0)
+        lay.addWidget(self.center_outer, 1)
         return box
 
     # ---------- zenetár ----------
@@ -582,9 +678,20 @@ class MainWindow(QMainWindow):
             return
         self._start_scan(None)
 
+    def _fill_missing_durations(self) -> None:
+        """Induláskor: ha vannak hossz nélküli MKA-k (a címkeolvasó nem látja), a háttérben pótoljuk."""
+        if self.worker is not None or not self.library.folders():
+            return
+        missing = self.library.conn.execute(
+            "SELECT COUNT(*) FROM tracks WHERE format = 'MKA' AND COALESCE(duration, 0) = 0").fetchone()[0]
+        if missing:
+            LOG.info("%d MKA hossz nélkül: a hosszak pótlása a háttérben", missing)
+            self._start_scan(None)
+
     def _start_scan(self, folder_ids: list[int] | None) -> None:
         self.add_folder_action.setEnabled(False)
         self.rescan_action.setEnabled(False)
+        LOG.info("Zenetár beolvasása indul (mappák: %s)", folder_ids or "mind")
         self.worker = ScanWorker(folder_ids)
         self.worker.folder_started.connect(lambda p: self.statusBar().showMessage(f"Beolvasás: {p}"))
         self.worker.progress.connect(
@@ -606,6 +713,7 @@ class MainWindow(QMainWindow):
             msg += f", {stats.removed} eltűnt"
         if stats.unreadable:
             msg += f", {stats.unreadable} fájl címkéje nem olvasható"
+        LOG.info("Beolvasás kész: %s", msg)
         self.statusBar().showMessage(msg, 10000)
 
     # ---------- nézetváltás ----------
@@ -820,9 +928,11 @@ class MainWindow(QMainWindow):
         total = sum(t[3] for t in tracks)
         rows = []
         for n, (no, title, track_artist, dur, path) in enumerate(tracks, 1):
-            rows.append((f"{no or n:02d}    {title}    —    {fmt_time(dur)}", path,
-                         {"path": path, "title": title, "artist": track_artist,
-                          "album": album, "duration": dur}))
+            shown, extra = split_mka_name(path, title)
+            rows.append({"no": f"{no or n:02d}", "title": shown, "extra": extra,
+                         "tracks": tracks_from_label(extra), "time": fmt_time(dur), "path": path,
+                         "data": {"path": path, "title": title, "artist": track_artist,
+                                  "album": album, "duration": dur}})
         self._show_rows(album, f"{artist} · {len(tracks)} szám · {fmt_time(total)}", rows)
 
     def _folder_selected(self, item, _previous) -> None:
@@ -836,14 +946,18 @@ class MainWindow(QMainWindow):
         for n, (no, title, artist, dur, path, fmt) in enumerate(files, 1):
             name = os.path.relpath(path, directory)
             total += dur
-            rows.append((f"{n:02d}    {name}    {fmt}    {fmt_time(dur)}", path,
-                         {"path": path, "title": title, "artist": artist,
-                          "album": os.path.basename(os.path.dirname(path)), "duration": dur}))
+            shown, extra = split_mka_name(path, os.path.splitext(os.path.basename(path))[0])
+            if shown == os.path.splitext(os.path.basename(path))[0]:
+                shown = name  # nem MKA-nevezéktan: a fájlnév (almappával, ha van)
+            rows.append({"no": f"{n:02d}", "title": shown, "extra": extra or str(fmt or ""),
+                         "tracks": tracks_from_label(extra), "time": fmt_time(dur), "path": path,
+                         "data": {"path": path, "title": title, "artist": artist,
+                                  "album": os.path.basename(os.path.dirname(path)), "duration": dur}})
         name = os.path.basename(directory) or directory
         self.center_title.setText(name)
         self.center_sub.setText(directory)
         extra = " · almappákkal együtt" if recursive else ""
-        self._show_rows(name, f"{len(files)} fájl · {fmt_time(total)}{extra}", rows)
+        self._show_rows(name, f"{len(files)} fájl · {fmt_time(total)}{extra}", rows, "Formátum")
 
     def _set_format_badge(self, paths: list[str]) -> None:
         """Neon címke a számok formátumáról: egy formátumnál annak neve, többnél „Többféle formátum”."""
@@ -871,19 +985,16 @@ class MainWindow(QMainWindow):
         self.format_badge.setGraphicsEffect(glow)
         self.format_badge.show()
 
-    def _show_rows(self, title: str, meta: str, rows: list[tuple[str, str, dict]]) -> None:
-        """A közepén lévő megnyitott panel: borító, cím, és a lejátszható sorok."""
-        self._set_format_badge([path for _text, path, _data in rows])
-        sample = rows[0][1] if rows else None
+    def _show_rows(self, title: str, meta: str, rows: list[dict],
+                   extra_title: str = "Hangsávok") -> None:
+        """A közepén lévő megnyitott panel: borító, cím, és a táblázatos számlista."""
+        self._set_format_badge([r["path"] for r in rows])
+        sample = rows[0]["path"] if rows else None
         self.open_cover.setPixmap(cover_for(title, 120, sample))
         self.open_title.setText(title)
         self.open_meta.setText(meta)
-        self.track_list.clear()
-        for text, path, data in rows:
-            row = QListWidgetItem(text)
-            row.setToolTip(path)
-            row.setData(Qt.UserRole, data)
-            self.track_list.addItem(row)
+        self.track_list.set_rows(rows, extra_title)
+        self._refresh_track_links()
 
     def _focus_search(self) -> None:
         self.search_edit.setFocus()
@@ -943,13 +1054,237 @@ class MainWindow(QMainWindow):
         # tálcaikon nélkül a bezárás a tálcára kizárná magát az ablakból: csak akkor él, ha látszik az ikon
         self._close_to_tray = show and self.settings.value("options/close_to_tray", False, type=bool)
 
-    def _open_settings(self) -> None:
-        dialog = SettingsDialog(self.settings, QSystemTrayIcon.isSystemTrayAvailable(), self)
+    # ---------- állapotsor: az audio kimenet ----------
+    def _build_status_bar(self) -> None:
+        bar = self.statusBar()
+        bar.setSizeGripEnabled(False)
+        self.audio_status = QPushButton()
+        self.audio_status.setObjectName("flat")
+        self.audio_status.setCursor(Qt.PointingHandCursor)
+        self.audio_status.setToolTip("Hangkimenet váltása: Linux hangrendszer vagy közvetlenül "
+                                     "a soundbarra")
+        self.audio_status.clicked.connect(self._open_audio_popup)
+        bar.addPermanentWidget(self.audio_status)
+        visible = self.settings.value("view/statusbar", True, type=bool)
+        bar.setVisible(visible)
+        self.statusbar_action.setChecked(visible)
+        self._update_audio_status()
+
+    @staticmethod
+    def _track_label(t: dict) -> str:
+        rate = f" · {t['rate'] / 1000:g} kHz" if t.get("rate") else ""
+        title = t.get("title") or ""
+        if title.upper().startswith(str(t.get("codec", "")).upper()):
+            title = ""  # a cím csak a kodeket ismételné („DTS 5.1 1510 Kbps…”)
+        extra = "".join(f" · {x}" for x in (t.get("lang"), title) if x)
+        return f"{t['codec'].upper()} {t['layout']}".strip() + rate + extra
+
+    def _refresh_track_links(self) -> None:
+        """A számlistában a most szóló fájl sorának aktív hangsávja világít."""
+        row, tid = None, None
+        if self.player and not self.player.is_idle and 0 <= self.queue_index < len(self.queue):
+            path = self.queue[self.queue_index]["path"]
+            for i in range(self.track_list.count()):
+                data = self.track_list.item(i).data(Qt.UserRole)
+                if data and data["path"] == path:
+                    row = i
+                    break
+            if row is not None:
+                tid = next((t["id"] for t in self.player.audio_tracks() if t["selected"]), None)
+        self.track_list.set_active_track(row, tid)
+
+    def _track_link_menu(self, row: int, pos) -> None:
+        """Hangsáv-hivatkozás a számlistában: a szóló fájlnál váltás, másiknál indítás a kért sávval."""
+        item = self.track_list.item(row)
+        data = item.data(Qt.UserRole) if item else None
+        if not data or not self.player:
+            return
+        playing = (not self.player.is_idle and 0 <= self.queue_index < len(self.queue)
+                   and self.queue[self.queue_index]["path"] == data["path"])
+        menu = QMenu(self)
+        live = self.player.audio_tracks() if playing else []
+        if live:
+            group = QActionGroup(menu)
+            for t in live:
+                act = menu.addAction(f"#{t['id']}  {self._track_label(t)}")
+                act.setCheckable(True)
+                act.setChecked(t["selected"])
+                group.addAction(act)
+                act.triggered.connect(lambda _c=False, tid=t["id"]: self.player.set_audio_track(tid))
+        else:
+            for t in item.data(ROLE_TRACKS):
+                act = menu.addAction(f"▶  {t['label']}")
+                act.triggered.connect(
+                    lambda _c=False, tid=t["id"], r=row: self._play_row_with_track(r, tid))
+        menu.exec(pos)
+
+    def _play_row_with_track(self, row: int, track_id: int) -> None:
+        self.player.set_next_track(track_id)
+        self._track_activated(row)
+
+    def _open_audio_popup(self) -> None:
+        popup = AudioOutputPopup(self.settings,
+                                 self.player.audio_devices() if self.player else [], self)
+        popup.chosen.connect(self._apply_audio_output)
+        popup.details_requested.connect(lambda: self._open_settings("Audió"))
+        if not self.player:
+            popup.setEnabled(False)
+        popup.popup_above(self.audio_status)
+
+    def _resolve_direct_device(self) -> None:
+        """„Közvetlenül a soundbarra” módban az ALSA-eszközt a készülék neve alapján keressük
+        meg újra: a HDMI DEV-sorszáma újradugáskor / portcserénél elcsúszhat."""
+        name = self.settings.value("audio/direct_name", "")
+        if not name or not self.player or self.settings.value("audio/backend") != "alsa":
+            return
+        device = alsa_device_for(name, self.player.audio_devices())
+        if device and device != self.settings.value("audio/device"):
+            LOG.info("A %s új ALSA-eszköze: %s", name, device)
+            self.settings.setValue("audio/device", device)
+
+    def _toggle_status_bar(self, on: bool) -> None:
+        self.statusBar().setVisible(on)
+        self.settings.setValue("view/statusbar", on)
+
+    def _update_audio_status(self) -> None:
+        """„Audio kimenet: PipeWire – Eszköz · 44,1 kHz · 2 csat.” (az aktuális, tényleges kimenet)."""
+        if not hasattr(self, "audio_status"):
+            return
+        backend, device, _spdif, _ac3 = audio_output_args(self.settings)
+        info = self.player.output_info() if self.player else {}
+        ao = info.get("ao")
+        name = BACKENDS.get(ao) or (ao or "").capitalize()
+        if not ao:  # még nem szólt semmi: a beállított kimenet
+            name = BACKENDS.get(backend, backend) + (" (indításkor nyílik meg)" if backend == "auto" else "")
+        parts = [name]
+        if device not in ("auto", backend):
+            desc = next((d.get("description") for d in (self.player.audio_devices() if self.player else [])
+                         if d.get("name") == device), None)
+            parts[0] += f" – {desc or device.split('/', 1)[-1]}"
+        if info.get("rate"):
+            hz = info["rate"] / 1000
+            parts.append(f"{hz:g} kHz".replace(".", ","))
+        fmt = info.get("format") or ""
+        if info.get("channels") and not fmt.startswith("spdif-"):  # bitstreamnél a vivő 2 csat.
+            parts.append(f"{info['channels']} csat.")
+        if fmt.startswith("spdif-"):  # bitstream megy ki: mit kap az erősítő/soundbar
+            codec = fmt[6:]
+            if codec == "ac3" and info.get("ac3"):
+                parts.append("Dolby Digital (AC3)")
+            else:
+                parts.append(f"bitstream: {codec.upper()}")
+        elif info.get("bitstream_off"):
+            parts.append("PCM (a bitstream nem ment át)")
+        self.audio_status.setText("Audio kimenet: " + " · ".join(parts))
+        self._update_volume_controls(info.get("volume_control", True), info.get("system_volume"))
+
+    def _update_volume_controls(self, usable: bool, system_pct: int | None = None) -> None:
+        """Közvetlen bitstream (passthrough) kimenetnél a hangerő és a némítás nem működik: inaktív."""
+        for w in (self.vol_slider, self.mute_btn):
+            w.setEnabled(usable)
+        if usable:
+            self.vol_slider.setToolTip(
+                f"A soundbar rendszerhangerejével ({system_pct}%) együtt hat" if system_pct is not None else "")
+            self._update_mute_button()
+        else:
+            tip = ("Bitstream (passthrough) kimenetnél a hangerőt a soundbaron vagy az erősítőn "
+                   "kell állítani. Dolby Digital (AC3) módban a program hangereje működik.")
+            self.vol_slider.setToolTip(tip)
+            self.mute_btn.setToolTip(tip)
+
+    def _apply_volume_settings(self) -> None:
+        """Rendszerhangerő-követés, hangerő-kiegyenlítés, hangerőkorlát, biztonsági szünet."""
+        st, p = self.settings, self.player
+        if not p:
+            return
+        p.set_follow_system_volume(st.value("audio/follow_system_volume", True, type=bool))
+        p.set_track_preference(st.value("audio/track_pref", "auto"))
+        p.set_safe_switch(st.value("audio/safe_switch", True, type=bool))
+        p.set_max_volume(st.value("volume/max", 100, type=int))
+        self.viz_source.follow_gain = st.value("viz/follow_gain", True, type=bool)
+        p.set_normalization(st.value("normalize/mode", "off"), st.value("normalize/target", -18, type=int),
+                            st.value("normalize/rg_preamp", 0.0, type=float))
+
+    def _apply_audio_output(self) -> None:
+        """A mentett kimenet érvényesítése; ha az új kimenet nem nyílik meg, vissza az automatikusra."""
+        if not self.player:
+            return
+        self._resolve_direct_device()
+        self._apply_volume_settings()
+        self.player.set_audio_output(*audio_output_args(self.settings))
+        self._update_audio_status()
+        self._refresh_gain_display()
+
+    def _audio_output_failed(self) -> None:
+        """A lejátszó az újrapróbálások után sem tudta megnyitni az új kimenetet."""
+        if not self.player:
+            return
+        LOG.warning("A beállított audio kimenet nem nyílt meg, visszaváltás az automatikusra")
+        self.settings.setValue("audio/backend", "auto")
+        self.settings.setValue("audio/device", "auto")
+        self.player.set_audio_output("auto", "auto", *audio_output_args(self.settings)[2:])
+        self.statusBar().showMessage(
+            "A kiválasztott audio kimenet nem nyitható meg, visszaváltottam az automatikusra.", 10000)
+        self.player.resume_after_failure()  # ugyanarról a pontról, nem elölről
+        self._update_audio_status()
+
+    def _open_settings(self, page: str | None = None) -> None:
+        dialog = SettingsDialog(self.settings, QSystemTrayIcon.isSystemTrayAvailable(), self,
+                                audio_devices=self.player.audio_devices() if self.player else None,
+                                page=page if isinstance(page, str) else None)
         if dialog.exec():
+            app_log.apply(self.settings)
+            LOG.info("Beállítások mentve")
+            self._apply_audio_output()
             self.apply_general_settings()
             theme = self.settings.value("appearance/theme", "dark")
             if theme != style.THEME:
                 self.change_theme(theme)
+
+    # ---------- equalizer: a középső rész aljára dokkolva vagy külön ablakban ----------
+    def _set_eq_docked(self, docked: bool) -> None:
+        self.settings.setValue("eq/docked", docked)
+        self.eq_dock_action.blockSignals(True)
+        self.eq_dock_action.setChecked(docked)
+        self.eq_dock_action.blockSignals(False)
+
+    def _open_equalizer(self) -> None:
+        """Eszközök → Equalizer: ha dokkolva van, mutatja; különben megnyitja az ablakát."""
+        if self.eq_dock.isVisible():
+            return
+        self._undock_eq()
+
+    def _remember_eq_height(self) -> None:
+        if self.eq_dock.isVisible() and self.eq_dock.height() > 100:
+            self.eq_dock_height = self.eq_dock.height()
+            self.settings.setValue("eq/dock_height", self.eq_dock_height)
+
+    def _apply_eq_height(self) -> None:
+        total = self.center_outer.height()
+        h = min(self.eq_dock_height, max(total - 200, 150))
+        self.center_outer.setSizes([max(total - h, 1), h])
+
+    def _dock_eq(self) -> None:
+        self.eq_window.hide()
+        self.eq_dock_body.addWidget(self.eq_panel)
+        self.eq_dock.show()
+        self.eq_panel.show()
+        self._set_eq_docked(True)
+        QTimer.singleShot(0, self._apply_eq_height)  # a méretezéshez már kész elrendezés kell
+
+    def _undock_eq(self) -> None:
+        self._remember_eq_height()
+        self.eq_dock.hide()
+        self._set_eq_docked(False)
+        self.eq_window.attach_panel()
+        self.eq_window.show()
+        self.eq_window.raise_()
+        self.eq_window.activateWindow()
+
+    def _close_eq_dock(self) -> None:
+        self._remember_eq_height()
+        self.eq_dock.hide()
+        self._set_eq_docked(False)
 
     def _open_about(self) -> None:
         AboutDialog(self).exec()
@@ -967,7 +1302,7 @@ class MainWindow(QMainWindow):
 
     def _notification_cover(self, t: dict) -> str:
         """Az értesítéshez a borító képfájlként (a gyorsítótár-mappában, a legutóbbi 20 marad)."""
-        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "vinyl"
+        cache = CACHE_DIR
         try:
             cache.mkdir(parents=True, exist_ok=True)
             key = zlib.crc32((t["album"] + os.path.dirname(t["path"])).encode())
@@ -1042,7 +1377,9 @@ class MainWindow(QMainWindow):
         for w in (self.artist_list, self.album_list, self.folder_tree, self.album_grid):
             w.blockSignals(True)
         self._remember_dock_height()
+        self._remember_eq_height()
         self.viz_window.close()  # bezáráskor elmenti a méretét is
+        self.eq_window.close()
         self.viz_canvas.stop()
         self.visualizer.stop()  # a lejátszó leállítása előtt: ne kérdezzen rá még egyszer
         self._save_layout()
@@ -1072,9 +1409,14 @@ class MainWindow(QMainWindow):
         lbl.setFixedHeight(32)
         tlay.addWidget(lbl)
         tlay.addWidget(separator())
-        self.playlist_list = QListWidget()
+        self.playlist_list = PlaylistList()
         self.playlist_list.itemDoubleClicked.connect(
             lambda _it: self._play_index(self.playlist_list.currentRow()))
+        self.playlist_list.dropped_from.connect(self._playlist_dropped)
+        self.playlist_list.rows_moved.connect(self._playlist_move)
+        self.playlist_list.remove_requested.connect(self._playlist_remove)
+        self.playlist_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.playlist_list.customContextMenuRequested.connect(self._playlist_menu)
         tlay.addWidget(self.playlist_list, 1)
 
         bottom = QWidget()
@@ -1209,12 +1551,20 @@ class MainWindow(QMainWindow):
         return bar
 
     # ---------- hangerő ----------
+    def _refresh_gain_display(self) -> None:
+        """A vizualizáció erősítés-kijelzőjének frissítése (akkor is, ha épp nem mozog a látvány)."""
+        if hasattr(self, "viz_source"):
+            self.viz_source.refresh_gain()
+            self.visualizer.update()
+            self.viz_canvas.update()
+
     def _volume_changed(self, value: int) -> None:
         self.settings.setValue("volume", value)
         if self.player:
             self.player.set_volume(value)
         if self.muted:  # hangerőt állítani = visszahangosítás
             self.set_muted(False)
+        self._refresh_gain_display()
 
     def set_muted(self, muted: bool) -> None:
         self.muted = muted
@@ -1222,6 +1572,7 @@ class MainWindow(QMainWindow):
         if self.player:
             self.player.set_muted(muted)
         self._update_mute_button()
+        self._refresh_gain_display()
 
     def _update_mute_button(self) -> None:
         self.mute_btn.setText("🔇" if self.muted else "🔊")
@@ -1232,11 +1583,152 @@ class MainWindow(QMainWindow):
         """A megadott számok lesznek a lejátszási lista, és a start-adiknál indul."""
         if not tracks:
             return
+        LOG.info("Új lejátszási lista: %d szám, indul a(z) %d.", len(tracks), start + 1)
         self.queue = list(tracks)
+        self._refresh_playlist()
+        self._play_index(start)
+
+    # ---------- a lejátszási lista szerkesztése ----------
+    def _refresh_playlist(self) -> None:
+        """A lista megjelenítése a sorból (és a sor mentése)."""
         self.playlist_list.clear()
         for n, t in enumerate(self.queue, 1):
             self.playlist_list.addItem(f"{n:02d}   {t['title']}")
-        self._play_index(start)
+        if 0 <= self.queue_index < len(self.queue):
+            self.playlist_list.setCurrentRow(self.queue_index)
+        self._save_queue()
+
+    def _save_queue(self) -> None:
+        keys = ("path", "title", "artist", "album", "duration")
+        self.settings.setValue("playlist/queue", json.dumps(
+            [{k: t.get(k) for k in keys} for t in self.queue]))
+        self.settings.setValue("playlist/index", self.queue_index)
+
+    def _restore_queue(self) -> None:
+        """Induláskor az utolsó lejátszási lista visszaállítása (lejátszás nélkül)."""
+        try:
+            tracks = json.loads(self.settings.value("playlist/queue", "[]"))
+        except (ValueError, TypeError):
+            return
+        tracks = [t for t in tracks if isinstance(t, dict) and t.get("path")]
+        if not tracks:
+            return
+        self.queue = tracks
+        index = self.settings.value("playlist/index", -1, type=int)
+        self.queue_index = index if 0 <= index < len(tracks) else -1
+        self._rebuild_order(max(self.queue_index, 0))
+        self._refresh_playlist()
+
+    def _playlist_insert(self, tracks: list[dict], row: int | None = None,
+                         as_next: bool = False) -> None:
+        """Számok beszúrása a sorba. A szóló szám nem szakad meg, a jelenlegi szám marad az aktuális."""
+        if not tracks:
+            return
+        n = len(tracks)
+        playing = self.queue_index >= 0 and len(self.order) == len(self.queue)
+        if as_next:
+            row = self.queue_index + 1 if self.queue_index >= 0 else len(self.queue)
+        elif row is None or not 0 <= row <= len(self.queue):
+            row = len(self.queue)
+        self.queue[row:row] = [dict(t) for t in tracks]
+        if self.queue_index >= 0 and row <= self.queue_index:
+            self.queue_index += n
+        new = list(range(row, row + n))
+        if playing and self.shuffle:
+            # a kevert sorrend megmarad; az új számok a hátralévők közé kerülnek
+            self.order = [i + n if i >= row else i for i in self.order]
+            if as_next:
+                at = self.order_pos + 1
+                self.order[at:at] = new
+            else:
+                for i in new:
+                    self.order.insert(random.randint(self.order_pos + 1, len(self.order)), i)
+        else:
+            self._rebuild_order(max(self.queue_index, 0))
+        self._refresh_playlist()
+        self.statusBar().showMessage(
+            f"{n} szám hozzáadva a lejátszási listához", 3000)
+
+    def _playlist_move(self, rows: list[int], target: int) -> None:
+        """Átrendezés húzással: a kijelölt sorok a target elé kerülnek."""
+        current = self.queue[self.queue_index] if 0 <= self.queue_index < len(self.queue) else None
+        moved = [self.queue[r] for r in rows]
+        before = sum(1 for r in rows if r < target)
+        rest = [t for i, t in enumerate(self.queue) if i not in set(rows)]
+        at = target - before
+        self.queue = rest[:at] + moved + rest[at:]
+        if current is not None:
+            self.queue_index = next(i for i, t in enumerate(self.queue) if t is current)
+        self._rebuild_order(max(self.queue_index, 0))
+        self._refresh_playlist()
+        for i in range(at, at + len(moved)):
+            self.playlist_list.item(i).setSelected(True)
+
+    def _playlist_remove(self, rows: list[int]) -> None:
+        """Sorok törlése. A most szóló számot nem töröljük, az szól tovább."""
+        rows = [r for r in rows if r != self.queue_index]
+        if not rows:
+            return
+        current = self.queue[self.queue_index] if 0 <= self.queue_index < len(self.queue) else None
+        drop = set(rows)
+        self.queue = [t for i, t in enumerate(self.queue) if i not in drop]
+        if current is not None:
+            self.queue_index = next(i for i, t in enumerate(self.queue) if t is current)
+        self._rebuild_order(max(self.queue_index, 0))
+        self._refresh_playlist()
+
+    def _playlist_clear(self) -> None:
+        """A lista ürítése; ha szól valami, az a szám lejátszódik, de utána nem jön másik."""
+        self.queue = []
+        self.queue_index = -1
+        self.order, self.order_pos = [], 0
+        self._refresh_playlist()
+
+    def _playlist_menu(self, pos) -> None:
+        menu = QMenu(self)
+        rows = sorted(self.playlist_list.row(i) for i in self.playlist_list.selectedItems())
+        if rows:
+            menu.addAction("Eltávolítás a listáról").triggered.connect(
+                lambda: self._playlist_remove(rows))
+        clear = menu.addAction("Lista ürítése")
+        clear.setEnabled(bool(self.queue))
+        clear.triggered.connect(self._playlist_clear)
+        menu.exec(self.playlist_list.viewport().mapToGlobal(pos))
+
+    def _tracks_of(self, source) -> list[dict]:
+        """A forráslista kijelölt elemeinek számai (szám vagy teljes album)."""
+        items = source.selectedItems()
+        if source is self.track_list:
+            return [i.data(Qt.UserRole) for i in items if i.data(Qt.UserRole)]
+        tracks: list[dict] = []
+        if source is self.album_grid and self.current_artist is not None:
+            for it in sorted(items, key=source.row):
+                album = it.data(Qt.UserRole)
+                for no, title, artist, dur, path in self.library.tracks(
+                        self.current_artist, album, self.query):
+                    tracks.append({"path": path, "title": title, "artist": artist,
+                                   "album": album, "duration": dur})
+        return tracks
+
+    def _playlist_dropped(self, source, row: int) -> None:
+        self._playlist_insert(self._tracks_of(source), row)
+
+    def _source_menu(self, source, pos) -> None:
+        """Jobb klikk a középső nézeten: hozzáadás a lejátszási listához."""
+        item = source.itemAt(pos)
+        if item is None:
+            return
+        if not item.isSelected():
+            source.clearSelection()
+            item.setSelected(True)
+            source.setCurrentItem(item)
+        menu = QMenu(self)
+        what = "album" if source is self.album_grid else "szám(ok)"
+        menu.addAction(f"Hozzáadás a lejátszási listához ({what})").triggered.connect(
+            lambda: self._playlist_insert(self._tracks_of(source)))
+        menu.addAction("Lejátszás következőként").triggered.connect(
+            lambda: self._playlist_insert(self._tracks_of(source), as_next=True))
+        menu.exec(source.viewport().mapToGlobal(pos))
 
     # ---------- sorrend: kevert / ismétlés ----------
     def _rebuild_order(self, current: int) -> None:
@@ -1338,6 +1830,19 @@ class MainWindow(QMainWindow):
         elif not self._step(-1):
             self.player.seek(0)
 
+    def _track_activated(self, row: int) -> None:
+        """Dupla kattintás egy számra: az egész album a listába, vagy csak az a szám (beállítás)."""
+        if self.settings.value("options/dblclick_whole_album", True, type=bool):
+            self._play_from_album(row)
+            return
+        item = self.track_list.item(row)
+        track = item.data(Qt.UserRole) if item else None
+        if not track:
+            return
+        at = len(self.queue)
+        self._playlist_insert([track], at)
+        self._play_index(at)
+
     def _play_from_album(self, row: int) -> None:
         tracks = [self.track_list.item(i).data(Qt.UserRole) for i in range(self.track_list.count())]
         self.play_tracks(tracks, row)
@@ -1360,6 +1865,10 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"{msg}. A requirements.txt telepítése pótolja.", 15000)
 
     # ---------- Winamp-szerű vizualizáció: külön ablak vagy a bal oldalra dokkolva ----------
+    def _toggle_viz_bar(self, on: bool) -> None:
+        self.visualizer.setVisible(on)
+        self.settings.setValue("viz/bar_visible", on)
+
     def _open_visualizer(self) -> None:
         """Jobb kattintás a sávon: külön ablak (ha dokkolva volt, kiemeli onnan)."""
         self._undock_viz()

@@ -31,7 +31,7 @@ mkdir -p "$PKG/DEBIAN" "$APP_DIR" "$PKG/usr/bin" "$PKG/usr/share/applications" "
 rm -f "$DIST_DIR"/*.deb
 
 # --- program ---
-cp -a "$PROJECT_DIR/main.py" "$PROJECT_DIR/app_version.py" "$APP_DIR/"
+for f in main.py app_version.py app_paths.py app_log.py; do cp -a "$PROJECT_DIR/$f" "$APP_DIR/"; done
 for d in library player ui; do cp -a "$PROJECT_DIR/$d" "$APP_DIR/"; done
 
 # --- ikonok (hicolor): a program saját rajzából (ui/icons.py) ---

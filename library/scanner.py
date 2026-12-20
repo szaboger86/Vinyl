@@ -2,6 +2,8 @@
 
 import os
 import re
+import shutil
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +42,22 @@ def _leading_int(text: str) -> int | None:
     return int(m.group()) if m else None
 
 
+def probe_duration(path: Path) -> float | None:
+    """A fájl hossza másodpercben az ffprobe-bal: azokhoz a formátumokhoz (pl. MKA), amelyekhez a
+    mutagen nem ad hosszt. Ha nincs ffprobe vagy nem olvasható, None."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        out = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1",
+             str(path)], capture_output=True, text=True, timeout=15, check=False).stdout.strip()
+        value = float(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
 def read_tags(path: Path) -> dict:
     """Egy fájl címkéi. Ha nem olvasható a címke, a fájl- és mappanevekből pótol."""
     tags, length, ok = None, None, True
@@ -52,6 +70,9 @@ def read_tags(path: Path) -> dict:
             ok = False  # pl. .mka: a mutagen nem ismeri, de a számot felvesszük
     except Exception:
         ok = False
+
+    if not length:  # pl. MKA: a mutagen nem ismeri, a hosszt az ffprobe adja
+        length = probe_duration(path)
 
     artist = _first(tags, "artist")
     album_artist = _first(tags, "albumartist")
@@ -93,12 +114,13 @@ def scan_folder(
     stats = ScanStats()
     conn = lib.conn
     files = find_audio_files(root)
-    known = {
-        path: (mtime, size)
-        for path, mtime, size in conn.execute(
-            "SELECT path, mtime, size FROM tracks WHERE folder_id = ?", (folder_id,)
-        )
-    }
+    known, no_length = {}, set()
+    for path, mtime, size, duration in conn.execute(
+        "SELECT path, mtime, size, duration FROM tracks WHERE folder_id = ?", (folder_id,)
+    ):
+        known[path] = (mtime, size)
+        if not duration:  # korábban hossz nélkül került be (pl. MKA): újra megpróbáljuk
+            no_length.add(path)
     total = len(files)
     seen = set()
     stopped = False
@@ -113,7 +135,8 @@ def scan_folder(
         except OSError:
             stats.unreadable += 1
             continue
-        if known.get(path) == (st.st_mtime, st.st_size):
+        if known.get(path) == (st.st_mtime, st.st_size) and (
+                path not in no_length or Path(path).suffix.lower() not in (".mka", ".mkv")):
             stats.unchanged += 1
         else:
             t = read_tags(Path(path))

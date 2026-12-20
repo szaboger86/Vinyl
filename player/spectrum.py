@@ -25,6 +25,9 @@ _NORM = WINDOW / 4.0
 
 
 class SpectrumAnalyzer:
+    # a kijelzéshez (a vizualizáció így numpy nélkül is átszámolhatja az erősítést)
+    db_range, min_freq, max_freq = DB_RANGE, MIN_FREQ, MAX_FREQ
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._buf = bytearray()

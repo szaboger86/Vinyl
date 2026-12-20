@@ -13,6 +13,7 @@ PALETTES = {
         "BORDER": "#4a5160", "BORDER_HOVER": "#3a4150", "CHECKED_TEXT": "#f2e2b8",
         # a vizualizáció színei: alul sötétebb, fent világosabb
         "VIZ_LOW": "#7a6230", "VIZ_HIGH": "#ffc14c",
+        "STATUS_FG": "#ffffff",  # az állapotsor felirata: intenzív fehér a sötét háttéren
         # formátumcímkék: neonszínek a sötét háttéren
         "FORMAT_COLORS": {
             "MP3": "#00d4ff", "FLAC": "#39ff88", "MKA": "#ff4fd8",
@@ -28,6 +29,7 @@ PALETTES = {
         "ACCENT": "#b5792e", "ACCENT_DIM": "#eddcc0",
         "BORDER": "#bdb8ac", "BORDER_HOVER": "#a39d90", "CHECKED_TEXT": "#7a5220",
         "VIZ_LOW": "#dcbf8e", "VIZ_HIGH": "#e0922a",
+        "STATUS_FG": "#000000",  # világos háttéren a fehér olvashatatlan lenne: intenzív fekete
         # a világos háttéren a neonszínek elmosódnának: ugyanezek sötétebb, telített változatban
         "FORMAT_COLORS": {
             "MP3": "#0077b6", "FLAC": "#17924a", "MKA": "#c2189e",
@@ -155,8 +157,17 @@ QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
 QSlider::handle:horizontal {{
     background: {TEXT0}; width: 10px; height: 10px; margin: -3px 0; border-radius: 5px;
 }}
+QSlider::groove:vertical {{ width: 4px; background: {LINE}; border-radius: 2px; }}
+QSlider::handle:vertical {{
+    background: {TEXT0}; width: 10px; height: 10px; margin: 0 -3px; border-radius: 5px;
+}}
 
 QLabel {{ background: transparent; }}
+QStatusBar {{ background: {BG1}; border-top: 1px solid {LINE}; color: {STATUS_FG}; font-size: 11px; }}
+QStatusBar::item {{ border: none; }}
+QStatusBar QPushButton#flat {{ color: {STATUS_FG}; font-size: 11px; padding: 2px 10px; }}
+QStatusBar QPushButton#flat:hover {{ color: {ACCENT}; }}
+QStatusBar QPushButton#flat:disabled {{ color: {TEXT1}; }}
 QLabel#dim {{ color: {TEXT2}; font-size: 11px; }}
 QLabel#title {{ font-size: 19px; font-weight: 600; }}
 QLabel#sectionTitle {{ color: {TEXT2}; font-size: 10px; letter-spacing: 1px; }}
@@ -191,6 +202,16 @@ QPushButton#play {{
 }}
 QPushButton#flat {{ border: none; color: {TEXT1}; font-size: 15px; padding: 4px 8px; }}
 QPushButton#flat:hover {{ color: {TEXT0}; }}
+
+/* az állapotsor audio-kimenet választója (ui/audio_popup.py) */
+QFrame#audioPopup {{ background: {BG2}; border: 1px solid {BORDER}; border-radius: 8px; }}
+QFrame#audioOption {{ background: transparent; border: 1px solid {LINE}; border-radius: 6px; }}
+QFrame#audioOption:hover {{ background: {LINE}; }}
+QFrame#audioOption[selected="true"] {{ border: 1px solid {ACCENT}; background: {BG1}; }}
+QFrame#audioOption QLabel#dim {{ color: {TEXT1}; }}
+QLabel#audioOptionTitle {{ color: {TEXT0}; font-weight: 600; }}
+QFrame#audioOption QLabel:disabled {{ color: {TEXT2}; }}
+QFrame#audioOption[selected="true"] QLabel#audioOptionTitle {{ color: {ACCENT}; }}
 """
 
 
