@@ -161,6 +161,10 @@ QSlider::handle:vertical {{
 }}
 
 QLabel {{ background: transparent; }}
+QStatusBar {{ background: {BG1}; border-top: 1px solid {LINE}; color: {TEXT2}; font-size: 11px; }}
+QStatusBar::item {{ border: none; }}
+QStatusBar QPushButton#flat {{ color: {TEXT2}; font-size: 11px; padding: 2px 10px; }}
+QStatusBar QPushButton#flat:hover {{ color: {TEXT0}; }}
 QLabel#dim {{ color: {TEXT2}; font-size: 11px; }}
 QLabel#title {{ font-size: 19px; font-weight: 600; }}
 QLabel#sectionTitle {{ color: {TEXT2}; font-size: 10px; letter-spacing: 1px; }}

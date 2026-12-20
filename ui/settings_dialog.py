@@ -1,20 +1,47 @@
-"""A Beállítások ablak: Általános, Lejátszás és Megjelenés fül."""
+"""A Beállítások ablak: Általános, Lejátszás, Audió, Naplózás és Megjelenés fül."""
 
-from PySide6.QtCore import Qt
+import re
+
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
+    QPushButton,
     QRadioButton,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
+
+import app_log
+
+
+# a kimeneti rendszerek (mpv `ao`); a kulcs az mpv neve
+BACKENDS = {"auto": "Automatikus", "pipewire": "PipeWire", "pulse": "PulseAudio", "alsa": "ALSA"}
+# passthrough: (mpv kodeknév, felirat)
+SPDIF_CODECS = (("ac3", "AC3"), ("eac3", "E-AC3"), ("dts", "DTS"),
+                ("dts-hd", "DTS-HD"), ("truehd", "TrueHD"))
+# az ALSA listában a lejátszáshoz nem használható „bővítmény” jellegű bejegyzések
+_ALSA_NOISE = re.compile(r"^alsa/(lavrate|samplerate|speexrate|jack|oss|speex|upmix|vdownmix|"
+                         r"usbstream|dmix|surround)")
+
+
+def audio_output_args(settings) -> tuple[str, str, str, bool]:
+    """A mentett kimenet-beállítás: (backend, eszköz, passthrough-kodekek, AC3-kódolás) az mpv-nek."""
+    backend = settings.value("audio/backend", "auto")
+    device = settings.value("audio/device", "auto") if backend != "auto" else "auto"
+    spdif = ""
+    if settings.value("audio/passthrough", False, type=bool):
+        spdif = settings.value("audio/spdif_codecs", ",".join(c for c, _n in SPDIF_CODECS))
+    return backend, device, spdif, settings.value("audio/ac3_encode", False, type=bool)
 
 
 def _hint(text: str, indent: int = 0) -> QLabel:
@@ -37,9 +64,11 @@ def _page() -> tuple[QWidget, QVBoxLayout]:
 class SettingsDialog(QDialog):
     """Az értékeket csak az OK menti el; a Mégse eldobja a módosításokat."""
 
-    def __init__(self, settings, tray_available: bool, parent=None) -> None:
+    def __init__(self, settings, tray_available: bool, parent=None,
+                 audio_devices: list[dict] | None = None, page: str | None = None) -> None:
         super().__init__(parent)
         self._settings = settings
+        self._devices = audio_devices or []
         self.setWindowTitle("Beállítások")
         self.setModal(True)
         self.setMinimumSize(600, 460)
@@ -108,6 +137,133 @@ class SettingsDialog(QDialog):
         pages.addWidget(play)
         names.append("Lejátszás")
 
+        # ---------- Audió ----------
+        audio, au = _page()
+        title = QLabel("Kimenet")
+        title.setStyleSheet("font-weight: 600;")
+        au.addWidget(title)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Hangrendszer:"))
+        self.backend_cb = QComboBox()
+        for key, name in BACKENDS.items():
+            self.backend_cb.addItem(name, key)
+        row.addWidget(self.backend_cb, 1)
+        au.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Eszköz:"))
+        self.device_cb = QComboBox()
+        row.addWidget(self.device_cb, 1)
+        au.addLayout(row)
+        au.addWidget(_hint("Automatikus: az mpv választja a rendszer alapértelmezett kimenetét "
+                           "(ma jellemzően PipeWire). Ha egy konkrét hangrendszert vagy eszközt "
+                           "választasz, az az OK-ra azonnal érvénybe lép, lejátszás közben is. "
+                           "Ha az új kimenet nem nyitható meg, a program visszaáll az "
+                           "automatikusra.", 0))
+        au.addSpacing(14)
+        self.spdif_cb = QCheckBox("Passthrough (bitstream) engedélyezése")
+        au.addWidget(self.spdif_cb)
+        codecs = QHBoxLayout()
+        codecs.setContentsMargins(24, 0, 0, 0)
+        self.codec_cbs = {}
+        for key, name in SPDIF_CODECS:
+            cb = QCheckBox(name)
+            self.codec_cbs[key] = cb
+            codecs.addWidget(cb)
+        codecs.addStretch(1)
+        au.addLayout(codecs)
+        au.addWidget(_hint("A tömörített hangsávot (AC3, DTS…) feldolgozás nélkül küldi az "
+                           "erősítőnek, például HDMI-n. Zenefájloknál (MP3, FLAC) nincs hatása. "
+                           "Bekapcsolt Equalizer mellett nem működik, és nem minden kimenet "
+                           "támogatja (ALSA/HDMI eszközzel a legmegbízhatóbb).", 24))
+        au.addSpacing(10)
+        self.ac3_cb = QCheckBox("Többcsatornás hang Dolby Digitalként (AC3, 640 kbps)")
+        au.addWidget(self.ac3_cb)
+        au.addWidget(_hint("A 3 vagy több csatornás hangot (DTS, DTS-HD, többcsatornás FLAC/PCM) "
+                           "menet közben Dolby Digital 5.1-be kódolja, és bitstreamként küldi. "
+                           "Soundbarhoz, amely Dolby-t fogad, de DTS-t vagy többcsatornás PCM-et "
+                           "nem. A stereo hang PCM marad; az Equalizer ebben a módban is működik. "
+                           "A passthrough-val együtt is bekapcsolható: a fent kijelölt kodekek "
+                           "változatlanul mennek át, a többi kódolva.", 24))
+        self.spdif_warn = _hint("⚠ Automatikus vagy PipeWire kimenetnél a bitstream (passthrough, "
+                                "Dolby Digital) csak akkor megy át, ha a HDMI-kimeneten a "
+                                "rendszerben engedélyezve van (pavucontrol → Kimeneti eszközök → "
+                                "Speciális). Megbízhatóbb: ALSA hangrendszer, a HDMI-eszköz "
+                                "kiválasztásával. Ha a kimenet nem fogadja, a program PCM-re vált.", 24)
+        self.spdif_warn.setStyleSheet("color: #e0a030;")
+        au.addWidget(self.spdif_warn)
+        au.addStretch(1)
+        pages.addWidget(audio)
+        names.append("Audió")
+
+        saved_backend = settings.value("audio/backend", "auto")
+        self.backend_cb.setCurrentIndex(max(0, self.backend_cb.findData(saved_backend)))
+        self._saved_device = settings.value("audio/device", "auto")
+        self._fill_devices()
+        self.backend_cb.currentIndexChanged.connect(lambda _i: self._fill_devices())
+        self.spdif_cb.setChecked(settings.value("audio/passthrough", False, type=bool))
+        self.ac3_cb.setChecked(settings.value("audio/ac3_encode", False, type=bool))
+        enabled = settings.value("audio/spdif_codecs", ",".join(c for c, _n in SPDIF_CODECS))
+        for key, cb in self.codec_cbs.items():
+            cb.setChecked(key in str(enabled).split(","))
+            cb.setEnabled(self.spdif_cb.isChecked())
+        self.spdif_cb.toggled.connect(
+            lambda on: [cb.setEnabled(on) for cb in self.codec_cbs.values()])
+        for sig in (self.spdif_cb.toggled, self.ac3_cb.toggled, self.backend_cb.currentIndexChanged):
+            sig.connect(lambda *_: self._update_spdif_warning())
+        self._update_spdif_warning()
+        if not self._devices:
+            for w in (self.backend_cb, self.device_cb, self.spdif_cb, self.ac3_cb):
+                w.setEnabled(False)
+            au.insertWidget(1, _hint("A lejátszó nem érhető el, ezért a kimenet nem állítható."))
+
+        # ---------- Naplózás ----------
+        logp, lg = _page()
+        title = QLabel("Napló")
+        title.setStyleSheet("font-weight: 600;")
+        lg.addWidget(title)
+        cfg = app_log._read(settings)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Részletesség:"))
+        self.log_level_cb = QComboBox()
+        for key, name in app_log.LEVELS.items():
+            self.log_level_cb.addItem(name, key)
+        self.log_level_cb.setCurrentIndex(max(0, self.log_level_cb.findData(cfg["level"])))
+        row.addWidget(self.log_level_cb, 1)
+        lg.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Az mpv (lejátszó) üzenetei:"))
+        self.mpv_level_cb = QComboBox()
+        for key, name in app_log.MPV_LEVELS.items():
+            self.mpv_level_cb.addItem(name, key)
+        self.mpv_level_cb.setCurrentIndex(max(0, self.mpv_level_cb.findData(cfg["mpv_level"])))
+        row.addWidget(self.mpv_level_cb, 1)
+        lg.addLayout(row)
+        lg.addWidget(_hint("Hangproblémánál (nem szól, nem indul a szám) a „Részletes” az mpv-nél "
+                           "megmutatja, milyen hangsávot talált, és melyik kimenetet nyitotta meg. "
+                           "A „Debug” rendkívül sok üzenetet ír.", 0))
+        lg.addSpacing(10)
+        self.log_file_cb = QCheckBox("Naplófájl írása")
+        self.log_file_cb.setChecked(cfg["file"])
+        lg.addWidget(self.log_file_cb)
+        self.log_console_cb = QCheckBox("Kiírás a terminálba is")
+        self.log_console_cb.setChecked(cfg["console"])
+        lg.addWidget(self.log_console_cb)
+        lg.addWidget(_hint("A terminálba csak akkor látszik, ha a programot onnan indítottad. "
+                           "A fejlesztői változatban alapból be van kapcsolva.", 24))
+        lg.addSpacing(10)
+        path = QLabel(str(app_log.LOG_FILE))
+        path.setObjectName("dim")
+        path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        path.setWordWrap(True)
+        lg.addWidget(path)
+        open_btn = QPushButton("Naplómappa megnyitása")
+        open_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(app_log.LOG_FILE.parent))))
+        lg.addWidget(open_btn, 0, Qt.AlignLeft)
+        lg.addStretch(1)
+        pages.addWidget(logp)
+        names.append("Naplózás")
+
         # ---------- Megjelenés ----------
         look, a = _page()
         title = QLabel("Téma")
@@ -141,7 +297,7 @@ class SettingsDialog(QDialog):
         nav.setFixedWidth(150)
         nav.addItems(names)
         nav.currentRowChanged.connect(pages.setCurrentIndex)
-        nav.setCurrentRow(0)
+        nav.setCurrentRow(max(0, names.index(page)) if page in names else 0)
         pane = QFrame()
         pane.setObjectName("settingsPane")
         pane_lay = QVBoxLayout(pane)
@@ -159,11 +315,55 @@ class SettingsDialog(QDialog):
         lay.addWidget(buttons, 0, Qt.AlignRight)
         self.nav = nav  # (a próbákhoz is kényelmes)
 
+    def _update_spdif_warning(self) -> None:
+        bitstream = self.spdif_cb.isChecked() or self.ac3_cb.isChecked()
+        risky = bitstream and self.backend_cb.currentData() in ("auto", "pipewire")
+        self.spdif_warn.setVisible(risky)
+
+    def _fill_devices(self) -> None:
+        """Az eszközlista a kiválasztott hangrendszerhez."""
+        backend = self.backend_cb.currentData()
+        self.device_cb.clear()
+        if backend == "auto":
+            self.device_cb.addItem("Automatikus (a rendszer alapértelmezése)", "auto")
+            self.device_cb.setEnabled(False)
+            return
+        self.device_cb.setEnabled(bool(self._devices))
+        prefix = backend + "/"
+        self.device_cb.addItem("Alapértelmezett", backend)
+        for dev in self._devices:
+            name = dev.get("name", "")
+            if not name.startswith(prefix) or (backend == "alsa" and _ALSA_NOISE.match(name)):
+                continue
+            desc = dev.get("description") or name
+            if sum(1 for d in self._devices if d.get("description") == desc
+                   and d.get("name", "").startswith(prefix)) > 1:
+                # azonos nevű eszközök (pl. több HDMI-kimenet): a csatlakozó nevével megkülönböztetve
+                tail = re.search(r"__(.+?)__sink", name)
+                desc += f" ({tail.group(1) if tail else name.split('/', 1)[1]})"
+            self.device_cb.addItem(desc, name)
+        saved = self._saved_device
+        i = self.device_cb.findData(saved)
+        if i < 0 and saved.startswith(prefix):  # a mentett eszköz most nincs csatlakoztatva
+            self.device_cb.addItem(f"{saved.split('/', 1)[1]} (nem elérhető)", saved)
+            i = self.device_cb.count() - 1
+        self.device_cb.setCurrentIndex(max(0, i))
+
     def accept(self) -> None:
         s = self._settings
         s.setValue("options/tray_icon", self.tray_cb.isChecked())
         s.setValue("options/close_to_tray", self.close_cb.isChecked())
         s.setValue("options/notify_track", self.notify_cb.isChecked())
+        s.setValue("audio/backend", self.backend_cb.currentData())
+        s.setValue("audio/device", self.device_cb.currentData() or "auto")
+        s.setValue("audio/passthrough", self.spdif_cb.isChecked())
+        s.setValue("audio/ac3_encode", self.ac3_cb.isChecked())
+        s.setValue("audio/spdif_codecs",
+                   ",".join(k for k, cb in self.codec_cbs.items() if cb.isChecked()))
+        s.setValue("log/level", self.log_level_cb.currentData())
+        s.setValue("log/mpv_level", self.mpv_level_cb.currentData())
+        s.setValue("log/file", self.log_file_cb.isChecked())
+        s.setValue("log/console", self.log_console_cb.isChecked())
         s.setValue("options/dblclick_whole_album", self.whole_rb.isChecked())
         s.setValue("appearance/theme", "light" if self.light_rb.isChecked() else "dark")
         super().accept()

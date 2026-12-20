@@ -1,6 +1,7 @@
 """A Vinyl főablak váza: csak helykitöltők, zene és lejátszás még nincs."""
 
 import json
+import logging
 import os
 import random
 import zlib
@@ -47,6 +48,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import app_log
 from app_paths import CACHE_DIR, app_settings
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
@@ -67,7 +69,7 @@ from ui.folder_tree import fill_tree
 from ui.icons import app_icon
 from ui.notifier import TrackNotifier
 from ui.playlist_widget import PlaylistList
-from ui.settings_dialog import SettingsDialog
+from ui.settings_dialog import BACKENDS, SettingsDialog, audio_output_args
 from ui.visualizer import VisualizerBar, VizSource, WinampCanvas, WinampWindow
 
 VIEWS = ("artist", "album", "folder")  # Előadó / Album / Mappa
@@ -202,6 +204,9 @@ def separator() -> QFrame:
     return line
 
 
+LOG = logging.getLogger("vinyl.ui")
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -302,15 +307,19 @@ class MainWindow(QMainWindow):
             p.playing_changed.connect(self._on_playing_changed)
             p.track_ended.connect(self._on_track_ended)
             p.failed.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
+            p.bitstream_failed.connect(lambda msg: self.statusBar().showMessage(msg, 15000))
             p.set_volume(self.vol_slider.value())
             p.set_muted(self.muted)
             self.eq_panel.changed.connect(p.set_equalizer)
+            p.output_changed.connect(self._update_audio_status)
+            p.set_audio_output(*audio_output_args(self.settings))
             self.eq_panel.apply()  # a mentett beállítás érvényesítése
         else:
             self.statusBar().showMessage(
                 "A lejátszás nem érhető el: hiányzik a python-mpv vagy a libmpv2 "
                 f"({MPV_ERROR})")
 
+        self._build_status_bar()
         self._restore_queue()
         self._set_view(self.view, reload=False)
         self.reload_library()
@@ -364,6 +373,10 @@ class MainWindow(QMainWindow):
         self.dock_action.setCheckable(True)
         self.dock_action.toggled.connect(self._viz_dock_toggled)
         view_menu.addAction(self.dock_action)
+        self.statusbar_action = QAction("Állapotsor", self)
+        self.statusbar_action.setCheckable(True)
+        self.statusbar_action.toggled.connect(self._toggle_status_bar)
+        view_menu.addAction(self.statusbar_action)
         self.eq_dock_action = QAction("Equalizer a középső rész alján", self)
         self.eq_dock_action.setCheckable(True)
         self.eq_dock_action.toggled.connect(lambda on: self._dock_eq() if on else self._close_eq_dock())
@@ -373,7 +386,6 @@ class MainWindow(QMainWindow):
         eq_action = QAction("Equalizer…", self)
         eq_action.triggered.connect(self._open_equalizer)
         tools_menu.addAction(eq_action)
-        tools_menu.addAction("Audio kimenet…")
         tools_menu.addSeparator()
         settings_action = QAction("Beállítások…", self)
         settings_action.setShortcut(QKeySequence("Ctrl+,"))
@@ -657,6 +669,7 @@ class MainWindow(QMainWindow):
     def _start_scan(self, folder_ids: list[int] | None) -> None:
         self.add_folder_action.setEnabled(False)
         self.rescan_action.setEnabled(False)
+        LOG.info("Zenetár beolvasása indul (mappák: %s)", folder_ids or "mind")
         self.worker = ScanWorker(folder_ids)
         self.worker.folder_started.connect(lambda p: self.statusBar().showMessage(f"Beolvasás: {p}"))
         self.worker.progress.connect(
@@ -678,6 +691,7 @@ class MainWindow(QMainWindow):
             msg += f", {stats.removed} eltűnt"
         if stats.unreadable:
             msg += f", {stats.unreadable} fájl címkéje nem olvasható"
+        LOG.info("Beolvasás kész: %s", msg)
         self.statusBar().showMessage(msg, 10000)
 
     # ---------- nézetváltás ----------
@@ -1015,9 +1029,89 @@ class MainWindow(QMainWindow):
         # tálcaikon nélkül a bezárás a tálcára kizárná magát az ablakból: csak akkor él, ha látszik az ikon
         self._close_to_tray = show and self.settings.value("options/close_to_tray", False, type=bool)
 
-    def _open_settings(self) -> None:
-        dialog = SettingsDialog(self.settings, QSystemTrayIcon.isSystemTrayAvailable(), self)
+    # ---------- állapotsor: az audio kimenet ----------
+    def _build_status_bar(self) -> None:
+        bar = self.statusBar()
+        bar.setSizeGripEnabled(False)
+        self.audio_status = QPushButton()
+        self.audio_status.setObjectName("flat")
+        self.audio_status.setCursor(Qt.PointingHandCursor)
+        self.audio_status.setToolTip("Kattintásra megnyílik a Beállítások → Audió")
+        self.audio_status.clicked.connect(lambda: self._open_settings("Audió"))
+        bar.addPermanentWidget(self.audio_status)
+        visible = self.settings.value("view/statusbar", True, type=bool)
+        bar.setVisible(visible)
+        self.statusbar_action.setChecked(visible)
+        self._update_audio_status()
+
+    def _toggle_status_bar(self, on: bool) -> None:
+        self.statusBar().setVisible(on)
+        self.settings.setValue("view/statusbar", on)
+
+    def _update_audio_status(self) -> None:
+        """„Audio kimenet: PipeWire – Eszköz · 44,1 kHz · 2 csat.” (az aktuális, tényleges kimenet)."""
+        if not hasattr(self, "audio_status"):
+            return
+        backend, device, _spdif, _ac3 = audio_output_args(self.settings)
+        info = self.player.output_info() if self.player else {}
+        ao = info.get("ao")
+        name = BACKENDS.get(ao) or (ao or "").capitalize()
+        if not ao:  # még nem szólt semmi: a beállított kimenet
+            name = BACKENDS.get(backend, backend) + (" (indításkor nyílik meg)" if backend == "auto" else "")
+        parts = [name]
+        if device not in ("auto", backend):
+            desc = next((d.get("description") for d in (self.player.audio_devices() if self.player else [])
+                         if d.get("name") == device), None)
+            parts[0] += f" – {desc or device.split('/', 1)[-1]}"
+        if info.get("rate"):
+            hz = info["rate"] / 1000
+            parts.append(f"{hz:g} kHz".replace(".", ","))
+        fmt = info.get("format") or ""
+        if info.get("channels") and not fmt.startswith("spdif-"):  # bitstreamnél a vivő 2 csat.
+            parts.append(f"{info['channels']} csat.")
+        if fmt.startswith("spdif-"):  # bitstream megy ki: mit kap az erősítő/soundbar
+            codec = fmt[6:]
+            if codec == "ac3" and info.get("ac3"):
+                parts.append("Dolby Digital (AC3)")
+            else:
+                parts.append(f"bitstream: {codec.upper()}")
+        elif info.get("bitstream_off"):
+            parts.append("PCM (a bitstream nem ment át)")
+        self.audio_status.setText("Audio kimenet: " + " · ".join(parts))
+
+    def _apply_audio_output(self) -> None:
+        """A mentett kimenet érvényesítése; ha az új kimenet nem nyílik meg, vissza az automatikusra."""
+        if not self.player:
+            return
+        was_playing = not self.player.is_idle
+        self.player.set_audio_output(*audio_output_args(self.settings))
+        self._update_audio_status()
+        backend = audio_output_args(self.settings)[0]
+        if was_playing and backend != "auto":
+            QTimer.singleShot(1800, self._check_audio_output)
+
+    def _check_audio_output(self) -> None:
+        if not self.player or not self.player.is_idle:
+            return
+        # a szám megállt az átváltás után: a kimenet nem nyílt meg
+        LOG.warning("A beállított audio kimenet nem nyílt meg, visszaváltás az automatikusra")
+        self.settings.setValue("audio/backend", "auto")
+        self.settings.setValue("audio/device", "auto")
+        self.player.set_audio_output("auto", "auto", *audio_output_args(self.settings)[2:])
+        self.statusBar().showMessage(
+            "A kiválasztott audio kimenet nem nyitható meg, visszaváltottam az automatikusra.", 10000)
+        if 0 <= self.queue_index < len(self.queue):
+            self._play_index(self.queue_index, rebuild=False)
+        self._update_audio_status()
+
+    def _open_settings(self, page: str | None = None) -> None:
+        dialog = SettingsDialog(self.settings, QSystemTrayIcon.isSystemTrayAvailable(), self,
+                                audio_devices=self.player.audio_devices() if self.player else None,
+                                page=page if isinstance(page, str) else None)
         if dialog.exec():
+            app_log.apply(self.settings)
+            LOG.info("Beállítások mentve")
+            self._apply_audio_output()
             self.apply_general_settings()
             theme = self.settings.value("appearance/theme", "dark")
             if theme != style.THEME:
@@ -1356,6 +1450,7 @@ class MainWindow(QMainWindow):
         """A megadott számok lesznek a lejátszási lista, és a start-adiknál indul."""
         if not tracks:
             return
+        LOG.info("Új lejátszási lista: %d szám, indul a(z) %d.", len(tracks), start + 1)
         self.queue = list(tracks)
         self._refresh_playlist()
         self._play_index(start)

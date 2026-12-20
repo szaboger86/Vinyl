@@ -17,6 +17,7 @@ def _xdg(var: str, default: Path) -> Path:
 
 DATA_DIR = _xdg("XDG_DATA_HOME", Path.home() / ".local" / "share")  # zenetár-adatbázis
 CACHE_DIR = _xdg("XDG_CACHE_HOME", Path.home() / ".cache")  # eldobható fájlok (értesítés-borítók)
+LOG_DIR = _xdg("XDG_STATE_HOME", Path.home() / ".local" / "state")  # naplófájlok
 
 
 def app_settings() -> QSettings:

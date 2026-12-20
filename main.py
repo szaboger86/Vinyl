@@ -4,12 +4,14 @@ import sys
 
 from PySide6.QtWidgets import QApplication
 
+import app_log
 from app_paths import app_settings
 from app_version import APP_NAME
 from ui import style
 
 
 def main() -> int:
+    app_log.setup(app_settings())  # elsőként: az indulás hibái is a naplóba kerüljenek
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setDesktopFileName("vinyl")  # a menübejegyzés (vinyl.desktop) és az ikon párosításához
@@ -23,7 +25,9 @@ def main() -> int:
 
     window = MainWindow()
     window.show()
-    return app.exec()
+    code = app.exec()
+    app_log.LOG.info("Kilépés (kód: %s)", code)
+    return code
 
 
 if __name__ == "__main__":
