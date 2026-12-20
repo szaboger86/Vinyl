@@ -1142,6 +1142,7 @@ class MainWindow(QMainWindow):
         p.set_follow_system_volume(st.value("audio/follow_system_volume", True, type=bool))
         p.set_safe_switch(st.value("audio/safe_switch", True, type=bool))
         p.set_max_volume(st.value("volume/max", 100, type=int))
+        self.viz_source.follow_gain = st.value("viz/follow_gain", True, type=bool)
         p.set_normalization(st.value("normalize/mode", "off"), st.value("normalize/target", -18, type=int),
                             st.value("normalize/rg_preamp", 0.0, type=float))
 
@@ -1153,6 +1154,7 @@ class MainWindow(QMainWindow):
         self._apply_volume_settings()
         self.player.set_audio_output(*audio_output_args(self.settings))
         self._update_audio_status()
+        self._refresh_gain_display()
 
     def _audio_output_failed(self) -> None:
         """A lejátszó az újrapróbálások után sem tudta megnyitni az új kimenetet."""
@@ -1490,12 +1492,20 @@ class MainWindow(QMainWindow):
         return bar
 
     # ---------- hangerő ----------
+    def _refresh_gain_display(self) -> None:
+        """A vizualizáció erősítés-kijelzőjének frissítése (akkor is, ha épp nem mozog a látvány)."""
+        if hasattr(self, "viz_source"):
+            self.viz_source.refresh_gain()
+            self.visualizer.update()
+            self.viz_canvas.update()
+
     def _volume_changed(self, value: int) -> None:
         self.settings.setValue("volume", value)
         if self.player:
             self.player.set_volume(value)
         if self.muted:  # hangerőt állítani = visszahangosítás
             self.set_muted(False)
+        self._refresh_gain_display()
 
     def set_muted(self, muted: bool) -> None:
         self.muted = muted
@@ -1503,6 +1513,7 @@ class MainWindow(QMainWindow):
         if self.player:
             self.player.set_muted(muted)
         self._update_mute_button()
+        self._refresh_gain_display()
 
     def _update_mute_button(self) -> None:
         self.mute_btn.setText("🔇" if self.muted else "🔊")

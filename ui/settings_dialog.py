@@ -363,6 +363,17 @@ class SettingsDialog(QDialog):
         a.addWidget(self.dark_rb)
         a.addWidget(self.light_rb)
         a.addWidget(_hint("A téma az OK gombra azonnal érvénybe lép, újraindítás nélkül.", 24))
+        a.addSpacing(18)
+        vt = QLabel("Vizualizáció")
+        vt.setStyleSheet("font-weight: 600;")
+        a.addWidget(vt)
+        self.viz_gain_cb = QCheckBox("A sávok mutassák az Equalizer erősítését")
+        self.viz_gain_cb.setChecked(settings.value("viz/follow_gain", True, type=bool))
+        a.addWidget(self.viz_gain_cb)
+        a.addWidget(_hint("Bekapcsolva a sávok az Equalizer sávjainak és előerősítőjének hatását "
+                          "mutatják (a hangerőszabályzóét nem), és piros fejet kapnak, ha az EQ "
+                          "túlvezérli őket, vagyis torzít. Kikapcsolva a felvétel eredeti szintjét "
+                          "rajzolják.", 24))
         theme = settings.value("appearance/theme", "dark")
         self.dark_rb.setChecked(theme != "light")
         self.light_rb.setChecked(theme == "light")
@@ -455,6 +466,7 @@ class SettingsDialog(QDialog):
         s.setValue("audio/passthrough", self.spdif_cb.isChecked())
         s.setValue("audio/ac3_encode", self.ac3_cb.isChecked())
         s.setValue("audio/follow_system_volume", self.follow_cb.isChecked())
+        s.setValue("viz/follow_gain", self.viz_gain_cb.isChecked())
         s.setValue("normalize/mode", self.norm_cb.currentData())
         s.setValue("normalize/target", self.target_sp.value())
         s.setValue("normalize/rg_preamp", self.preamp_sp.value())

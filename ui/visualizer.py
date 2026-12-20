@@ -54,6 +54,11 @@ class VizSource:
         self.analyzer = analyzer
         self.message = ""        # ha nem tud működni, ez áll a kijelzőn
         self.on_unavailable = None  # hívás: egyszer, ha az ffmpeg hiányzik
+        self._gain = ("", "")
+        self._gain_at = 0.0
+        self.follow_gain = True   # a sávok követik az erősítést (hangerő, Equalizer)
+        self._curve_key = None
+        self._curve: list = []
 
     def _check(self) -> None:
         if self.analyzer and not self.analyzer.available and not self.message:
@@ -65,6 +70,55 @@ class VizSource:
     def playing(self) -> bool:
         return bool(self.analyzer and self.player and self.player.is_playing)
 
+    def gain_readout(self) -> tuple[str, str]:
+        """(rövid felirat, részletes tooltip) az aktuális erősítésről; negyedmásodpercenként frissül."""
+        now = time.monotonic()
+        if now - self._gain_at < 0.25:
+            return self._gain
+        self._gain_at = now
+        if not self.player:
+            self._gain = ("", "")
+            return self._gain
+        g = self.player.gain_info()
+        out = self.player.output_info()
+
+        def fmt(db: float) -> str:
+            if abs(db) < 0.05:
+                return "0,0 dB"
+            return f"{db:+.1f}".replace("-", "−").replace(".", ",") + " dB"
+        parts = []
+        if not out.get("volume_control", True):
+            text = "BITSTREAM"
+            tip = ("Nyers bitstream (passthrough): a hangerőt a soundbar szabályozza, a program "
+                   "nem tud erősítést alkalmazni.")
+        else:
+            text = "MUTE" if g["total_db"] is None else fmt(g["total_db"])
+            parts.append(f"Hangerő (csúszka, korláttal): {fmt(g['volume_db'])}"
+                         if g["volume_db"] != float("-inf") else "Hangerő: némítva")
+            if g["eq_bands"]:
+                parts.append(f"Equalizer előerősítő: {fmt(g['eq_preamp_db'])}")
+            if g["norm"] in ("track", "album"):
+                parts.append(f"ReplayGain ({'szám' if g['norm'] == 'track' else 'album'}): {fmt(g['rg_db'])}")
+                text += "  RG"
+            elif g["norm"] == "auto":
+                parts.append(f"Automatikus hangosságkiegyenlítés: cél {g['target']:g} LUFS "
+                             "(a szűrő erősítése menet közben változik, itt nem látszik)")
+                text += "  AUTO"
+            if g["system_db"] is not None:
+                parts.append(f"Rendszerhangerő (soundbar, {g['system_pct']}%): {fmt(g['system_db'])}")
+                text += "  SYS"
+            tip = ("Alkalmazott erősítés (a 0 dB a teljes kivezérlés)\n" + "\n".join(parts)
+               + "\n\nA sávok csak az Equalizer erősítését mutatják; piros fej: az EQ túlvezérel.")
+        self._gain = (text, tip)
+        return self._gain
+
+    def refresh_gain(self) -> None:
+        """Hangerő-változás után: a következő rajzolás friss értéket olvasson."""
+        self._gain_at = 0.0
+
+    def gain_text(self) -> str:
+        return self.gain_readout()[0]
+
     def position(self) -> float | None:
         return self.player.position() if self.player else None
 
@@ -72,18 +126,82 @@ class VizSource:
         return self.player.duration() if self.player else 0.0
 
     def bars(self, n: int):
+        """A felvétel saját spektruma (az EQ-t a megjelenítő az AGC után rakja rá, lásd BarState)."""
         self._check()
         pos = self.position() if self.playing else None
         return self.analyzer.frame(pos, n) if pos is not None else None
 
+    def bars_eq(self, n: int):
+        """Mint a `bars`, de az Equalizer erősítésével együtt (az AGC nélküli megjelenítőknek)."""
+        lv = self.bars(n)
+        if lv is None or not self.follow_gain:
+            return lv
+        return (lv + self.eq_delta(n)).clip(0.0, 1.0)
+
     def wave(self, n: int):
         pos = self.position() if self.playing else None
-        return self.analyzer.wave(pos, n) if pos is not None else None
+        wv = self.analyzer.wave(pos, n) if pos is not None else None
+        if wv is None or not self.follow_gain or not self.player:
+            return wv
+        g = self.player.gain_info()
+        if not g["eq_bands"]:
+            return wv
+        # az EQ összhatása a jelszintre: közelítés az előerősítő és a sávok átlaga alapján
+        db = g["eq_preamp_db"] + sum(x for _f, x in g["eq_bands"]) / len(g["eq_bands"])
+        return (wv * 10 ** (db / 20)).clip(-1.0, 1.0)
+
+    def eq_delta(self, n: int) -> list[float]:
+        """Oszloponkénti szintváltozás (a 0..1 skálán): CSAK az Equalizer (előerősítő + sávok).
+
+        A hangerőszabályzó szándékosan nincs benne: a sávoknak az EQ erősítését kell mutatniuk,
+        hogy látsszon, ha túlvezérlik a jelet (torzítás). Az EQ-sávok csúcsszűrők (1 oktáv
+        széles): a hatásuk 1 / (1 + (Δoktáv / 0,5)²) szerint csökken a középfrekvenciától."""
+        if not (self.follow_gain and self.player):
+            return [0.0] * n
+        g = self.player.gain_info()
+        key = (n, g["eq_preamp_db"], tuple(g["eq_bands"]))
+        if key == self._curve_key:
+            return self._curve
+        a = self.analyzer
+        edges = [a.min_freq * (a.max_freq / a.min_freq) ** (i / n) for i in range(n + 1)]
+        out = []
+        for i in range(n):
+            f = (edges[i] * edges[i + 1]) ** 0.5
+            db = g["eq_preamp_db"]
+            for fc, gain in g["eq_bands"]:
+                if gain:
+                    db += gain / (1 + (math.log2(f / fc) / 0.5) ** 2)
+            out.append(db / EQ_VIZ_RANGE)
+        self._curve_key, self._curve = key, out
+        return out
 
     def overview(self, bins: int):
         if not (self.analyzer and self.player):
             return None
         return self.analyzer.overview(bins, self.duration())
+
+
+def draw_gain(p: QPainter, rect, source: "VizSource", align=Qt.AlignRight | Qt.AlignTop) -> None:
+    """Az alkalmazott erősítés kis kijelzője a sarokban (sötét árnyékkal, hogy a látványon is olvasható)."""
+    text = source.gain_text()
+    if not text:
+        return
+    font = p.font()
+    font.setPointSize(8)
+    font.setBold(True)
+    p.setFont(font)
+    r = rect.adjusted(8, 4, -10, -4)
+    p.setPen(QColor(0, 0, 0, 200))
+    p.drawText(r.translated(1, 1), align, text)
+    p.setPen(QColor("#ffffff"))
+    p.drawText(r, align, text)
+
+
+# az EQ-erősítés kijelzése: ennyi dB felel meg a sáv teljes magasságának (kisebb = érzékenyebb);
+# a 62 dB-es spektrumskálán a ±12 dB csak a magasság ötöde lett volna, alig látszott
+EQ_VIZ_RANGE = 36.0
+
+CLIP_RED = QColor("#ff3b30")  # az EQ által túlvezérelt (torzító) oszlop jelzése
 
 
 # ---------------------------------------------------------------- oszlopok simítása
@@ -97,13 +215,15 @@ class BarState:
     def __init__(self) -> None:
         self.levels: list[float] = []
         self.peaks: list[float] = []
+        self.clip: list[bool] = []   # az Equalizer a plafonon túlvezérelte az oszlopot (torzítás)
         self._hold: list[int] = []
         self.ref = 0.5  # a közelmúlt legmagasabb értéke (lassan csökken)
 
-    def update(self, target, n: int) -> bool:
+    def update(self, target, n: int, delta=None) -> bool:
         """Egy képkocka: igaz, ha még mozog valami (különben leállhat az időzítő)."""
         if len(self.levels) != n:
             self.levels, self.peaks, self._hold = [0.0] * n, [0.0] * n, [0] * n
+            self.clip = [False] * n
         goal = None
         if target is not None and n:
             t = [float(v) for v in target]
@@ -112,7 +232,12 @@ class BarState:
                   for i in range(n)]
             self.ref = max(max(sm), self.ref * 0.993)
             gain = min(max(0.9 / max(self.ref, 0.2), 0.7), 2.2)
-            goal = [min(v * gain, 1.0) for v in sm]
+            raw = [v * gain + (delta[i] if delta else 0.0) for i, v in enumerate(sm)]
+            goal = [min(max(v, 0.0), 1.0) for v in raw]
+            # az EQ emelése (delta > 0) a plafonon túl: torzítás
+            self.clip = [bool(delta) and delta[i] > 0.01 and raw[i] > 1.0 for i in range(n)]
+        if goal is None:
+            self.clip = [False] * n
         moving = goal is not None
         for i in range(n):
             g = goal[i] if goal is not None else 0.0
@@ -162,7 +287,7 @@ class StripRenderer:
         playing = source.playing
         if self.kind in ("bars", "spectrum"):
             n = self._n(r)
-            return self.state.update(source.bars(n), n)
+            return self.state.update(source.bars(n), n, source.eq_delta(n))
         if self.kind == "wave":
             self.overview = source.overview(min(max(int(r.width() // 3), 40), 1200))
             if playing:
@@ -206,7 +331,9 @@ class StripRenderer:
             else:
                 bh = max(lv * r.height(), 2.0)
                 p.fillRect(QRectF(x, r.bottom() - bh, self.BAR_W, bh), brush)
-            if self.state.peaks[i] > 0.03:  # eső csúcsjelző
+            if self.state.clip and self.state.clip[i]:  # torzítás: piros fej az oszlopon
+                p.fillRect(QRectF(x, r.top(), self.BAR_W, 5), CLIP_RED)
+            elif self.state.peaks[i] > 0.03:  # eső csúcsjelző
                 p.fillRect(QRectF(x, r.bottom() - self.state.peaks[i] * r.height() - 3,
                                   self.BAR_W, 2), cap)
 
@@ -296,8 +423,10 @@ class VisualizerBar(QFrame):
         self.setObjectName("visualizer")
         self.setFixedHeight(48)
         self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip("Bal kattintás: váltás a típusok között\n"
-                        "Jobb kattintás: Winamp-szerű vizualizáció külön ablakban")
+        self._base_tip = ("Bal kattintás: váltás a típusok között\n"
+                          "Jobb kattintás: Winamp-szerű vizualizáció külön ablakban")
+        self._gain_tip = ""
+        self.setToolTip(self._base_tip)
         self._settings = settings
         self.source = source
         self.message = ""
@@ -365,6 +494,12 @@ class VisualizerBar(QFrame):
         elif time.monotonic() < self._label_until:
             p.setPen(QColor(style.TEXT1))
             p.drawText(14, 16, dict(KINDS)[self.renderer.kind])
+        if not self.message:
+            draw_gain(p, self.rect(), self.source)
+            tip = self.source.gain_readout()[1]
+            if tip != self._gain_tip:
+                self._gain_tip = tip
+                self.setToolTip(self._base_tip + ("\n\n" + tip if tip else ""))
         p.end()
 
 
@@ -392,7 +527,7 @@ class SwirlPreset:
             self.img.fill(QColor(5, 6, 10))
             self._tmp = QImage(w, h, QImage.Format_RGB32)
 
-        bars = source.bars(32)
+        bars = source.bars_eq(32)
         wave = source.wave(512)
         live = bars is not None
         b = [float(v) for v in bars] if live else [0.0] * 32
@@ -541,6 +676,10 @@ class WinampCanvas(QWidget):
             text = self.source.message and f"Vizualizáció nem elérhető: {self.source.message}" \
                 or "Indíts el egy számot"
             p.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, text)
+        draw_gain(p, self.rect(), self.source)
+        tip = self.source.gain_readout()[1]
+        if tip != self.toolTip():
+            self.setToolTip(tip)
         p.end()
 
 

@@ -6,6 +6,7 @@ Az mpv a saját szálán hív vissza; a Qt-jelek ezt biztonságosan átviszik a 
 import json
 import locale
 import logging
+import math
 import re
 import shutil
 import subprocess
@@ -657,6 +658,26 @@ class Player(QObject):
             self._watch_output()
         except Exception as exc:
             LOG.warning("Az újrapróbálás nem sikerült: %s", exc)
+
+    def gain_info(self) -> dict:
+        """A ténylegesen alkalmazott erősítés dB-ben, részekre bontva (a vizualizáció kijelzőjéhez).
+
+        volume_db: csúszka és hangerőkorlát · rg_db: ReplayGain · system_db: a követett
+        rendszerhangerő (csak AC3 módban, különben None) · total_db: ezek összege (None = némítva)."""
+        def db(g: float) -> float:
+            return 20 * math.log10(g) if g > 0 else float("-inf")
+        vol_db = db((max(self._effective_percent(), 0) / 100) ** 3)
+        rg_db = db(self._rg_gain) if self._norm[0] in ("track", "album") else 0.0
+        system_db = db(self._sys_gain) if self._sub is not None else None
+        eq_pre = self._eq_state[1] if self._eq_state else 0.0
+        total = (None if self._muted or vol_db == float("-inf")
+                 else vol_db + rg_db + (system_db or 0.0) + eq_pre)
+        # az Equalizer sávjai a spektrum kijelzéséhez: [(középfrekvencia Hz, erősítés dB)]
+        eq_bands = list(zip(EQ_BANDS, self._eq_state[0])) if self._eq_state else []
+        return {"total_db": total, "volume_db": vol_db, "rg_db": rg_db, "system_db": system_db,
+                "eq_preamp_db": eq_pre, "eq_bands": eq_bands,
+                "system_pct": self._sys_pct, "muted": self._muted, "norm": self._norm[0],
+                "target": self._norm[1]}
 
     def output_info(self) -> dict:
         """A tényleges kimenet: ao, eszköz, mintavétel, csatornák, formátum (ami még nem ismert: None)."""
