@@ -285,6 +285,7 @@ class MainWindow(QMainWindow):
         self.visualizer = VisualizerBar(self.settings, self.viz_source)
         self.visualizer.winamp_requested.connect(self._open_visualizer)
         lay.addWidget(self.visualizer)
+        self.visualizer.setVisible(self.settings.value("viz/bar_visible", True, type=bool))
         lay.addWidget(self._build_player_bar())
         self.setCentralWidget(central)
 
@@ -350,6 +351,11 @@ class MainWindow(QMainWindow):
         self.toggle_right.setChecked(True)
         self.toggle_right.toggled.connect(self._toggle_right_panel)
         view_menu.addAction(self.toggle_right)
+        self.toggle_viz_bar = QAction("Vizualizációs sáv (alul)", self)
+        self.toggle_viz_bar.setCheckable(True)
+        self.toggle_viz_bar.setChecked(self.settings.value("viz/bar_visible", True, type=bool))
+        self.toggle_viz_bar.toggled.connect(self._toggle_viz_bar)
+        view_menu.addAction(self.toggle_viz_bar)
         self.dock_action = QAction("Vizualizáció a bal oldalon", self)
         self.dock_action.setCheckable(True)
         self.dock_action.toggled.connect(self._viz_dock_toggled)
@@ -1458,6 +1464,10 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"{msg}. A requirements.txt telepítése pótolja.", 15000)
 
     # ---------- Winamp-szerű vizualizáció: külön ablak vagy a bal oldalra dokkolva ----------
+    def _toggle_viz_bar(self, on: bool) -> None:
+        self.visualizer.setVisible(on)
+        self.settings.setValue("viz/bar_visible", on)
+
     def _open_visualizer(self) -> None:
         """Jobb kattintás a sávon: külön ablak (ha dokkolva volt, kiemeli onnan)."""
         self._undock_viz()

@@ -306,12 +306,22 @@ class VisualizerBar(QFrame):
         return QRectF(8, 5, self.width() - 16, self.height() - 10)
 
     def start(self) -> None:
+        if self.isHidden():
+            return  # kikapcsolt sáv: ne számoljon feleslegesen
         self._grace = FPS * 3  # az ffmpeg-nek és az mpv-nek kell egy kis idő az induláshoz
         if not self._timer.isActive():
             self._timer.start()
 
     def stop(self) -> None:
         self._timer.stop()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        self.start()  # visszakapcsoláskor azonnal éledjen újra (magától leáll, ha nincs mozgás)
+        super().showEvent(event)
 
     def _tick(self) -> None:
         moving = self.renderer.tick(self.source, self._rect())
