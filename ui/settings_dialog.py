@@ -1,4 +1,4 @@
-"""A Beállítások ablak: Általános és Megjelenés fül."""
+"""A Beállítások ablak: Általános, Lejátszás és Megjelenés fül."""
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -83,6 +83,31 @@ class SettingsDialog(QDialog):
         self.tray_cb.toggled.connect(
             lambda on: self.close_cb.setEnabled(tray_available and on))
 
+        # ---------- Lejátszás ----------
+        play, pl = _page()
+        title = QLabel("Dupla kattintás egy számra")
+        title.setStyleSheet("font-weight: 600;")
+        pl.addWidget(title)
+        self.whole_rb = QRadioButton("Album / Előadó összes száma a Lejátszási listába")
+        self.single_rb = QRadioButton("Csak a kiválasztott szám a Lejátszási listába")
+        click_group = QButtonGroup(self)
+        click_group.addButton(self.whole_rb)
+        click_group.addButton(self.single_rb)
+        pl.addWidget(self.whole_rb)
+        pl.addWidget(_hint("A középső nézetben egy számra duplán kattintva a megnyitott album "
+                           "(vagy mappa) összes száma lecseréli a lejátszási listát, és a "
+                           "kattintott számnál indul a lejátszás.", 24))
+        pl.addSpacing(6)
+        pl.addWidget(self.single_rb)
+        pl.addWidget(_hint("A kattintott szám a lejátszási lista végére kerül, és az szólal meg. "
+                           "A lista többi eleme érintetlen marad, így a listát te állítod össze.", 24))
+        whole = settings.value("options/dblclick_whole_album", True, type=bool)
+        self.whole_rb.setChecked(whole)
+        self.single_rb.setChecked(not whole)
+        pl.addStretch(1)
+        pages.addWidget(play)
+        names.append("Lejátszás")
+
         # ---------- Megjelenés ----------
         look, a = _page()
         title = QLabel("Téma")
@@ -139,5 +164,6 @@ class SettingsDialog(QDialog):
         s.setValue("options/tray_icon", self.tray_cb.isChecked())
         s.setValue("options/close_to_tray", self.close_cb.isChecked())
         s.setValue("options/notify_track", self.notify_cb.isChecked())
+        s.setValue("options/dblclick_whole_album", self.whole_rb.isChecked())
         s.setValue("appearance/theme", "light" if self.light_rb.isChecked() else "dark")
         super().accept()

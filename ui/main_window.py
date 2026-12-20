@@ -571,7 +571,7 @@ class MainWindow(QMainWindow):
         info.addWidget(self.open_meta)
         self.track_list = QListWidget()
         self.track_list.itemDoubleClicked.connect(
-            lambda _it: self._play_from_album(self.track_list.currentRow()))
+            lambda _it: self._track_activated(self.track_list.currentRow()))
         self.track_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.track_list.setDragEnabled(True)
         self.track_list.setDragDropMode(QAbstractItemView.DragOnly)
@@ -1601,6 +1601,19 @@ class MainWindow(QMainWindow):
             self.player.seek(0)
         elif not self._step(-1):
             self.player.seek(0)
+
+    def _track_activated(self, row: int) -> None:
+        """Dupla kattintás egy számra: az egész album a listába, vagy csak az a szám (beállítás)."""
+        if self.settings.value("options/dblclick_whole_album", True, type=bool):
+            self._play_from_album(row)
+            return
+        item = self.track_list.item(row)
+        track = item.data(Qt.UserRole) if item else None
+        if not track:
+            return
+        at = len(self.queue)
+        self._playlist_insert([track], at)
+        self._play_index(at)
 
     def _play_from_album(self, row: int) -> None:
         tracks = [self.track_list.item(i).data(Qt.UserRole) for i in range(self.track_list.count())]
