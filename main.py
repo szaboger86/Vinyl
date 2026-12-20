@@ -12,6 +12,7 @@ from ui import style
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app.setDesktopFileName("vinyl")  # a menübejegyzés (vinyl.desktop) és az ikon párosításához
     app.setStyle("Fusion")
     # a mentett téma az ablak felépítése előtt érvényesüljön, hogy ne villanjon át
     style.apply_theme(app_settings().value("appearance/theme", "dark"))

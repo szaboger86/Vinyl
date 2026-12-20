@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Vinyl
+GenericName=Zenelejátszó
+Comment=Saját fejlesztésű zenelejátszó és zenetár-kezelő
+Exec=vinyl
+Icon=vinyl
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;player;zene;lejátszó;mp3;flac;
+StartupNotify=true
+StartupWMClass=vinyl
