@@ -199,6 +199,16 @@ QPushButton#play {{
 }}
 QPushButton#flat {{ border: none; color: {TEXT1}; font-size: 15px; padding: 4px 8px; }}
 QPushButton#flat:hover {{ color: {TEXT0}; }}
+
+/* az állapotsor audio-kimenet választója (ui/audio_popup.py) */
+QFrame#audioPopup {{ background: {BG2}; border: 1px solid {BORDER}; border-radius: 8px; }}
+QFrame#audioOption {{ background: transparent; border: 1px solid {LINE}; border-radius: 6px; }}
+QFrame#audioOption:hover {{ background: {LINE}; }}
+QFrame#audioOption[selected="true"] {{ border: 1px solid {ACCENT}; background: {BG1}; }}
+QFrame#audioOption QLabel#dim {{ color: {TEXT1}; }}
+QLabel#audioOptionTitle {{ color: {TEXT0}; font-weight: 600; }}
+QFrame#audioOption QLabel:disabled {{ color: {TEXT2}; }}
+QFrame#audioOption[selected="true"] QLabel#audioOptionTitle {{ color: {ACCENT}; }}
 """
 
 

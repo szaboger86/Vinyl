@@ -354,6 +354,9 @@ class SettingsDialog(QDialog):
         s.setValue("options/tray_icon", self.tray_cb.isChecked())
         s.setValue("options/close_to_tray", self.close_cb.isChecked())
         s.setValue("options/notify_track", self.notify_cb.isChecked())
+        if (self.backend_cb.currentData() != s.value("audio/backend", "auto")
+                or (self.device_cb.currentData() or "auto") != s.value("audio/device", "auto")):
+            s.remove("audio/direct_name")  # kézzel más kimenet: már nem a „közvetlenül a soundbarra” mód
         s.setValue("audio/backend", self.backend_cb.currentData())
         s.setValue("audio/device", self.device_cb.currentData() or "auto")
         s.setValue("audio/passthrough", self.spdif_cb.isChecked())

@@ -55,6 +55,7 @@ from library.covers import cover_for_track, embedded_cover, find_artist_cover, f
 from library.db import Library
 from library.worker import ScanWorker
 from player.engine import MPV_ERROR, Player
+from player.hdmi import alsa_device_for
 
 try:
     from player.spectrum import SpectrumAnalyzer
@@ -64,6 +65,7 @@ except ImportError as exc:  # nincs numpy: a vizualizáció nélkül is megy a p
     SPECTRUM_ERROR = f"hiányzik a numpy ({exc})"
 from ui import style
 from ui.about_dialog import AboutDialog
+from ui.audio_popup import AudioOutputPopup
 from ui.equalizer_panel import EqualizerPanel, EqualizerWindow
 from ui.folder_tree import fill_tree
 from ui.icons import app_icon
@@ -315,6 +317,7 @@ class MainWindow(QMainWindow):
             p.set_audio_output(*audio_output_args(self.settings))
             self.eq_panel.apply()  # a mentett beállítás érvényesítése
         else:
+            self._resolve_direct_device()
             self.statusBar().showMessage(
                 "A lejátszás nem érhető el: hiányzik a python-mpv vagy a libmpv2 "
                 f"({MPV_ERROR})")
@@ -1036,8 +1039,9 @@ class MainWindow(QMainWindow):
         self.audio_status = QPushButton()
         self.audio_status.setObjectName("flat")
         self.audio_status.setCursor(Qt.PointingHandCursor)
-        self.audio_status.setToolTip("Kattintásra megnyílik a Beállítások → Audió")
-        self.audio_status.clicked.connect(lambda: self._open_settings("Audió"))
+        self.audio_status.setToolTip("Hangkimenet váltása: Linux hangrendszer vagy közvetlenül "
+                                     "a soundbarra")
+        self.audio_status.clicked.connect(self._open_audio_popup)
         bar.addPermanentWidget(self.audio_status)
         visible = self.settings.value("view/statusbar", True, type=bool)
         bar.setVisible(visible)
@@ -1047,6 +1051,26 @@ class MainWindow(QMainWindow):
     def _toggle_status_bar(self, on: bool) -> None:
         self.statusBar().setVisible(on)
         self.settings.setValue("view/statusbar", on)
+    def _open_audio_popup(self) -> None:
+        popup = AudioOutputPopup(self.settings,
+                                 self.player.audio_devices() if self.player else [], self)
+        popup.chosen.connect(self._apply_audio_output)
+        popup.details_requested.connect(lambda: self._open_settings("Audió"))
+        if not self.player:
+            popup.setEnabled(False)
+        popup.popup_above(self.audio_status)
+
+    def _resolve_direct_device(self) -> None:
+        """„Közvetlenül a soundbarra” módban az ALSA-eszközt a készülék neve alapján keressük
+        meg újra: a HDMI DEV-sorszáma újradugáskor / portcserénél elcsúszhat."""
+        name = self.settings.value("audio/direct_name", "")
+        if not name or not self.player or self.settings.value("audio/backend") != "alsa":
+            return
+        device = alsa_device_for(name, self.player.audio_devices())
+        if device and device != self.settings.value("audio/device"):
+            LOG.info("A %s új ALSA-eszköze: %s", name, device)
+            self.settings.setValue("audio/device", device)
+
 
     def _update_audio_status(self) -> None:
         """„Audio kimenet: PipeWire – Eszköz · 44,1 kHz · 2 csat.” (az aktuális, tényleges kimenet)."""
