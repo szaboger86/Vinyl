@@ -3,4 +3,4 @@
 
 APP_NAME = "Vinyl"
 APP_VERSION = "0.1.0"
-APP_CHANNEL = "Fejlesztői verzió"
+APP_CHANNEL = "Stabil verzió"
