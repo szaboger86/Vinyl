@@ -58,6 +58,7 @@ except ImportError as exc:  # nincs numpy: a vizualizáció nélkül is megy a p
     SpectrumAnalyzer = None
     SPECTRUM_ERROR = f"hiányzik a numpy ({exc})"
 from ui import style
+from ui.about_dialog import AboutDialog
 from ui.folder_tree import fill_tree
 from ui.icons import app_icon
 from ui.notifier import TrackNotifier
@@ -356,6 +357,11 @@ class MainWindow(QMainWindow):
         settings_action.setShortcut(QKeySequence("Ctrl+,"))
         settings_action.triggered.connect(self._open_settings)
         tools_menu.addAction(settings_action)
+
+        help_menu = menubar.addMenu("Súgó")
+        about_action = QAction("Névjegy", self)
+        about_action.triggered.connect(self._open_about)
+        help_menu.addAction(about_action)
 
         search = QLineEdit()
         self.search_edit = search
@@ -944,6 +950,9 @@ class MainWindow(QMainWindow):
             theme = self.settings.value("appearance/theme", "dark")
             if theme != style.THEME:
                 self.change_theme(theme)
+
+    def _open_about(self) -> None:
+        AboutDialog(self).exec()
 
     def change_theme(self, theme: str) -> None:
         """Téma váltása futás közben: stíluslap, paletta, és ami a színeket előre kiszámolva tárolja."""
