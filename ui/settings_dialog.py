@@ -31,6 +31,10 @@ import app_log
 NORMALIZE_MODES = {"off": "Ki", "track": "ReplayGain – számonként", "album": "ReplayGain – albumonként",
                    "auto": "Automatikus hangosságkiegyenlítés"}
 
+# melyik hangsáv szóljon többsávos fájlnál
+TRACK_PREFS = {"auto": "Automatikus (amit az mpv választ)", "multi": "Többcsatornás (pl. DTS 5.1)",
+               "stereo": "Sztereó (pl. FLAC 2.0)"}
+
 # a kimeneti rendszerek (mpv `ao`); a kulcs az mpv neve
 BACKENDS = {"auto": "Automatikus", "pipewire": "PipeWire", "pulse": "PulseAudio", "alsa": "ALSA"}
 # passthrough: (mpv kodeknév, felirat)
@@ -261,6 +265,18 @@ class SettingsDialog(QDialog):
                            "A passthrough-val együtt is bekapcsolható: a fent kijelölt kodekek "
                            "változatlanul mennek át, a többi kódolva.", 24))
         au.addSpacing(10)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Többsávos fájlnál (pl. MKA) előnyben:"))
+        self.track_cb = QComboBox()
+        for key, name in TRACK_PREFS.items():
+            self.track_cb.addItem(name, key)
+        self.track_cb.setCurrentIndex(max(0, self.track_cb.findData(settings.value("audio/track_pref", "auto"))))
+        row.addWidget(self.track_cb, 1)
+        au.addLayout(row)
+        au.addWidget(_hint("Egy MKA-ban több hangsáv lehet (például DTS 5.1 és FLAC 2.0). Itt "
+                           "dönthető el, melyik szóljon alapból; lejátszás közben az állapotsor "
+                           "hangsáv-gombjával átválthatsz. A beállítás a következő számtól érvényes.", 0))
+        au.addSpacing(10)
         self.follow_cb = QCheckBox("Rendszerhangerő követése Dolby Digital (AC3) módban")
         au.addWidget(self.follow_cb)
         au.addWidget(_hint("A bitstream megkerüli a Linux hangrendszerét, ezért a soundbar "
@@ -466,6 +482,7 @@ class SettingsDialog(QDialog):
         s.setValue("audio/passthrough", self.spdif_cb.isChecked())
         s.setValue("audio/ac3_encode", self.ac3_cb.isChecked())
         s.setValue("audio/follow_system_volume", self.follow_cb.isChecked())
+        s.setValue("audio/track_pref", self.track_cb.currentData())
         s.setValue("viz/follow_gain", self.viz_gain_cb.isChecked())
         s.setValue("normalize/mode", self.norm_cb.currentData())
         s.setValue("normalize/target", self.target_sp.value())

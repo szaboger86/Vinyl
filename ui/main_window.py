@@ -319,6 +319,7 @@ class MainWindow(QMainWindow):
             p.set_muted(self.muted)
             self.eq_panel.changed.connect(p.set_equalizer)
             p.output_changed.connect(self._update_audio_status)
+            p.tracks_changed.connect(self._refresh_track_links)
             self._resolve_direct_device()
             self._apply_volume_settings()
             p.set_audio_output(*audio_output_args(self.settings))
@@ -594,6 +595,7 @@ class MainWindow(QMainWindow):
         self.track_list = TrackList()
         self.track_list.itemDoubleClicked.connect(
             lambda _it: self._track_activated(self.track_list.currentRow()))
+        self.track_list.track_link_clicked.connect(self._track_link_menu)
         self.track_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.track_list.setDragEnabled(True)
         self.track_list.setDragDropMode(QAbstractItemView.DragOnly)
@@ -992,6 +994,7 @@ class MainWindow(QMainWindow):
         self.open_title.setText(title)
         self.open_meta.setText(meta)
         self.track_list.set_rows(rows, extra_title)
+        self._refresh_track_links()
 
     def _focus_search(self) -> None:
         self.search_edit.setFocus()
@@ -1066,6 +1069,58 @@ class MainWindow(QMainWindow):
         bar.setVisible(visible)
         self.statusbar_action.setChecked(visible)
         self._update_audio_status()
+
+    @staticmethod
+    def _track_label(t: dict) -> str:
+        rate = f" · {t['rate'] / 1000:g} kHz" if t.get("rate") else ""
+        title = t.get("title") or ""
+        if title.upper().startswith(str(t.get("codec", "")).upper()):
+            title = ""  # a cím csak a kodeket ismételné („DTS 5.1 1510 Kbps…”)
+        extra = "".join(f" · {x}" for x in (t.get("lang"), title) if x)
+        return f"{t['codec'].upper()} {t['layout']}".strip() + rate + extra
+
+    def _refresh_track_links(self) -> None:
+        """A számlistában a most szóló fájl sorának aktív hangsávja világít."""
+        row, tid = None, None
+        if self.player and not self.player.is_idle and 0 <= self.queue_index < len(self.queue):
+            path = self.queue[self.queue_index]["path"]
+            for i in range(self.track_list.count()):
+                data = self.track_list.item(i).data(Qt.UserRole)
+                if data and data["path"] == path:
+                    row = i
+                    break
+            if row is not None:
+                tid = next((t["id"] for t in self.player.audio_tracks() if t["selected"]), None)
+        self.track_list.set_active_track(row, tid)
+
+    def _track_link_menu(self, row: int, pos) -> None:
+        """Hangsáv-hivatkozás a számlistában: a szóló fájlnál váltás, másiknál indítás a kért sávval."""
+        item = self.track_list.item(row)
+        data = item.data(Qt.UserRole) if item else None
+        if not data or not self.player:
+            return
+        playing = (not self.player.is_idle and 0 <= self.queue_index < len(self.queue)
+                   and self.queue[self.queue_index]["path"] == data["path"])
+        menu = QMenu(self)
+        live = self.player.audio_tracks() if playing else []
+        if live:
+            group = QActionGroup(menu)
+            for t in live:
+                act = menu.addAction(f"#{t['id']}  {self._track_label(t)}")
+                act.setCheckable(True)
+                act.setChecked(t["selected"])
+                group.addAction(act)
+                act.triggered.connect(lambda _c=False, tid=t["id"]: self.player.set_audio_track(tid))
+        else:
+            for t in item.data(ROLE_TRACKS):
+                act = menu.addAction(f"▶  {t['label']}")
+                act.triggered.connect(
+                    lambda _c=False, tid=t["id"], r=row: self._play_row_with_track(r, tid))
+        menu.exec(pos)
+
+    def _play_row_with_track(self, row: int, track_id: int) -> None:
+        self.player.set_next_track(track_id)
+        self._track_activated(row)
 
     def _open_audio_popup(self) -> None:
         popup = AudioOutputPopup(self.settings,
@@ -1143,6 +1198,7 @@ class MainWindow(QMainWindow):
         if not p:
             return
         p.set_follow_system_volume(st.value("audio/follow_system_volume", True, type=bool))
+        p.set_track_preference(st.value("audio/track_pref", "auto"))
         p.set_safe_switch(st.value("audio/safe_switch", True, type=bool))
         p.set_max_volume(st.value("volume/max", 100, type=int))
         self.viz_source.follow_gain = st.value("viz/follow_gain", True, type=bool)

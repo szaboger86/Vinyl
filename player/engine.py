@@ -54,6 +54,7 @@ class Player(QObject):
     _switch_failed = Signal()          # belső: a kimenet megnyitása elbukott (mpv szál → főszál)
     output_status = Signal(str)        # állapotüzenet kimenetváltás közben (újrapróbálás)
     output_failed = Signal()           # az új kimenet a próbák után sem nyílt meg
+    tracks_changed = Signal()          # a betöltött fájl hangsávjai (vagy a kiválasztott) változtak
     safety_pause = Signal(str)         # biztonsági szünet (bitstream módba váltás): üzenet
     _rg_loaded = Signal(float)         # belső: az új szám ReplayGain-erősítése (mpv szál → főszál)
 
@@ -89,6 +90,8 @@ class Player(QObject):
         self._eq_state: tuple[list[float], float] | None = None  # (sávok dB, előerősítő dB)
         self._norm = ("off", -18.0, 0.0)  # hangerő-kiegyenlítés: (mód, cél LUFS, ReplayGain előerősítés dB)
         self._rg_gain = 1.0          # az aktuális szám ReplayGain-erősítése (csak AC3 módban kell)
+        self._next_aid: int | None = None  # a következő fájlnál erre a hangsávra váltson (egyszeri)
+        self._track_pref = "auto"   # többsávos fájlnál: auto | multi (legtöbb csatorna) | stereo (legkevesebb)
         self._cap = 100              # hangerőkorlát: a csúszka 100%-a ennyi %-nak felel meg
         self._safe_switch = True     # passthrough módba váltáskor szünet
         self._follow_system = True   # AC3 módban a rendszer (PipeWire-sink) hangerejének követése
@@ -173,7 +176,9 @@ class Player(QObject):
         """A fájl betöltődött: ReplayGain az AC3 módhoz, majd mit talált benne az mpv."""
         if self._closed:
             return
+        self._pick_preferred_track()
         self._rg_loaded.emit(self._compute_rg())
+        self.tracks_changed.emit()
         if not LOG.isEnabledFor(logging.INFO):
             return
         try:
@@ -377,6 +382,72 @@ class Player(QObject):
         except Exception:
             LOG.debug("A @vol szűrő nem érhető el, a lánc újraépítése")
             self._apply_filters()  # a szűrő még nincs a láncban (pl. nem szól semmi): újraépítés
+
+    # ---------- hangsávok (pl. MKA: DTS 5.1 és FLAC 2.0 egy fájlban) ----------
+    def audio_tracks(self) -> list[dict]:
+        """A betöltött fájl hangsávjai: {id, codec, channels, layout, rate, lang, title, selected}."""
+        if self._closed:
+            return []
+        try:
+            tracks = self._mpv.track_list or []
+        except Exception:
+            return []
+        layouts = {1: "1.0", 2: "2.0", 3: "2.1", 4: "4.0", 5: "5.0", 6: "5.1", 7: "6.1", 8: "7.1"}
+        out = []
+        for t in tracks:
+            if t.get("type") != "audio":
+                continue
+            ch = t.get("demux-channel-count") or 0
+            out.append({"id": t.get("id"), "codec": str(t.get("codec") or "?"), "channels": ch,
+                        "layout": layouts.get(ch, f"{ch} csat." if ch else ""),
+                        "rate": t.get("demux-samplerate"), "lang": t.get("lang") or "",
+                        "title": t.get("title") or "", "selected": bool(t.get("selected"))})
+        return out
+
+    def set_audio_track(self, track_id: int) -> None:
+        """Hangsáv váltása lejátszás közben (az mpv újraépíti a dekódert és a kimenetet)."""
+        if self._closed:
+            return
+        LOG.info("Hangsáv váltása: #%s", track_id)
+        try:
+            self._mpv.aid = track_id
+        except Exception as exc:
+            LOG.warning("A hangsáv nem váltható (#%s): %s", track_id, exc)
+            return
+        self.tracks_changed.emit()
+
+    def set_track_preference(self, pref: str) -> None:
+        """Melyik hangsávot válassza többsávos fájlnál: auto | multi | stereo (a következő fájltól)."""
+        self._track_pref = pref if pref in ("auto", "multi", "stereo") else "auto"
+
+    def set_next_track(self, track_id: int | None) -> None:
+        """A következőként betöltött fájlnál erre a hangsávra váltson (egyszer), a beállítás helyett."""
+        self._next_aid = track_id
+
+    def _pick_preferred_track(self) -> None:
+        if self._next_aid is not None:
+            aid, self._next_aid = self._next_aid, None
+            if any(t["id"] == aid for t in self.audio_tracks()):
+                LOG.info("Kért hangsáv: #%s", aid)
+                try:
+                    self._mpv.aid = aid
+                except Exception as exc:
+                    LOG.warning("A kért hangsáv nem választható: %s", exc)
+                return
+        if self._track_pref == "auto":
+            return
+        tracks = [t for t in self.audio_tracks() if t["channels"]]
+        if len(tracks) < 2:
+            return
+        want = (max if self._track_pref == "multi" else min)(tracks, key=lambda t: t["channels"])
+        current = next((t for t in tracks if t["selected"]), None)
+        if current and current["id"] != want["id"] and current["channels"] != want["channels"]:
+            LOG.info("Előnyben részesített hangsáv (%s): #%s %s %s", self._track_pref, want["id"],
+                     want["codec"], want["layout"])
+            try:
+                self._mpv.aid = want["id"]
+            except Exception as exc:
+                LOG.warning("Az előnyben részesített hangsáv nem választható: %s", exc)
 
     # ---------- hangerő-kiegyenlítés és biztonság ----------
     def set_normalization(self, mode: str, target: float = -18.0, rg_preamp: float = 0.0) -> None:
