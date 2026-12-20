@@ -184,6 +184,15 @@ class SettingsDialog(QDialog):
                            "nem. A stereo hang PCM marad; az Equalizer ebben a módban is működik. "
                            "A passthrough-val együtt is bekapcsolható: a fent kijelölt kodekek "
                            "változatlanul mennek át, a többi kódolva.", 24))
+        au.addSpacing(10)
+        self.follow_cb = QCheckBox("Rendszerhangerő követése Dolby Digital (AC3) módban")
+        au.addWidget(self.follow_cb)
+        au.addWidget(_hint("A bitstream megkerüli a Linux hangrendszerét, ezért a soundbar "
+                           "PipeWire-hangereje (és az Easy Effects) rá nem hat. Bekapcsolva a "
+                           "program a kódolás előtt maga alkalmazza a soundbar rendszerhangerejét, "
+                           "és követi, ha a rendszer hangerőszabályzóján változtatod. Így ugyanaz "
+                           "a soundbar-hangerő ugyanolyan hangos, mint PCM-nél. Csak közvetlen "
+                           "(ALSA) kimenetnél működik.", 24))
         self.spdif_warn = _hint("⚠ Automatikus vagy PipeWire kimenetnél a bitstream (passthrough, "
                                 "Dolby Digital) csak akkor megy át, ha a HDMI-kimeneten a "
                                 "rendszerben engedélyezve van (pavucontrol → Kimeneti eszközök → "
@@ -202,6 +211,7 @@ class SettingsDialog(QDialog):
         self.backend_cb.currentIndexChanged.connect(lambda _i: self._fill_devices())
         self.spdif_cb.setChecked(settings.value("audio/passthrough", False, type=bool))
         self.ac3_cb.setChecked(settings.value("audio/ac3_encode", False, type=bool))
+        self.follow_cb.setChecked(settings.value("audio/follow_system_volume", True, type=bool))
         enabled = settings.value("audio/spdif_codecs", ",".join(c for c, _n in SPDIF_CODECS))
         for key, cb in self.codec_cbs.items():
             cb.setChecked(key in str(enabled).split(","))
@@ -212,7 +222,7 @@ class SettingsDialog(QDialog):
             sig.connect(lambda *_: self._update_spdif_warning())
         self._update_spdif_warning()
         if not self._devices:
-            for w in (self.backend_cb, self.device_cb, self.spdif_cb, self.ac3_cb):
+            for w in (self.backend_cb, self.device_cb, self.spdif_cb, self.ac3_cb, self.follow_cb):
                 w.setEnabled(False)
             au.insertWidget(1, _hint("A lejátszó nem érhető el, ezért a kimenet nem állítható."))
 
@@ -361,6 +371,7 @@ class SettingsDialog(QDialog):
         s.setValue("audio/device", self.device_cb.currentData() or "auto")
         s.setValue("audio/passthrough", self.spdif_cb.isChecked())
         s.setValue("audio/ac3_encode", self.ac3_cb.isChecked())
+        s.setValue("audio/follow_system_volume", self.follow_cb.isChecked())
         s.setValue("audio/spdif_codecs",
                    ",".join(k for k, cb in self.codec_cbs.items() if cb.isChecked()))
         s.setValue("log/level", self.log_level_cb.currentData())

@@ -318,6 +318,7 @@ class MainWindow(QMainWindow):
             self.eq_panel.changed.connect(p.set_equalizer)
             p.output_changed.connect(self._update_audio_status)
             self._resolve_direct_device()
+            p.set_follow_system_volume(self.settings.value("audio/follow_system_volume", True, type=bool))
             p.set_audio_output(*audio_output_args(self.settings))
             self.eq_panel.apply()  # a mentett beállítás érvényesítése
         else:
@@ -1105,14 +1106,15 @@ class MainWindow(QMainWindow):
         elif info.get("bitstream_off"):
             parts.append("PCM (a bitstream nem ment át)")
         self.audio_status.setText("Audio kimenet: " + " · ".join(parts))
-        self._update_volume_controls(info.get("volume_control", True))
+        self._update_volume_controls(info.get("volume_control", True), info.get("system_volume"))
 
-    def _update_volume_controls(self, usable: bool) -> None:
+    def _update_volume_controls(self, usable: bool, system_pct: int | None = None) -> None:
         """Közvetlen bitstream (passthrough) kimenetnél a hangerő és a némítás nem működik: inaktív."""
         for w in (self.vol_slider, self.mute_btn):
             w.setEnabled(usable)
         if usable:
-            self.vol_slider.setToolTip("")
+            self.vol_slider.setToolTip(
+                f"A soundbar rendszerhangerejével ({system_pct}%) együtt hat" if system_pct is not None else "")
             self._update_mute_button()
         else:
             tip = ("Bitstream (passthrough) kimenetnél a hangerőt a soundbaron vagy az erősítőn "
@@ -1125,6 +1127,8 @@ class MainWindow(QMainWindow):
         if not self.player:
             return
         self._resolve_direct_device()
+        self.player.set_follow_system_volume(
+            self.settings.value("audio/follow_system_volume", True, type=bool))
         self.player.set_audio_output(*audio_output_args(self.settings))
         self._update_audio_status()
 

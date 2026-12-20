@@ -3,13 +3,15 @@
 Az mpv a saját szálán hív vissza; a Qt-jelek ezt biztonságosan átviszik a főszálra.
 """
 
+import json
 import locale
 import logging
+import re
 import shutil
 import subprocess
 import time
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
 import app_log
 
@@ -80,6 +82,15 @@ class Player(QObject):
         self._failed_resume: tuple[str, float] | None = None
         self._retry_pending = False
         self._muted = False
+        self._follow_system = True   # AC3 módban a rendszer (PipeWire-sink) hangerejének követése
+        self._sys_gain = 1.0         # a követett sink lineáris erősítése (1.0 = nincs / nem követjük)
+        self._sys_pct: int | None = None
+        self._sys_index: int | None = None
+        self._sub: QProcess | None = None
+        self._sys_timer = QTimer(self)
+        self._sys_timer.setSingleShot(True)
+        self._sys_timer.setInterval(80)
+        self._sys_timer.timeout.connect(self._refresh_system_volume)
         try:
             LOG.info("mpv %s · ffmpeg %s", self._mpv.mpv_version, self._mpv.ffmpeg_version)
         except Exception:
@@ -250,7 +261,93 @@ class Player(QObject):
 
     def _volume_gain(self) -> float:
         """A csúszka értéke lineáris erősítésként (köbös görbe, mint az mpv saját hangerejénél)."""
-        return 0.0 if self._muted else (max(self.volume, 0) / 100) ** 3
+        return 0.0 if self._muted else (max(self.volume, 0) / 100) ** 3 * self._sys_gain
+
+    # ---------- a rendszerhangerő követése (AC3 mód) ----------
+    # A bitstream megkerüli a PipeWire-t, ezért a sink hangereje rá nem hatna. AC3 módban a
+    # program maga alkalmazza (mint a Windows-on a Xonar Dolby Digital Live), és követi a változást.
+    def set_follow_system_volume(self, on: bool) -> None:
+        self._follow_system = on
+        self._update_system_follow()
+
+    def _update_system_follow(self) -> None:
+        backend, device = self._output[0], self._output[1]
+        active = (self._follow_system and self._ac3 and not self._bitstream_off
+                  and backend == "alsa" and shutil.which("pactl") is not None)
+        sink = self._sink_for_alsa(device) if active else None
+        self._sys_index = sink["index"] if sink else None
+        if sink is None:
+            self._stop_follow()
+            return
+        LOG.info("Rendszerhangerő követése: %s (%d%%)", sink["name"], sink["pct"])
+        self._set_system_gain(sink)
+        if self._sub is None:
+            self._sub = QProcess(self)
+            self._sub.readyReadStandardOutput.connect(self._on_sub_output)
+            self._sub.start("pactl", ["subscribe"])
+
+    def _stop_follow(self) -> None:
+        if self._sub is not None:
+            self._sub.readyReadStandardOutput.disconnect()
+            self._sub.kill()
+            self._sub = None
+        had = self._sys_gain != 1.0
+        self._sys_gain, self._sys_pct = 1.0, None
+        if had:
+            self._push_volume()
+
+    def _on_sub_output(self) -> None:
+        if self._sub is None:
+            return
+        data = bytes(self._sub.readAllStandardOutput()).decode(errors="replace")
+        if f"sink #{self._sys_index}" in data:
+            self._sys_timer.start()  # sűrű események (csúszkahúzás): összevonva frissítünk
+
+    def _refresh_system_volume(self) -> None:
+        sink = self._sink_for_alsa(self._output[1]) if self._sub is not None else None
+        if sink:
+            self._set_system_gain(sink)
+
+    def _set_system_gain(self, sink: dict) -> None:
+        self._sys_pct = sink["pct"]
+        gain = 0.0 if sink["mute"] else sink["gain"]
+        if abs(gain - self._sys_gain) > 1e-6:
+            LOG.debug("A rendszerhangerő változott: %d%%%s", sink["pct"], " (némítva)" if sink["mute"] else "")
+            self._sys_gain = gain
+            self._push_volume()
+            self.output_changed.emit()
+
+    def _sink_for_alsa(self, device: str) -> dict | None:
+        """Az ALSA-eszközhöz (pl. alsa/hdmi:CARD=Generic,DEV=2) tartozó PipeWire-sink hangereje.
+
+        Az mpv HDMI-sorszáma nem azonos az ALSA hw-sorszámmal, ezért a leírás alapján (a
+        csatlakoztatott készülék neve) keressük meg a megfelelő plughw-eszközt."""
+        m = re.match(r"alsa/\w+:CARD=([^,]+),DEV=(\d+)", device or "")
+        if not m:
+            return None
+        card, dev = m.group(1), int(m.group(2))
+        devices = self.audio_devices()
+        desc = next((d.get("description", "") for d in devices if d.get("name") == device), "")
+        hw = {dev}
+        if device.startswith("alsa/hdmi:") and desc:
+            prefix = desc.split("/")[0] + "/"
+            for d in devices:
+                n = re.match(rf"alsa/plughw:CARD={re.escape(card)},DEV=(\d+)$", d.get("name", ""))
+                if n and d.get("description", "").startswith(prefix):
+                    hw.add(int(n.group(1)))
+        paths = {f"hw:{card},{n}" for n in hw}
+        try:
+            out = subprocess.run(["pactl", "--format=json", "list", "sinks"], capture_output=True,
+                                 text=True, timeout=2, check=False).stdout
+            for sink in json.loads(out):
+                if sink.get("properties", {}).get("api.alsa.path") in paths:
+                    values = [c.get("value", 65536) for c in sink.get("volume", {}).values()]
+                    level = (max(values) / 65536) if values else 1.0
+                    return {"name": sink["name"], "index": sink["index"], "mute": bool(sink.get("mute")),
+                            "gain": level ** 3, "pct": round(level * 100)}
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
+            LOG.debug("A rendszerhangerő nem olvasható le: %s", exc)
+        return None
 
     def _push_volume(self) -> None:
         """AC3 módban a hangerő a lánc `@vol` szűrőjén át érvényesül (futás közben, újraépítés nélkül)."""
@@ -355,6 +452,7 @@ class Player(QObject):
                 self._mpv.command("ao-reload")  # egy korábbi sikertelen megnyitás után is újrapróbálja
         except Exception as exc:
             LOG.warning("A kimenet újranyitása nem sikerült: %s", exc)
+        self._update_system_follow()
 
     def _remember_position(self, backend: str) -> bool:
         """Szóló szám esetén eltárolja (fájl, pozíció)-t az újratöltéshez. Igaz, ha van mit újratölteni."""
@@ -458,7 +556,7 @@ class Player(QObject):
 
     def output_info(self) -> dict:
         """A tényleges kimenet: ao, eszköz, mintavétel, csatornák, formátum (ami még nem ismert: None)."""
-        info = {"volume_control": True, "ao": None, "device": None, "rate": None, "channels": None, "format": None,
+        info = {"system_volume": self._sys_pct, "volume_control": True, "ao": None, "device": None, "rate": None, "channels": None, "format": None,
                 "spdif": "", "ac3": self._ac3, "bitstream_off": self._bitstream_off}
         if self._closed:
             return info
@@ -482,5 +580,6 @@ class Player(QObject):
         if self._closed:
             return
         LOG.info("A lejátszó leáll")
+        self._stop_follow()
         self._closed = True  # innentől semmi sem nyúl az mpv-hez
         self._mpv.terminate()
