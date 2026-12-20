@@ -1,5 +1,6 @@
 """A Vinyl főablak váza: csak helykitöltők, zene és lejátszás még nincs."""
 
+import json
 import os
 import random
 import zlib
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QAbstractItemView,
     QMenu,
     QMenuBar,
     QPushButton,
@@ -64,6 +66,7 @@ from ui.equalizer_panel import EqualizerPanel, EqualizerWindow
 from ui.folder_tree import fill_tree
 from ui.icons import app_icon
 from ui.notifier import TrackNotifier
+from ui.playlist_widget import PlaylistList
 from ui.settings_dialog import SettingsDialog
 from ui.visualizer import VisualizerBar, VizSource, WinampCanvas, WinampWindow
 
@@ -308,6 +311,7 @@ class MainWindow(QMainWindow):
                 "A lejátszás nem érhető el: hiányzik a python-mpv vagy a libmpv2 "
                 f"({MPV_ERROR})")
 
+        self._restore_queue()
         self._set_view(self.view, reload=False)
         self.reload_library()
         if self.settings.value("viz/docked", False, type=bool):
@@ -534,6 +538,11 @@ class MainWindow(QMainWindow):
         grid.setWordWrap(True)
         grid.currentItemChanged.connect(self._album_selected)
         grid.itemDoubleClicked.connect(lambda _it: self._play_from_album(0))
+        grid.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        grid.setDragEnabled(True)
+        grid.setDragDropMode(QAbstractItemView.DragOnly)
+        grid.setContextMenuPolicy(Qt.CustomContextMenu)
+        grid.customContextMenuRequested.connect(lambda pos: self._source_menu(grid, pos))
 
         # „kinyitott” album: számlista
         opened = QFrame()
@@ -563,6 +572,12 @@ class MainWindow(QMainWindow):
         self.track_list = QListWidget()
         self.track_list.itemDoubleClicked.connect(
             lambda _it: self._play_from_album(self.track_list.currentRow()))
+        self.track_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.track_list.setDragEnabled(True)
+        self.track_list.setDragDropMode(QAbstractItemView.DragOnly)
+        self.track_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.track_list.customContextMenuRequested.connect(
+            lambda pos: self._source_menu(self.track_list, pos))
         info.addWidget(self.track_list, 1)
         orow.addLayout(info, 1)
 
@@ -1176,9 +1191,14 @@ class MainWindow(QMainWindow):
         lbl.setFixedHeight(32)
         tlay.addWidget(lbl)
         tlay.addWidget(separator())
-        self.playlist_list = QListWidget()
+        self.playlist_list = PlaylistList()
         self.playlist_list.itemDoubleClicked.connect(
             lambda _it: self._play_index(self.playlist_list.currentRow()))
+        self.playlist_list.dropped_from.connect(self._playlist_dropped)
+        self.playlist_list.rows_moved.connect(self._playlist_move)
+        self.playlist_list.remove_requested.connect(self._playlist_remove)
+        self.playlist_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.playlist_list.customContextMenuRequested.connect(self._playlist_menu)
         tlay.addWidget(self.playlist_list, 1)
 
         bottom = QWidget()
@@ -1337,10 +1357,150 @@ class MainWindow(QMainWindow):
         if not tracks:
             return
         self.queue = list(tracks)
+        self._refresh_playlist()
+        self._play_index(start)
+
+    # ---------- a lejátszási lista szerkesztése ----------
+    def _refresh_playlist(self) -> None:
+        """A lista megjelenítése a sorból (és a sor mentése)."""
         self.playlist_list.clear()
         for n, t in enumerate(self.queue, 1):
             self.playlist_list.addItem(f"{n:02d}   {t['title']}")
-        self._play_index(start)
+        if 0 <= self.queue_index < len(self.queue):
+            self.playlist_list.setCurrentRow(self.queue_index)
+        self._save_queue()
+
+    def _save_queue(self) -> None:
+        keys = ("path", "title", "artist", "album", "duration")
+        self.settings.setValue("playlist/queue", json.dumps(
+            [{k: t.get(k) for k in keys} for t in self.queue]))
+        self.settings.setValue("playlist/index", self.queue_index)
+
+    def _restore_queue(self) -> None:
+        """Induláskor az utolsó lejátszási lista visszaállítása (lejátszás nélkül)."""
+        try:
+            tracks = json.loads(self.settings.value("playlist/queue", "[]"))
+        except (ValueError, TypeError):
+            return
+        tracks = [t for t in tracks if isinstance(t, dict) and t.get("path")]
+        if not tracks:
+            return
+        self.queue = tracks
+        index = self.settings.value("playlist/index", -1, type=int)
+        self.queue_index = index if 0 <= index < len(tracks) else -1
+        self._rebuild_order(max(self.queue_index, 0))
+        self._refresh_playlist()
+
+    def _playlist_insert(self, tracks: list[dict], row: int | None = None,
+                         as_next: bool = False) -> None:
+        """Számok beszúrása a sorba. A szóló szám nem szakad meg, a jelenlegi szám marad az aktuális."""
+        if not tracks:
+            return
+        n = len(tracks)
+        playing = self.queue_index >= 0 and len(self.order) == len(self.queue)
+        if as_next:
+            row = self.queue_index + 1 if self.queue_index >= 0 else len(self.queue)
+        elif row is None or not 0 <= row <= len(self.queue):
+            row = len(self.queue)
+        self.queue[row:row] = [dict(t) for t in tracks]
+        if self.queue_index >= 0 and row <= self.queue_index:
+            self.queue_index += n
+        new = list(range(row, row + n))
+        if playing and self.shuffle:
+            # a kevert sorrend megmarad; az új számok a hátralévők közé kerülnek
+            self.order = [i + n if i >= row else i for i in self.order]
+            if as_next:
+                at = self.order_pos + 1
+                self.order[at:at] = new
+            else:
+                for i in new:
+                    self.order.insert(random.randint(self.order_pos + 1, len(self.order)), i)
+        else:
+            self._rebuild_order(max(self.queue_index, 0))
+        self._refresh_playlist()
+        self.statusBar().showMessage(
+            f"{n} szám hozzáadva a lejátszási listához", 3000)
+
+    def _playlist_move(self, rows: list[int], target: int) -> None:
+        """Átrendezés húzással: a kijelölt sorok a target elé kerülnek."""
+        current = self.queue[self.queue_index] if 0 <= self.queue_index < len(self.queue) else None
+        moved = [self.queue[r] for r in rows]
+        before = sum(1 for r in rows if r < target)
+        rest = [t for i, t in enumerate(self.queue) if i not in set(rows)]
+        at = target - before
+        self.queue = rest[:at] + moved + rest[at:]
+        if current is not None:
+            self.queue_index = next(i for i, t in enumerate(self.queue) if t is current)
+        self._rebuild_order(max(self.queue_index, 0))
+        self._refresh_playlist()
+        for i in range(at, at + len(moved)):
+            self.playlist_list.item(i).setSelected(True)
+
+    def _playlist_remove(self, rows: list[int]) -> None:
+        """Sorok törlése. A most szóló számot nem töröljük, az szól tovább."""
+        rows = [r for r in rows if r != self.queue_index]
+        if not rows:
+            return
+        current = self.queue[self.queue_index] if 0 <= self.queue_index < len(self.queue) else None
+        drop = set(rows)
+        self.queue = [t for i, t in enumerate(self.queue) if i not in drop]
+        if current is not None:
+            self.queue_index = next(i for i, t in enumerate(self.queue) if t is current)
+        self._rebuild_order(max(self.queue_index, 0))
+        self._refresh_playlist()
+
+    def _playlist_clear(self) -> None:
+        """A lista ürítése; ha szól valami, az a szám lejátszódik, de utána nem jön másik."""
+        self.queue = []
+        self.queue_index = -1
+        self.order, self.order_pos = [], 0
+        self._refresh_playlist()
+
+    def _playlist_menu(self, pos) -> None:
+        menu = QMenu(self)
+        rows = sorted(self.playlist_list.row(i) for i in self.playlist_list.selectedItems())
+        if rows:
+            menu.addAction("Eltávolítás a listáról").triggered.connect(
+                lambda: self._playlist_remove(rows))
+        clear = menu.addAction("Lista ürítése")
+        clear.setEnabled(bool(self.queue))
+        clear.triggered.connect(self._playlist_clear)
+        menu.exec(self.playlist_list.viewport().mapToGlobal(pos))
+
+    def _tracks_of(self, source) -> list[dict]:
+        """A forráslista kijelölt elemeinek számai (szám vagy teljes album)."""
+        items = source.selectedItems()
+        if source is self.track_list:
+            return [i.data(Qt.UserRole) for i in items if i.data(Qt.UserRole)]
+        tracks: list[dict] = []
+        if source is self.album_grid and self.current_artist is not None:
+            for it in sorted(items, key=source.row):
+                album = it.data(Qt.UserRole)
+                for no, title, artist, dur, path in self.library.tracks(
+                        self.current_artist, album, self.query):
+                    tracks.append({"path": path, "title": title, "artist": artist,
+                                   "album": album, "duration": dur})
+        return tracks
+
+    def _playlist_dropped(self, source, row: int) -> None:
+        self._playlist_insert(self._tracks_of(source), row)
+
+    def _source_menu(self, source, pos) -> None:
+        """Jobb klikk a középső nézeten: hozzáadás a lejátszási listához."""
+        item = source.itemAt(pos)
+        if item is None:
+            return
+        if not item.isSelected():
+            source.clearSelection()
+            item.setSelected(True)
+            source.setCurrentItem(item)
+        menu = QMenu(self)
+        what = "album" if source is self.album_grid else "szám(ok)"
+        menu.addAction(f"Hozzáadás a lejátszási listához ({what})").triggered.connect(
+            lambda: self._playlist_insert(self._tracks_of(source)))
+        menu.addAction("Lejátszás következőként").triggered.connect(
+            lambda: self._playlist_insert(self._tracks_of(source), as_next=True))
+        menu.exec(source.viewport().mapToGlobal(pos))
 
     # ---------- sorrend: kevert / ismétlés ----------
     def _rebuild_order(self, current: int) -> None:
