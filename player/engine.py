@@ -79,6 +79,7 @@ class Player(QObject):
         self._retries_left = 0
         self._failed_resume: tuple[str, float] | None = None
         self._retry_pending = False
+        self._muted = False
         try:
             LOG.info("mpv %s · ffmpeg %s", self._mpv.mpv_version, self._mpv.ffmpeg_version)
         except Exception:
@@ -239,10 +240,27 @@ class Player(QObject):
         self.volume = percent
         if not self._closed:
             self._mpv.volume = percent
+            self._push_volume()
 
     def set_muted(self, muted: bool) -> None:
+        self._muted = muted
         if not self._closed:
             self._mpv.mute = muted
+            self._push_volume()
+
+    def _volume_gain(self) -> float:
+        """A csúszka értéke lineáris erősítésként (köbös görbe, mint az mpv saját hangerejénél)."""
+        return 0.0 if self._muted else (max(self.volume, 0) / 100) ** 3
+
+    def _push_volume(self) -> None:
+        """AC3 módban a hangerő a lánc `@vol` szűrőjén át érvényesül (futás közben, újraépítés nélkül)."""
+        if not (self._ac3 and not self._bitstream_off):
+            return
+        try:
+            self._mpv.command("af-command", "vol", "volume", f"{self._volume_gain():.5f}", "volume@v")
+        except Exception:
+            LOG.debug("A @vol szűrő nem érhető el, a lánc újraépítése")
+            self._apply_filters()  # a szűrő még nincs a láncban (pl. nem szól semmi): újraépítés
 
     def set_equalizer(self, gains: list[float] | None, preamp: float = 0.0) -> None:
         """Hangszínszabályzó: sávonkénti erősítés dB-ben (None = kikapcsolva).
@@ -269,7 +287,10 @@ class Player(QObject):
 
         A kódoló a végén áll, így az equalizer AC3 módban is érvényesül."""
         ac3 = self._ac3 and not self._bitstream_off
-        chain = ",".join(f for f in (self._eq_chain, AC3_ENCODER if ac3 else "") if f)
+        # AC3 módban a hangerőt a kódoló előtt egy szűrő végzi (a kész bitstreamet már nem lehet
+        # skálázni); a @vol címke miatt csúszkamozgatáskor nem kell újraépíteni a láncot
+        vol = f"@vol:lavfi=[volume@v={self._volume_gain():.5f}]" if ac3 else ""
+        chain = ",".join(f for f in (self._eq_chain, vol, AC3_ENCODER if ac3 else "") if f)
         try:
             self._mpv.af = chain
         except Exception as exc:  # a szűrő hibája ne állítsa meg a lejátszást
@@ -437,7 +458,7 @@ class Player(QObject):
 
     def output_info(self) -> dict:
         """A tényleges kimenet: ao, eszköz, mintavétel, csatornák, formátum (ami még nem ismert: None)."""
-        info = {"ao": None, "device": None, "rate": None, "channels": None, "format": None,
+        info = {"volume_control": True, "ao": None, "device": None, "rate": None, "channels": None, "format": None,
                 "spdif": "", "ac3": self._ac3, "bitstream_off": self._bitstream_off}
         if self._closed:
             return info
@@ -451,6 +472,10 @@ class Player(QObject):
             info["format"] = params.get("format")
         except Exception:
             pass
+        # bitstreamnél (passthrough) a hangerő nem állítható; AC3 módban a @vol szűrő végzi
+        fmt = info["format"] or ""
+        info["volume_control"] = not fmt.startswith("spdif-") or (
+            self._ac3 and not self._bitstream_off and fmt == "spdif-ac3")
         return info
 
     def shutdown(self) -> None:

@@ -317,10 +317,10 @@ class MainWindow(QMainWindow):
             p.set_muted(self.muted)
             self.eq_panel.changed.connect(p.set_equalizer)
             p.output_changed.connect(self._update_audio_status)
+            self._resolve_direct_device()
             p.set_audio_output(*audio_output_args(self.settings))
             self.eq_panel.apply()  # a mentett beállítás érvényesítése
         else:
-            self._resolve_direct_device()
             self.statusBar().showMessage(
                 "A lejátszás nem érhető el: hiányzik a python-mpv vagy a libmpv2 "
                 f"({MPV_ERROR})")
@@ -1051,9 +1051,6 @@ class MainWindow(QMainWindow):
         self.statusbar_action.setChecked(visible)
         self._update_audio_status()
 
-    def _toggle_status_bar(self, on: bool) -> None:
-        self.statusBar().setVisible(on)
-        self.settings.setValue("view/statusbar", on)
     def _open_audio_popup(self) -> None:
         popup = AudioOutputPopup(self.settings,
                                  self.player.audio_devices() if self.player else [], self)
@@ -1074,6 +1071,9 @@ class MainWindow(QMainWindow):
             LOG.info("A %s új ALSA-eszköze: %s", name, device)
             self.settings.setValue("audio/device", device)
 
+    def _toggle_status_bar(self, on: bool) -> None:
+        self.statusBar().setVisible(on)
+        self.settings.setValue("view/statusbar", on)
 
     def _update_audio_status(self) -> None:
         """„Audio kimenet: PipeWire – Eszköz · 44,1 kHz · 2 csat.” (az aktuális, tényleges kimenet)."""
@@ -1105,6 +1105,20 @@ class MainWindow(QMainWindow):
         elif info.get("bitstream_off"):
             parts.append("PCM (a bitstream nem ment át)")
         self.audio_status.setText("Audio kimenet: " + " · ".join(parts))
+        self._update_volume_controls(info.get("volume_control", True))
+
+    def _update_volume_controls(self, usable: bool) -> None:
+        """Közvetlen bitstream (passthrough) kimenetnél a hangerő és a némítás nem működik: inaktív."""
+        for w in (self.vol_slider, self.mute_btn):
+            w.setEnabled(usable)
+        if usable:
+            self.vol_slider.setToolTip("")
+            self._update_mute_button()
+        else:
+            tip = ("Bitstream (passthrough) kimenetnél a hangerőt a soundbaron vagy az erősítőn "
+                   "kell állítani. Dolby Digital (AC3) módban a program hangereje működik.")
+            self.vol_slider.setToolTip(tip)
+            self.mute_btn.setToolTip(tip)
 
     def _apply_audio_output(self) -> None:
         """A mentett kimenet érvényesítése; ha az új kimenet nem nyílik meg, vissza az automatikusra."""
