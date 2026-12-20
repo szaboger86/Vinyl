@@ -330,6 +330,7 @@ class MainWindow(QMainWindow):
         self._restore_queue()
         self._set_view(self.view, reload=False)
         self.reload_library()
+        QTimer.singleShot(2000, self._fill_missing_durations)
         if self.settings.value("viz/docked", False, type=bool):
             self._dock_viz()  # legutóbb dokkolva maradt: úgy indul
         if self.settings.value("eq/docked", False, type=bool):
@@ -672,6 +673,16 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Még nincs mappa a tárban – Fájl → Mappa hozzáadása.", 6000)
             return
         self._start_scan(None)
+
+    def _fill_missing_durations(self) -> None:
+        """Induláskor: ha vannak hossz nélküli MKA-k (a címkeolvasó nem látja), a háttérben pótoljuk."""
+        if self.worker is not None or not self.library.folders():
+            return
+        missing = self.library.conn.execute(
+            "SELECT COUNT(*) FROM tracks WHERE format = 'MKA' AND COALESCE(duration, 0) = 0").fetchone()[0]
+        if missing:
+            LOG.info("%d MKA hossz nélkül: a hosszak pótlása a háttérben", missing)
+            self._start_scan(None)
 
     def _start_scan(self, folder_ids: list[int] | None) -> None:
         self.add_folder_action.setEnabled(False)
