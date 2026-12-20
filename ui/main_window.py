@@ -5,7 +5,7 @@ import random
 import zlib
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QGuiApplication,
     QAction,
@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app_paths import CACHE_DIR, app_settings
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
@@ -207,7 +208,7 @@ class MainWindow(QMainWindow):
         self.library = Library()
         self.worker: ScanWorker | None = None
         self.current_artist: str | None = None
-        self.settings = QSettings("Vinyl", "Vinyl")
+        self.settings = app_settings()
         self.muted = self.settings.value("muted", False, type=bool)
         self._migrate_settings()
         self.query = ""  # a szűrősáv aktuális szövege
@@ -967,7 +968,7 @@ class MainWindow(QMainWindow):
 
     def _notification_cover(self, t: dict) -> str:
         """Az értesítéshez a borító képfájlként (a gyorsítótár-mappában, a legutóbbi 20 marad)."""
-        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "vinyl"
+        cache = CACHE_DIR
         try:
             cache.mkdir(parents=True, exist_ok=True)
             key = zlib.crc32((t["album"] + os.path.dirname(t["path"])).encode())

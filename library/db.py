@@ -1,15 +1,12 @@
 """A zenetár SQLite-adatbázisa (cache): mappák és számok."""
 
-import os
 import sqlite3
 import unicodedata
 from pathlib import Path
 
-DB_PATH = (
-    Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-    / "vinyl"
-    / "library.db"
-)
+from app_paths import DATA_DIR
+
+DB_PATH = DATA_DIR / "library.db"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS folders (

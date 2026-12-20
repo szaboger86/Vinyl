@@ -2,9 +2,9 @@
 
 import sys
 
-from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 
+from app_paths import app_settings
 from app_version import APP_NAME
 from ui import style
 
@@ -14,7 +14,7 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
     # a mentett téma az ablak felépítése előtt érvényesüljön, hogy ne villanjon át
-    style.apply_theme(QSettings("Vinyl", "Vinyl").value("appearance/theme", "dark"))
+    style.apply_theme(app_settings().value("appearance/theme", "dark"))
     app.setPalette(style.make_palette())
     app.setStyleSheet(style.STYLESHEET)
 
