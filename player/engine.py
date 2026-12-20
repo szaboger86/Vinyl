@@ -15,6 +15,12 @@ except (ImportError, OSError) as exc:  # nincs python-mpv vagy libmpv
     MPV_ERROR = str(exc)
 
 
+# a hangszínszabályzó sávjainak középfrekvenciái (Hz)
+EQ_BANDS = (31, 62, 125, 250, 500, 1000, 2000, 4000, 6000, 8000, 12000, 16000)
+# a korábbi, 10 sávos változat sávjai (a mentett beállítások átvételéhez)
+OLD_EQ_BANDS = (31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
+
+
 class Player(QObject):
     position_changed = Signal(float)   # mp
     duration_changed = Signal(float)   # mp
@@ -119,6 +125,27 @@ class Player(QObject):
     def set_muted(self, muted: bool) -> None:
         if not self._closed:
             self._mpv.mute = muted
+
+    def set_equalizer(self, gains: list[float] | None, preamp: float = 0.0) -> None:
+        """Hangszínszabályzó: sávonkénti erősítés dB-ben (None = kikapcsolva).
+
+        Az mpv `af` szűrőláncába (lavfi) kerül; lejátszás közben is azonnal érvényesül.
+        """
+        if self._closed:
+            return
+        if gains is None:
+            chain = ""
+        else:
+            parts = [f"volume={preamp:.1f}dB"] if preamp else []
+            parts += [
+                f"equalizer=f={freq}:width_type=o:w=1:g={gain:.1f}"
+                for freq, gain in zip(EQ_BANDS, gains) if gain
+            ]
+            chain = f"lavfi=[{','.join(parts)}]" if parts else ""
+        try:
+            self._mpv.af = chain
+        except Exception:
+            pass  # a szűrő hibája ne állítsa meg a lejátszást
 
     def shutdown(self) -> None:
         if self._closed:

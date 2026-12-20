@@ -60,6 +60,7 @@ except ImportError as exc:  # nincs numpy: a vizualizáció nélkül is megy a p
     SPECTRUM_ERROR = f"hiányzik a numpy ({exc})"
 from ui import style
 from ui.about_dialog import AboutDialog
+from ui.equalizer_panel import EqualizerPanel, EqualizerWindow
 from ui.folder_tree import fill_tree
 from ui.icons import app_icon
 from ui.notifier import TrackNotifier
@@ -299,6 +300,8 @@ class MainWindow(QMainWindow):
             p.failed.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
             p.set_volume(self.vol_slider.value())
             p.set_muted(self.muted)
+            self.eq_panel.changed.connect(p.set_equalizer)
+            self.eq_panel.apply()  # a mentett beállítás érvényesítése
         else:
             self.statusBar().showMessage(
                 "A lejátszás nem érhető el: hiányzik a python-mpv vagy a libmpv2 "
@@ -308,6 +311,8 @@ class MainWindow(QMainWindow):
         self.reload_library()
         if self.settings.value("viz/docked", False, type=bool):
             self._dock_viz()  # legutóbb dokkolva maradt: úgy indul
+        if self.settings.value("eq/docked", False, type=bool):
+            self._dock_eq()
         self._build_tray()
 
     # ---------- felső sáv: menü + keresés ----------
@@ -349,9 +354,15 @@ class MainWindow(QMainWindow):
         self.dock_action.setCheckable(True)
         self.dock_action.toggled.connect(self._viz_dock_toggled)
         view_menu.addAction(self.dock_action)
+        self.eq_dock_action = QAction("Equalizer a középső rész alján", self)
+        self.eq_dock_action.setCheckable(True)
+        self.eq_dock_action.toggled.connect(lambda on: self._dock_eq() if on else self._close_eq_dock())
+        view_menu.addAction(self.eq_dock_action)
 
         tools_menu = menubar.addMenu("Eszközök")
-        tools_menu.addAction("Equalizer…")
+        eq_action = QAction("Equalizer…", self)
+        eq_action.triggered.connect(self._open_equalizer)
+        tools_menu.addAction(eq_action)
         tools_menu.addAction("Audio kimenet…")
         tools_menu.addSeparator()
         settings_action = QAction("Beállítások…", self)
@@ -556,7 +567,46 @@ class MainWindow(QMainWindow):
         self.center_splitter.addWidget(opened)
         self.center_splitter.setSizes([300, 200])
         self.center_splitter.setStretchFactor(0, 1)
-        lay.addWidget(self.center_splitter, 1)
+        # az equalizer a középső rész aljára dokkolható (vagy külön ablakban van)
+        self.eq_panel = EqualizerPanel(self.settings)
+        self.eq_window = EqualizerWindow(self.eq_panel, self.settings, self)
+        self.eq_window.dock_requested.connect(self._dock_eq)
+        self.eq_dock = QFrame()
+        self.eq_dock.setObjectName("vizDock")
+        self.eq_dock.setMinimumHeight(150)
+        self.eq_dock_height = self.settings.value("eq/dock_height", 230, type=int)
+        edock_lay = QVBoxLayout(self.eq_dock)
+        edock_lay.setContentsMargins(0, 0, 0, 0)
+        edock_lay.setSpacing(0)
+        ehead = QWidget()
+        ehead.setFixedHeight(28)
+        erow = QHBoxLayout(ehead)
+        erow.setContentsMargins(10, 0, 2, 0)
+        etitle = QLabel("EQUALIZER")
+        etitle.setObjectName("sectionTitle")
+        erow.addWidget(etitle)
+        erow.addStretch(1)
+        for text, tip, slot in (("↗", "Kiemelés külön ablakba", lambda: self._undock_eq()),
+                                ("✕", "Bezárás", lambda: self._close_eq_dock())):
+            btn = QPushButton(text)
+            btn.setObjectName("flat")
+            btn.setToolTip(tip)
+            btn.clicked.connect(slot)
+            erow.addWidget(btn)
+        edock_lay.addWidget(ehead)
+        edock_lay.addWidget(separator())
+        self.eq_dock_body = QVBoxLayout()
+        self.eq_dock_body.setContentsMargins(0, 0, 0, 0)
+        edock_lay.addLayout(self.eq_dock_body, 1)
+        self.eq_dock.hide()
+        # a dokk magassága az osztóvonallal húzható
+        self.center_outer = QSplitter(Qt.Vertical)
+        self.center_outer.setChildrenCollapsible(False)
+        self.center_outer.addWidget(self.center_splitter)
+        self.center_outer.addWidget(self.eq_dock)
+        self.center_outer.setStretchFactor(0, 1)
+        self.center_outer.setStretchFactor(1, 0)
+        lay.addWidget(self.center_outer, 1)
         return box
 
     # ---------- zenetár ----------
@@ -952,6 +1002,51 @@ class MainWindow(QMainWindow):
             if theme != style.THEME:
                 self.change_theme(theme)
 
+    # ---------- equalizer: a középső rész aljára dokkolva vagy külön ablakban ----------
+    def _set_eq_docked(self, docked: bool) -> None:
+        self.settings.setValue("eq/docked", docked)
+        self.eq_dock_action.blockSignals(True)
+        self.eq_dock_action.setChecked(docked)
+        self.eq_dock_action.blockSignals(False)
+
+    def _open_equalizer(self) -> None:
+        """Eszközök → Equalizer: ha dokkolva van, mutatja; különben megnyitja az ablakát."""
+        if self.eq_dock.isVisible():
+            return
+        self._undock_eq()
+
+    def _remember_eq_height(self) -> None:
+        if self.eq_dock.isVisible() and self.eq_dock.height() > 100:
+            self.eq_dock_height = self.eq_dock.height()
+            self.settings.setValue("eq/dock_height", self.eq_dock_height)
+
+    def _apply_eq_height(self) -> None:
+        total = self.center_outer.height()
+        h = min(self.eq_dock_height, max(total - 200, 150))
+        self.center_outer.setSizes([max(total - h, 1), h])
+
+    def _dock_eq(self) -> None:
+        self.eq_window.hide()
+        self.eq_dock_body.addWidget(self.eq_panel)
+        self.eq_dock.show()
+        self.eq_panel.show()
+        self._set_eq_docked(True)
+        QTimer.singleShot(0, self._apply_eq_height)  # a méretezéshez már kész elrendezés kell
+
+    def _undock_eq(self) -> None:
+        self._remember_eq_height()
+        self.eq_dock.hide()
+        self._set_eq_docked(False)
+        self.eq_window.attach_panel()
+        self.eq_window.show()
+        self.eq_window.raise_()
+        self.eq_window.activateWindow()
+
+    def _close_eq_dock(self) -> None:
+        self._remember_eq_height()
+        self.eq_dock.hide()
+        self._set_eq_docked(False)
+
     def _open_about(self) -> None:
         AboutDialog(self).exec()
 
@@ -1043,7 +1138,9 @@ class MainWindow(QMainWindow):
         for w in (self.artist_list, self.album_list, self.folder_tree, self.album_grid):
             w.blockSignals(True)
         self._remember_dock_height()
+        self._remember_eq_height()
         self.viz_window.close()  # bezáráskor elmenti a méretét is
+        self.eq_window.close()
         self.viz_canvas.stop()
         self.visualizer.stop()  # a lejátszó leállítása előtt: ne kérdezzen rá még egyszer
         self._save_layout()
