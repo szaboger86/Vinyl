@@ -82,6 +82,7 @@ QSplitter::handle {{ background: {BG0}; }}
 QSplitter::handle:horizontal {{ width: 5px; }}
 QSplitter::handle:vertical {{ height: 5px; }}
 QSplitter::handle:hover, QSplitter::handle:pressed {{ background: {ACCENT_DIM}; }}
+QSplitter::handle:disabled {{ background: {BG0}; }}
 
 QMenuBar {{ background: {BG1}; color: {TEXT1}; }}
 QMenuBar::item {{ padding: 5px 10px; border-radius: 4px; background: transparent; }}

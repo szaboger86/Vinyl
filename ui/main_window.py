@@ -274,6 +274,7 @@ class MainWindow(QMainWindow):
             state = self.settings.value(key)
             if state:
                 sp.restoreState(state)
+        self._set_layout_locked(self.lock_layout_action.isChecked())
 
         # --- alsó sávok ---
         central = QWidget()
@@ -392,6 +393,12 @@ class MainWindow(QMainWindow):
         self.eq_dock_action.setCheckable(True)
         self.eq_dock_action.toggled.connect(lambda on: self._dock_eq() if on else self._close_eq_dock())
         view_menu.addAction(self.eq_dock_action)
+        view_menu.addSeparator()
+        self.lock_layout_action = QAction("Ablakok rögzítése", self)
+        self.lock_layout_action.setCheckable(True)
+        self.lock_layout_action.setChecked(self.settings.value("view/layout_locked", False, type=bool))
+        self.lock_layout_action.toggled.connect(self._set_layout_locked)
+        view_menu.addAction(self.lock_layout_action)
 
         tools_menu = menubar.addMenu("Eszközök")
         eq_action = QAction("Equalizer…", self)
@@ -1014,6 +1021,16 @@ class MainWindow(QMainWindow):
             if key == "layout/center" and self.album_grid.isHidden():
                 continue
             self.settings.setValue(key, sp.saveState())
+
+    def _set_layout_locked(self, locked: bool) -> None:
+        """Ablakok rögzítése: egyik osztóvonal sem húzható (oszlopok, bal és alsó panelek)."""
+        self.settings.setValue("view/layout_locked", locked)
+        for sp in (*self.splitters.values(), self.sidebar_splitter, self.center_outer):
+            split_cursor = Qt.SplitHCursor if sp.orientation() == Qt.Horizontal else Qt.SplitVCursor
+            for i in range(1, sp.count()):
+                handle = sp.handle(i)
+                handle.setEnabled(not locked)  # letiltva nem kap egéreseményt
+                handle.setCursor(Qt.ArrowCursor if locked else split_cursor)
 
     def _toggle_right_panel(self, on: bool) -> None:
         if not on:
