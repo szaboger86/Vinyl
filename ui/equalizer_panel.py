@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 from player.engine import EQ_BANDS, OLD_EQ_BANDS
 from ui.icons import app_icon
 
+PREAMP_MIN_DB, PREAMP_MAX_DB = -24, 12   # az előerősítő tartománya (a sávoknál ±RANGE_DB)
 RANGE_DB = 12            # a csúszkák ±12 dB-t fognak át
 STEP = 2                 # a csúszka egysége: 0,5 dB (az érték = dB * 2)
 CUSTOM = "Egyéni"
@@ -101,6 +102,7 @@ class EqualizerPanel(QWidget):
         bands = QHBoxLayout()
         bands.setSpacing(6)
         self.preamp = self._slider()
+        self.preamp.setRange(PREAMP_MIN_DB * STEP, PREAMP_MAX_DB * STEP)  # lejjebb is mehet: −24 dB
         bands.addLayout(self._column("Előerős.", self.preamp))
         sep = QLabel("│")
         sep.setObjectName("dim")
