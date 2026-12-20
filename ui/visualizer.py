@@ -13,7 +13,7 @@ rajzol. Így numpy nélkül is betölthető (csak nincs mit mutatnia).
 import math
 import time
 
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -23,7 +23,15 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
 )
-from PySide6.QtWidgets import QFrame, QMenu, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from ui import style
 
@@ -542,6 +550,22 @@ class WinampWindow(QWidget):
         self.resize(900, 560)
         self._lay = QVBoxLayout(self)
         self._lay.setContentsMargins(0, 0, 0, 0)
+        self._lay.setSpacing(0)
+        # saját fejléc: a rendszer címsorába nem lehet gombot tenni
+        self._head = QWidget()
+        self._head.setFixedHeight(28)
+        hrow = QHBoxLayout(self._head)
+        hrow.setContentsMargins(10, 0, 2, 0)
+        title = QLabel("VIZUALIZÁCIÓ")
+        title.setObjectName("sectionTitle")
+        hrow.addWidget(title)
+        hrow.addStretch(1)
+        dock_btn = QPushButton("⇲ Vissza dokkolás")
+        dock_btn.setObjectName("flat")
+        dock_btn.setToolTip("Vissza a bal oldali lista aljára (D)")
+        dock_btn.clicked.connect(canvas.dock_requested)
+        hrow.addWidget(dock_btn)
+        self._lay.addWidget(self._head)
         self._keys = [k for k, _n, _c in WINAMP_PRESETS]
         key = settings.value("viz/winamp_preset", self._keys[0])
         self._index = self._keys.index(key) if key in self._keys else 0
@@ -552,11 +576,16 @@ class WinampWindow(QWidget):
 
     def attach_canvas(self) -> None:
         """A vászon ide költözik (dokkolásból kiemeléskor)."""
-        self._lay.addWidget(self.canvas)
+        self._lay.addWidget(self.canvas, 1)
         self.canvas.show()
 
     def toggle_fullscreen(self) -> None:
         self.showNormal() if self.isFullScreen() else self.showFullScreen()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        if event.type() == QEvent.WindowStateChange:
+            self._head.setVisible(not self.isFullScreen())  # teljes képernyőn nincs fejléc
+        super().changeEvent(event)
 
     def _switch_preset(self, step: int) -> None:
         self._index = (self._index + step) % len(self._keys)
