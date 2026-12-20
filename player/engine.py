@@ -53,6 +53,8 @@ class Player(QObject):
     _switch_failed = Signal()          # belső: a kimenet megnyitása elbukott (mpv szál → főszál)
     output_status = Signal(str)        # állapotüzenet kimenetváltás közben (újrapróbálás)
     output_failed = Signal()           # az új kimenet a próbák után sem nyílt meg
+    safety_pause = Signal(str)         # biztonsági szünet (bitstream módba váltás): üzenet
+    _rg_loaded = Signal(float)         # belső: az új szám ReplayGain-erősítése (mpv szál → főszál)
 
     def __init__(self) -> None:
         super().__init__()
@@ -76,6 +78,7 @@ class Player(QObject):
         app_log.set_mpv_level_hook(self._set_mpv_loglevel)
         self._ao_failing.connect(self._on_ao_failing)
         self._switch_failed.connect(self._schedule_retry)
+        self._rg_loaded.connect(self._set_rg_gain)
         self._resume: tuple[str, float] | None = None  # kimenetváltás közbeni szám: (fájl, pozíció)
         self._retries_left = 0
         self._failed_resume: tuple[str, float] | None = None
@@ -83,6 +86,10 @@ class Player(QObject):
         self._muted = False
         self._eq_in_chain = False    # az EQ szűrői benne vannak az mpv aktuális láncában
         self._eq_state: tuple[list[float], float] | None = None  # (sávok dB, előerősítő dB)
+        self._norm = ("off", -18.0, 0.0)  # hangerő-kiegyenlítés: (mód, cél LUFS, ReplayGain előerősítés dB)
+        self._rg_gain = 1.0          # az aktuális szám ReplayGain-erősítése (csak AC3 módban kell)
+        self._cap = 100              # hangerőkorlát: a csúszka 100%-a ennyi %-nak felel meg
+        self._safe_switch = True     # passthrough módba váltáskor szünet
         self._follow_system = True   # AC3 módban a rendszer (PipeWire-sink) hangerejének követése
         self._sys_gain = 1.0         # a követett sink lineáris erősítése (1.0 = nincs / nem követjük)
         self._sys_pct: int | None = None
@@ -162,8 +169,11 @@ class Player(QObject):
                 LOG.warning("Az mpv naplószintje nem állítható (%s): %s", level, exc)
 
     def _on_loaded(self, _event) -> None:
-        """A fájl betöltődött: mit talált benne az mpv, és milyen kimenetre megy."""
-        if self._closed or not LOG.isEnabledFor(logging.INFO):
+        """A fájl betöltődött: ReplayGain az AC3 módhoz, majd mit talált benne az mpv."""
+        if self._closed:
+            return
+        self._rg_loaded.emit(self._compute_rg())
+        if not LOG.isEnabledFor(logging.INFO):
             return
         try:
             m = self._mpv
@@ -251,7 +261,7 @@ class Player(QObject):
     def set_volume(self, percent: int) -> None:
         self.volume = percent
         if not self._closed:
-            self._mpv.volume = percent
+            self._mpv.volume = self._effective_percent()
             self._push_volume()
 
     def set_muted(self, muted: bool) -> None:
@@ -262,7 +272,14 @@ class Player(QObject):
 
     def _volume_gain(self) -> float:
         """A csúszka értéke lineáris erősítésként (köbös görbe, mint az mpv saját hangerejénél)."""
-        return 0.0 if self._muted else (max(self.volume, 0) / 100) ** 3 * self._sys_gain
+        if self._muted:
+            return 0.0
+        rg = self._rg_gain if self._ac3 and not self._bitstream_off else 1.0
+        return (max(self._effective_percent(), 0) / 100) ** 3 * self._sys_gain * rg
+
+    def _effective_percent(self) -> float:
+        """A csúszka értéke a hangerőkorláttal: 100%-nál is legfeljebb a korlát szerinti szint."""
+        return self.volume * self._cap / 100
 
     # ---------- a rendszerhangerő követése (AC3 mód) ----------
     # A bitstream megkerüli a PipeWire-t, ezért a sink hangereje rá nem hatna. AC3 módban a
@@ -360,6 +377,59 @@ class Player(QObject):
             LOG.debug("A @vol szűrő nem érhető el, a lánc újraépítése")
             self._apply_filters()  # a szűrő még nincs a láncban (pl. nem szól semmi): újraépítés
 
+    # ---------- hangerő-kiegyenlítés és biztonság ----------
+    def set_normalization(self, mode: str, target: float = -18.0, rg_preamp: float = 0.0) -> None:
+        """mode: off | track | album (ReplayGain) | auto (menet közbeni hangosságnormalizálás)."""
+        self._norm = (mode, float(target), float(rg_preamp))
+        LOG.info("Hangerő-kiegyenlítés: %s (cél: %.0f LUFS, ReplayGain előerősítés: %+.1f dB)",
+                 mode, target, rg_preamp)
+        if self._closed:
+            return
+        for name, value in (("replaygain", mode if mode in ("track", "album") else "no"),
+                            ("replaygain_preamp", float(rg_preamp)), ("replaygain_clip", False)):
+            try:
+                setattr(self._mpv, name, value)
+            except Exception as exc:
+                LOG.warning("Az mpv nem fogadta el: %s = %r (%s)", name, value, exc)
+        self._set_rg_gain(self._compute_rg())
+        self._apply_filters()
+
+    def set_max_volume(self, percent: int) -> None:
+        """Hangerőkorlát (10–100): a csúszka legnagyobb állásán is csak ekkora a tényleges hangerő."""
+        self._cap = max(10, min(int(percent), 100))
+        self.set_volume(self.volume)
+
+    def set_safe_switch(self, on: bool) -> None:
+        self._safe_switch = on
+
+    def _compute_rg(self) -> float:
+        """A kiválasztott hangsáv ReplayGain-erősítése lineárisan (a csúcs szerint vágásvédve).
+        Az mpv saját ReplayGain-je a bitstreamre nem hat, ezért AC3 módban mi alkalmazzuk."""
+        mode, _target, preamp = self._norm
+        if mode not in ("track", "album") or self._closed:
+            return 1.0
+        try:
+            track = next((t for t in self._mpv.track_list
+                          if t.get("type") == "audio" and t.get("selected")), None)
+        except Exception:
+            return 1.0
+        if not track:
+            return 1.0
+        gain = track.get(f"replaygain-{mode}-gain")
+        peak = track.get(f"replaygain-{mode}-peak")
+        if gain is None:  # albumnál hiányzó album-adat: a szám adata
+            gain, peak = track.get("replaygain-track-gain"), track.get("replaygain-track-peak")
+        if gain is None:
+            return 1.0
+        lin = 10 ** ((gain + preamp) / 20)
+        return min(lin, 1 / peak) if peak else lin
+
+    def _set_rg_gain(self, gain: float) -> None:
+        if abs(gain - self._rg_gain) > 1e-6:
+            LOG.debug("ReplayGain-erősítés: %.3f", gain)
+            self._rg_gain = gain
+            self._push_volume()
+
     def set_equalizer(self, gains: list[float] | None, preamp: float = 0.0) -> None:
         """Hangszínszabályzó: sávonkénti erősítés dB-ben (None = kikapcsolva).
 
@@ -407,9 +477,14 @@ class Player(QObject):
         # AC3 módban a hangerőt a kódoló előtt egy szűrő végzi (a kész bitstreamet már nem lehet
         # skálázni); a @vol címke miatt csúszkamozgatáskor nem kell újraépíteni a láncot
         vol = f"@vol:lavfi=[volume@v={self._volume_gain():.5f}]" if ac3 else ""
+        mode, target, _pre = self._norm
+        # menet közbeni hangosságnormalizálás (EBU R128); a loudnorm 192 kHz-et kér, ezért vissza 48-ra
+        norm = (f"lavfi=[loudnorm=I={target:g}:LRA=11:TP=-1.5,aresample=48000]"
+                if mode == "auto" else "")
         eq = self._eq_spec()
         self._eq_in_chain = bool(eq)
-        chain = ",".join(f for f in (eq, vol, AC3_ENCODER if ac3 else "") if f)
+        # az EQ a normalizálás után fut: különben a loudnorm visszaemelné az előerősítő halkítását
+        chain = ",".join(f for f in (norm, eq, vol, AC3_ENCODER if ac3 else "") if f)
         try:
             self._mpv.af = chain
         except Exception as exc:  # a szűrő hibája ne állítsa meg a lejátszást
@@ -470,6 +545,13 @@ class Player(QObject):
                 # kimenetváltás után a számot ugyanarról a pontról újratöltjük
                 self._load_resume()
                 self._watch_output()
+                if self._safe_switch and spdif and not ac3 and backend == "alsa":
+                    # nyers bitstream (passthrough): a hangerőt csak a soundbar szabályozza, ezért
+                    # szünet, hogy előbb le lehessen venni a hangerőt
+                    self._mpv.pause = True
+                    LOG.info("Biztonsági szünet: bitstream (passthrough) kimenetre váltás")
+                    self.safety_pause.emit("Passthrough: a lejátszás szünetel. Állítsd be a "
+                                           "hangerőt a soundbaron, majd folytasd (▶).")
             else:
                 self._mpv.command("ao-reload")  # egy korábbi sikertelen megnyitás után is újrapróbálja
         except Exception as exc:

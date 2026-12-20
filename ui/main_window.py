@@ -313,12 +313,13 @@ class MainWindow(QMainWindow):
             p.output_status.connect(lambda msg: self.statusBar().showMessage(msg, 0) if msg
                                     else self.statusBar().clearMessage())
             p.output_failed.connect(self._audio_output_failed)
+            p.safety_pause.connect(lambda msg: self.statusBar().showMessage(msg, 20000))
             p.set_volume(self.vol_slider.value())
             p.set_muted(self.muted)
             self.eq_panel.changed.connect(p.set_equalizer)
             p.output_changed.connect(self._update_audio_status)
             self._resolve_direct_device()
-            p.set_follow_system_volume(self.settings.value("audio/follow_system_volume", True, type=bool))
+            self._apply_volume_settings()
             p.set_audio_output(*audio_output_args(self.settings))
             self.eq_panel.apply()  # a mentett beállítás érvényesítése
         else:
@@ -1133,13 +1134,23 @@ class MainWindow(QMainWindow):
             self.vol_slider.setToolTip(tip)
             self.mute_btn.setToolTip(tip)
 
+    def _apply_volume_settings(self) -> None:
+        """Rendszerhangerő-követés, hangerő-kiegyenlítés, hangerőkorlát, biztonsági szünet."""
+        st, p = self.settings, self.player
+        if not p:
+            return
+        p.set_follow_system_volume(st.value("audio/follow_system_volume", True, type=bool))
+        p.set_safe_switch(st.value("audio/safe_switch", True, type=bool))
+        p.set_max_volume(st.value("volume/max", 100, type=int))
+        p.set_normalization(st.value("normalize/mode", "off"), st.value("normalize/target", -18, type=int),
+                            st.value("normalize/rg_preamp", 0.0, type=float))
+
     def _apply_audio_output(self) -> None:
         """A mentett kimenet érvényesítése; ha az új kimenet nem nyílik meg, vissza az automatikusra."""
         if not self.player:
             return
         self._resolve_direct_device()
-        self.player.set_follow_system_volume(
-            self.settings.value("audio/follow_system_volume", True, type=bool))
+        self._apply_volume_settings()
         self.player.set_audio_output(*audio_output_args(self.settings))
         self._update_audio_status()
 

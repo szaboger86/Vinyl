@@ -15,7 +15,10 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QPushButton,
+    QDoubleSpinBox,
     QRadioButton,
+    QScrollArea,
+    QSpinBox,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -23,6 +26,10 @@ from PySide6.QtWidgets import (
 
 import app_log
 
+
+# hangerő-kiegyenlítés módjai
+NORMALIZE_MODES = {"off": "Ki", "track": "ReplayGain – számonként", "album": "ReplayGain – albumonként",
+                   "auto": "Automatikus hangosságkiegyenlítés"}
 
 # a kimeneti rendszerek (mpv `ao`); a kulcs az mpv neve
 BACKENDS = {"auto": "Automatikus", "pipewire": "PipeWire", "pulse": "PulseAudio", "alsa": "ALSA"}
@@ -52,6 +59,16 @@ def _hint(text: str, indent: int = 0) -> QLabel:
     return label
 
 
+def _add_page(stack: QStackedWidget, page: QWidget) -> None:
+    """Az oldal görgethető dobozban kerül a veremre: hosszú oldalon sem vágódik le a szöveg."""
+    scroll = QScrollArea()
+    scroll.setWidget(page)
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    stack.addWidget(scroll)
+
+
 def _page() -> tuple[QWidget, QVBoxLayout]:
     page = QWidget()
     page.setObjectName("page")
@@ -71,8 +88,8 @@ class SettingsDialog(QDialog):
         self._devices = audio_devices or []
         self.setWindowTitle("Beállítások")
         self.setModal(True)
-        self.setMinimumSize(600, 460)
-        self.resize(620, 480)
+        self.setMinimumSize(620, 480)
+        self.resize(680, 680)
 
         pages = QStackedWidget()
         names = []  # a bal oldali lista elemei, az oldalakkal egy sorrendben
@@ -100,7 +117,7 @@ class SettingsDialog(QDialog):
             g.addWidget(_hint("Ezen a rendszeren nem érhető el a tálca, ezért ezek a beállítások "
                               "most nem használhatók."))
         g.addStretch(1)
-        pages.addWidget(general)
+        _add_page(pages, general)
         names.append("Általános")
 
         self.tray_cb.setChecked(settings.value("options/tray_icon", False, type=bool))
@@ -133,8 +150,67 @@ class SettingsDialog(QDialog):
         whole = settings.value("options/dblclick_whole_album", True, type=bool)
         self.whole_rb.setChecked(whole)
         self.single_rb.setChecked(not whole)
+        pl.addSpacing(18)
+        title = QLabel("Hangerő-kiegyenlítés")
+        title.setStyleSheet("font-weight: 600;")
+        pl.addWidget(title)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Mód:"))
+        self.norm_cb = QComboBox()
+        for key, name in NORMALIZE_MODES.items():
+            self.norm_cb.addItem(name, key)
+        self.norm_cb.setCurrentIndex(max(0, self.norm_cb.findData(settings.value("normalize/mode", "off"))))
+        row.addWidget(self.norm_cb, 1)
+        pl.addLayout(row)
+        row = QHBoxLayout()
+        self.target_lbl = QLabel("Cél hangosság:")
+        row.addWidget(self.target_lbl)
+        self.target_sp = QSpinBox()
+        self.target_sp.setRange(-30, -10)
+        self.target_sp.setSuffix(" LUFS")
+        self.target_sp.setValue(settings.value("normalize/target", -18, type=int))
+        row.addWidget(self.target_sp)
+        self.preamp_lbl = QLabel("ReplayGain előerősítés:")
+        row.addWidget(self.preamp_lbl)
+        self.preamp_sp = QDoubleSpinBox()
+        self.preamp_sp.setRange(-12.0, 12.0)
+        self.preamp_sp.setSingleStep(0.5)
+        self.preamp_sp.setSuffix(" dB")
+        self.preamp_sp.setValue(settings.value("normalize/rg_preamp", 0.0, type=float))
+        row.addWidget(self.preamp_sp)
+        row.addStretch(1)
+        pl.addLayout(row)
+        pl.addWidget(_hint("ReplayGain: a fájlokba írt hangerő-címkéket használja, szám vagy album "
+                           "szerint. Ha a számokban nincs ilyen címke, nem csinál semmit. "
+                           "Automatikus: menet közben egyenlíti ki a hangosságot a megadott cél "
+                           "szerint (EBU R128), címkék nélkül is; 48 kHz-re alakítja a hangot. "
+                           "Nyers passthrough kimenetnél egyik sem működik.", 0))
+        self.norm_cb.currentIndexChanged.connect(lambda _i: self._update_norm_rows())
+        self._update_norm_rows()
+        pl.addSpacing(18)
+        title = QLabel("Hangerő-biztonság")
+        title.setStyleSheet("font-weight: 600;")
+        pl.addWidget(title)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Hangerőkorlát:"))
+        self.max_vol_sp = QSpinBox()
+        self.max_vol_sp.setRange(10, 100)
+        self.max_vol_sp.setSuffix(" %")
+        self.max_vol_sp.setValue(settings.value("volume/max", 100, type=int))
+        row.addWidget(self.max_vol_sp)
+        row.addStretch(1)
+        pl.addLayout(row)
+        pl.addWidget(_hint("A csúszka 100%-a legfeljebb ekkora tényleges hangerőt ad (a csúszka "
+                           "ennek arányában működik). Véd attól, hogy egy véletlen mozdulat "
+                           "túl hangos hangot adjon.", 0))
+        self.safe_cb = QCheckBox("Passthrough kimenetre váltáskor a lejátszás szünetel")
+        self.safe_cb.setChecked(settings.value("audio/safe_switch", True, type=bool))
+        pl.addWidget(self.safe_cb)
+        pl.addWidget(_hint("Nyers bitstream (passthrough) kimenetnél a hangerőt csak a soundbar "
+                           "szabályozza. A szünet alatt előbb lehalkíthatod, utána folytatod "
+                           "a lejátszást (▶).", 24))
         pl.addStretch(1)
-        pages.addWidget(play)
+        _add_page(pages, play)
         names.append("Lejátszás")
 
         # ---------- Audió ----------
@@ -201,7 +277,7 @@ class SettingsDialog(QDialog):
         self.spdif_warn.setStyleSheet("color: #e0a030;")
         au.addWidget(self.spdif_warn)
         au.addStretch(1)
-        pages.addWidget(audio)
+        _add_page(pages, audio)
         names.append("Audió")
 
         saved_backend = settings.value("audio/backend", "auto")
@@ -271,7 +347,7 @@ class SettingsDialog(QDialog):
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(app_log.LOG_FILE.parent))))
         lg.addWidget(open_btn, 0, Qt.AlignLeft)
         lg.addStretch(1)
-        pages.addWidget(logp)
+        _add_page(pages, logp)
         names.append("Naplózás")
 
         # ---------- Megjelenés ----------
@@ -291,7 +367,7 @@ class SettingsDialog(QDialog):
         self.dark_rb.setChecked(theme != "light")
         self.light_rb.setChecked(theme == "light")
         a.addStretch(1)
-        pages.addWidget(look)
+        _add_page(pages, look)
         names.append("Megjelenés")
 
         # ---------- gombok ----------
@@ -324,6 +400,13 @@ class SettingsDialog(QDialog):
         lay.addLayout(body, 1)
         lay.addWidget(buttons, 0, Qt.AlignRight)
         self.nav = nav  # (a próbákhoz is kényelmes)
+
+    def _update_norm_rows(self) -> None:
+        mode = self.norm_cb.currentData()
+        for w in (self.target_lbl, self.target_sp):
+            w.setVisible(mode == "auto")
+        for w in (self.preamp_lbl, self.preamp_sp):
+            w.setVisible(mode in ("track", "album"))
 
     def _update_spdif_warning(self) -> None:
         bitstream = self.spdif_cb.isChecked() or self.ac3_cb.isChecked()
@@ -372,6 +455,11 @@ class SettingsDialog(QDialog):
         s.setValue("audio/passthrough", self.spdif_cb.isChecked())
         s.setValue("audio/ac3_encode", self.ac3_cb.isChecked())
         s.setValue("audio/follow_system_volume", self.follow_cb.isChecked())
+        s.setValue("normalize/mode", self.norm_cb.currentData())
+        s.setValue("normalize/target", self.target_sp.value())
+        s.setValue("normalize/rg_preamp", self.preamp_sp.value())
+        s.setValue("volume/max", self.max_vol_sp.value())
+        s.setValue("audio/safe_switch", self.safe_cb.isChecked())
         s.setValue("audio/spdif_codecs",
                    ",".join(k for k, cb in self.codec_cbs.items() if cb.isChecked()))
         s.setValue("log/level", self.log_level_cb.currentData())
