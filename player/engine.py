@@ -62,7 +62,6 @@ class Player(QObject):
         self._closed = False  # leállítás után minden lekérdezés biztonságos alapértéket ad
         self.volume = 100
         self._out_args: tuple[str, str, str, bool] | None = None  # a legutóbb beállított kimenet
-        self._eq_chain = ""      # az equalizer lavfi-szűrője (üres = nincs)
         self._ac3 = False         # Dolby Digital (AC3) kódolás bekapcsolva
         self._output = ("auto", "auto", "", False)  # a kért kimenet (a visszaváltáshoz)
         self._bitstream_off = False  # a bitstream hibakörbe futott: ideiglenesen PCM
@@ -82,6 +81,8 @@ class Player(QObject):
         self._failed_resume: tuple[str, float] | None = None
         self._retry_pending = False
         self._muted = False
+        self._eq_in_chain = False    # az EQ szűrői benne vannak az mpv aktuális láncában
+        self._eq_state: tuple[list[float], float] | None = None  # (sávok dB, előerősítő dB)
         self._follow_system = True   # AC3 módban a rendszer (PipeWire-sink) hangerejének követése
         self._sys_gain = 1.0         # a követett sink lineáris erősítése (1.0 = nincs / nem követjük)
         self._sys_pct: int | None = None
@@ -362,22 +363,41 @@ class Player(QObject):
     def set_equalizer(self, gains: list[float] | None, preamp: float = 0.0) -> None:
         """Hangszínszabályzó: sávonkénti erősítés dB-ben (None = kikapcsolva).
 
-        Az mpv `af` szűrőláncába (lavfi) kerül; lejátszás közben is azonnal érvényesül.
+        A lánc egyszer épül fel (minden sáv külön elnevezett lavfi-szűrő), utána a csúszka csak a
+        megváltozott sávok erősítését írja át futás közben (`af-command`): így nincs kihagyás.
+        Újraépítés csak be- és kikapcsoláskor kell.
         """
         if self._closed:
             return
         LOG.debug("Equalizer: %s (előerősítő: %s dB)", "ki" if gains is None else gains, preamp)
-        if gains is None:
-            chain = ""
-        else:
-            parts = [f"volume={preamp:.1f}dB"] if preamp else []
-            parts += [
-                f"equalizer=f={freq}:width_type=o:w=1:g={gain:.1f}"
-                for freq, gain in zip(EQ_BANDS, gains) if gain
-            ]
-            chain = f"lavfi=[{','.join(parts)}]" if parts else ""
-        self._eq_chain = chain
+        old = self._eq_state
+        new = (list(gains), float(preamp)) if gains is not None else None
+        self._eq_state = new
+        if old is not None and new is not None and self._eq_in_chain:
+            try:
+                self._eq_update(old, new)
+                return
+            except Exception as exc:  # pl. még nincs a láncban: újraépítés
+                LOG.debug("Az EQ-sáv nem módosítható futás közben (%s), a lánc újraépítése", exc)
         self._apply_filters()
+
+    def _eq_update(self, old, new) -> None:
+        """Csak a megváltozott sávok / előerősítő átírása a futó láncban."""
+        for i, (o, n) in enumerate(zip(old[0], new[0])):
+            if o != n:
+                self._mpv.command("af-command", "eq", "g", f"{n:.2f}", f"equalizer@b{i}")
+        if old[1] != new[1]:
+            self._mpv.command("af-command", "eq", "volume", f"{10 ** (new[1] / 20):.6f}", "volume@pre")
+
+    def _eq_spec(self) -> str:
+        """Az EQ szűrőlánca; mindig mind a 12 sáv benne van (0 dB-esek is), hogy később átírhatók legyenek."""
+        if self._eq_state is None:
+            return ""
+        gains, pre = self._eq_state
+        parts = [f"volume@pre={10 ** (pre / 20):.6f}"]
+        parts += [f"equalizer@b{i}=f={freq}:width_type=o:w=1:g={g:.2f}"
+                  for i, (freq, g) in enumerate(zip(EQ_BANDS, gains))]
+        return f"@eq:lavfi=[{','.join(parts)}]"
 
     def _apply_filters(self) -> None:
         """Az mpv `af` szűrőlánca: equalizer, utána (ha be van kapcsolva) AC3-kódoló.
@@ -387,7 +407,9 @@ class Player(QObject):
         # AC3 módban a hangerőt a kódoló előtt egy szűrő végzi (a kész bitstreamet már nem lehet
         # skálázni); a @vol címke miatt csúszkamozgatáskor nem kell újraépíteni a láncot
         vol = f"@vol:lavfi=[volume@v={self._volume_gain():.5f}]" if ac3 else ""
-        chain = ",".join(f for f in (self._eq_chain, vol, AC3_ENCODER if ac3 else "") if f)
+        eq = self._eq_spec()
+        self._eq_in_chain = bool(eq)
+        chain = ",".join(f for f in (eq, vol, AC3_ENCODER if ac3 else "") if f)
         try:
             self._mpv.af = chain
         except Exception as exc:  # a szűrő hibája ne állítsa meg a lejátszást
