@@ -118,6 +118,13 @@ QTreeWidget {{ background: transparent; border: none; outline: none; }}
 QTreeWidget::item {{ padding: 5px 2px; color: {TEXT1}; }}
 QTreeWidget::item:hover {{ background: {BG2}; color: {TEXT0}; }}
 QTreeWidget::item:selected {{ background: {BG2}; color: {TEXT0}; }}
+QTreeWidget#wishlist::indicator {{
+    width: 14px; height: 14px; border: 1px solid {BORDER}; border-radius: 4px; background: {BG0};
+}}
+QTreeWidget#wishlist::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
+QTreeWidget#wishlist QHeaderView::section {{
+    background: transparent; color: {TEXT2}; border: none; padding: 2px 4px;
+}}
 QStackedWidget {{ background: transparent; }}
 
 QWidget:disabled {{ color: {TEXT2}; }}

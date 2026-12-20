@@ -53,6 +53,7 @@ from app_paths import CACHE_DIR, app_settings
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
+from library.wishlist import Wishlist
 from library.worker import ScanWorker
 from player.engine import MPV_ERROR, Player
 from player.hdmi import alsa_device_for
@@ -74,6 +75,7 @@ from ui.playlist_widget import PlaylistList
 from ui.track_table import ROLE_TRACKS, TrackList, split_mka_name, tracks_from_label
 from ui.settings_dialog import BACKENDS, SettingsDialog, audio_output_args
 from ui.visualizer import VisualizerBar, VizSource, WinampCanvas, WinampWindow
+from ui.wishlist_panel import WishlistPanel
 
 VIEWS = ("artist", "album", "folder")  # Előadó / Album / Mappa
 ICON_KEY = Qt.UserRole + 1     # a lista elemének „honnan töltsük az ikont” adata
@@ -260,7 +262,12 @@ class MainWindow(QMainWindow):
         splitter = QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
         splitter.addWidget(self._build_sidebar())
-        splitter.addWidget(self._build_center())
+        # középen a zenetár, vagy helyette a beszerzési lista
+        self.wishlist_panel = WishlistPanel(Wishlist())
+        self.center_stack = QStackedWidget()
+        self.center_stack.addWidget(self._build_center())
+        self.center_stack.addWidget(self.wishlist_panel)
+        splitter.addWidget(self.center_stack)
         splitter.addWidget(self.right_panel)
         splitter.setSizes([250, 700, 320])
         splitter.setStretchFactor(1, 1)
@@ -370,6 +377,11 @@ class MainWindow(QMainWindow):
             act.triggered.connect(lambda _checked=False, k=key: self._set_view(k))
             view_menu.addAction(act)
             self.view_actions[key] = act
+        self.wishlist_action = QAction("Beszerzési lista", self)
+        self.wishlist_action.setCheckable(True)
+        self.wishlist_action.setShortcut(QKeySequence("Ctrl+B"))
+        self.wishlist_action.toggled.connect(self._show_wishlist)
+        view_menu.addAction(self.wishlist_action)
         view_menu.addSeparator()
         self.toggle_right = QAction("Jobb panel", self)
         self.toggle_right.setCheckable(True)
@@ -484,6 +496,9 @@ class MainWindow(QMainWindow):
         self.folder_tree.header().setSectionResizeMode(0, self.folder_tree.header().ResizeMode.Stretch)
         self.folder_tree.header().setSectionResizeMode(1, self.folder_tree.header().ResizeMode.ResizeToContents)
         self.folder_tree.currentItemChanged.connect(self._folder_selected)
+        # a bal oldali listában kattintva a beszerzési listáról visszatérünk a zenetárhoz
+        for w in (self.artist_list, self.album_list, self.folder_tree):
+            w.itemClicked.connect(lambda *_a: self._show_wishlist(False))
         self.side_stack = QStackedWidget()
         for w in (self.artist_list, self.album_list, self.folder_tree):
             self.side_stack.addWidget(w)
@@ -727,6 +742,7 @@ class MainWindow(QMainWindow):
     def _set_view(self, view: str, reload: bool = True) -> None:
         self.view = view
         self.settings.setValue("view", view)
+        self._show_wishlist(False)
         self.view_buttons[view].setChecked(True)
         self.view_actions[view].setChecked(True)
         self.side_stack.setCurrentIndex(VIEWS.index(view))
@@ -735,6 +751,16 @@ class MainWindow(QMainWindow):
         self.artist_pic.setVisible(False)
         if reload:
             self.reload_library()
+
+    def _show_wishlist(self, show: bool) -> None:
+        """A középső részen a beszerzési lista (igaz) vagy a zenetár (hamis)."""
+        self.center_stack.setCurrentWidget(self.wishlist_panel if show else self.center_stack.widget(0))
+        if self.wishlist_action.isChecked() != show:
+            self.wishlist_action.blockSignals(True)
+            self.wishlist_action.setChecked(show)
+            self.wishlist_action.blockSignals(False)
+        if show:
+            self.wishlist_panel.focus_input()
 
     def _show_grid(self, show: bool) -> None:
         if show == (not self.album_grid.isHidden()):
