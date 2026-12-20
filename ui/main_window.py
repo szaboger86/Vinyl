@@ -310,6 +310,9 @@ class MainWindow(QMainWindow):
             p.track_ended.connect(self._on_track_ended)
             p.failed.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
             p.bitstream_failed.connect(lambda msg: self.statusBar().showMessage(msg, 15000))
+            p.output_status.connect(lambda msg: self.statusBar().showMessage(msg, 0) if msg
+                                    else self.statusBar().clearMessage())
+            p.output_failed.connect(self._audio_output_failed)
             p.set_volume(self.vol_slider.value())
             p.set_muted(self.muted)
             self.eq_panel.changed.connect(p.set_equalizer)
@@ -1107,25 +1110,21 @@ class MainWindow(QMainWindow):
         """A mentett kimenet érvényesítése; ha az új kimenet nem nyílik meg, vissza az automatikusra."""
         if not self.player:
             return
-        was_playing = not self.player.is_idle
+        self._resolve_direct_device()
         self.player.set_audio_output(*audio_output_args(self.settings))
         self._update_audio_status()
-        backend = audio_output_args(self.settings)[0]
-        if was_playing and backend != "auto":
-            QTimer.singleShot(1800, self._check_audio_output)
 
-    def _check_audio_output(self) -> None:
-        if not self.player or not self.player.is_idle:
+    def _audio_output_failed(self) -> None:
+        """A lejátszó az újrapróbálások után sem tudta megnyitni az új kimenetet."""
+        if not self.player:
             return
-        # a szám megállt az átváltás után: a kimenet nem nyílt meg
         LOG.warning("A beállított audio kimenet nem nyílt meg, visszaváltás az automatikusra")
         self.settings.setValue("audio/backend", "auto")
         self.settings.setValue("audio/device", "auto")
         self.player.set_audio_output("auto", "auto", *audio_output_args(self.settings)[2:])
         self.statusBar().showMessage(
             "A kiválasztott audio kimenet nem nyitható meg, visszaváltottam az automatikusra.", 10000)
-        if 0 <= self.queue_index < len(self.queue):
-            self._play_index(self.queue_index, rebuild=False)
+        self.player.resume_after_failure()  # ugyanarról a pontról, nem elölről
         self._update_audio_status()
 
     def _open_settings(self, page: str | None = None) -> None:

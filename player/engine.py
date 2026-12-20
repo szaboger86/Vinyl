@@ -5,9 +5,11 @@ Az mpv a saját szálán hív vissza; a Qt-jelek ezt biztonságosan átviszik a 
 
 import locale
 import logging
+import shutil
+import subprocess
 import time
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
 import app_log
 
@@ -30,6 +32,11 @@ OLD_EQ_BANDS = (31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
 AC3_ENCODER = "lavcac3enc=bitrate=640"
 # ennyi hangkimenet-hiba ennyi másodpercen belül = a bitstream kimenet nem működik (hibakör)
 AO_FAIL_LIMIT, AO_FAIL_WINDOW = 5, 5.0
+# kimenetváltás után a megnyitás újrapróbálása: a PipeWire a használaton kívüli eszközt csak
+# kb. 5 mp tétlenség után engedi el, addig az ALSA „foglalt” hibát ad
+SWITCH_RETRIES = {"alsa": 10, "default": 2}
+SWITCH_RETRY_DELAY = 1000  # ms
+SWITCH_WATCH = 2000  # ms: ennyi idő után kell megnyílnia az új kimenetnek, különben újrapróbáljuk
 
 
 class Player(QObject):
@@ -41,6 +48,9 @@ class Player(QObject):
     output_changed = Signal()          # az audio kimenet (ao, formátum) megváltozott
     bitstream_failed = Signal(str)     # a passthrough / AC3 kimenet nem nyílt meg: PCM-re váltott
     _ao_failing = Signal()             # belső: az mpv szálából a főszálra
+    _switch_failed = Signal()          # belső: a kimenet megnyitása elbukott (mpv szál → főszál)
+    output_status = Signal(str)        # állapotüzenet kimenetváltás közben (újrapróbálás)
+    output_failed = Signal()           # az új kimenet a próbák után sem nyílt meg
 
     def __init__(self) -> None:
         super().__init__()
@@ -49,6 +59,7 @@ class Player(QObject):
         # ezeknek az mpv létrehozása előtt kell létezniük: az mpv szála azonnal hívja a figyelőket
         self._closed = False  # leállítás után minden lekérdezés biztonságos alapértéket ad
         self.volume = 100
+        self._out_args: tuple[str, str, str, bool] | None = None  # a legutóbb beállított kimenet
         self._eq_chain = ""      # az equalizer lavfi-szűrője (üres = nincs)
         self._ac3 = False         # Dolby Digital (AC3) kódolás bekapcsolva
         self._output = ("auto", "auto", "", False)  # a kért kimenet (a visszaváltáshoz)
@@ -63,6 +74,11 @@ class Player(QObject):
         )
         app_log.set_mpv_level_hook(self._set_mpv_loglevel)
         self._ao_failing.connect(self._on_ao_failing)
+        self._switch_failed.connect(self._schedule_retry)
+        self._resume: tuple[str, float] | None = None  # kimenetváltás közbeni szám: (fájl, pozíció)
+        self._retries_left = 0
+        self._failed_resume: tuple[str, float] | None = None
+        self._retry_pending = False
         try:
             LOG.info("mpv %s · ffmpeg %s", self._mpv.mpv_version, self._mpv.ffmpeg_version)
         except Exception:
@@ -92,6 +108,10 @@ class Player(QObject):
     def _on_output(self, name, value) -> None:
         if not self._closed:
             LOG.debug("Kimenet változott: %s = %s", name, value)
+            if name == "current-ao" and value and self._resume:
+                LOG.info("Az új kimenet megnyílt: %s", value)
+                self._resume = None
+                self.output_status.emit("")
             self.output_changed.emit()
 
     def _mpv_log(self, level: str, component: str, message: str) -> None:
@@ -155,6 +175,10 @@ class Player(QObject):
             LOG.info("A szám végigért")
             self.track_ended.emit()
         elif reason == b"error":
+            if self._resume and b"audio output" in (info.get("file_error") or b""):
+                LOG.warning("A kimenet nem nyílt meg (próbák hátra: %d)", self._retries_left)
+                self._switch_failed.emit()  # nem hiba még: újrapróbáljuk
+                return
             LOG.error("A fájl nem játszható le: %s", info)
             self.failed.emit("A fájl nem játszható le.")
         else:
@@ -195,6 +219,7 @@ class Player(QObject):
         if self._closed:
             return
         LOG.info("Lejátszás: %s", path)
+        self._resume = None  # új szám: a függőben lévő kimenet-újrapróbálás érvénytelen
         self._mpv.pause = False
         self._mpv.play(path)
 
@@ -285,6 +310,12 @@ class Player(QObject):
         if ac3 and "ac3" not in spdif.split(","):  # a kódolt AC3-nak át kell mennie
             spdif = ",".join(c for c in (spdif, "ac3") if c)
         self._ac3 = ac3
+        args = (backend, device or "auto", spdif, ac3)
+        changed = self._out_args is not None and args != self._out_args
+        self._out_args = args
+        # a szóló szám helyét még az átállítás ELŐTT megjegyezzük: ha az új kimenet nem nyílik
+        # meg, az mpv azonnal hibával zárja a számot, és innen folytatjuk az újrapróbálásnál
+        reload = changed and self._remember_position(backend)
         self._apply_filters()
         for name, value in (("ao", "" if backend == "auto" else backend),
                             ("audio_device", device),
@@ -294,9 +325,115 @@ class Player(QObject):
             except Exception as exc:
                 LOG.warning("Az mpv nem fogadta el: %s = %r (%s)", name, value, exc)
         try:
-            self._mpv.command("ao-reload")  # egy korábbi sikertelen megnyitás után is újrapróbálja
+            if reload:
+                # a dekódert (PCM / passthrough) az mpv csak fájlmegnyitáskor választja ki, ezért
+                # kimenetváltás után a számot ugyanarról a pontról újratöltjük
+                self._load_resume()
+                self._watch_output()
+            else:
+                self._mpv.command("ao-reload")  # egy korábbi sikertelen megnyitás után is újrapróbálja
+        except Exception as exc:
+            LOG.warning("A kimenet újranyitása nem sikerült: %s", exc)
+
+    def _remember_position(self, backend: str) -> bool:
+        """Szóló szám esetén eltárolja (fájl, pozíció)-t az újratöltéshez. Igaz, ha van mit újratölteni."""
+        try:
+            if self._mpv.idle_active:
+                return False
+            path, pos = self._mpv.path, self._mpv.time_pos
         except Exception:
-            pass
+            return False
+        if not path:
+            return False
+        LOG.info("Kimenetváltás: a szám újratöltése a(z) %.1f. másodpercnél", pos or 0.0)
+        self._resume = (path, pos or 0.0)
+        self._retries_left = SWITCH_RETRIES.get(backend, SWITCH_RETRIES["default"])
+        return True
+
+    def _load_resume(self) -> None:
+        if self._closed or not self._resume:
+            return
+        path, pos = self._resume
+        options = f"start={pos:.3f}" if pos else ""
+        self._mpv.command("loadfile", path, "replace", -1, options)
+
+    def _schedule_retry(self) -> None:
+        """(főszál) A kimenet megnyitása elbukott: rövid várakozás után újra, ha van még próba."""
+        if self._closed or not self._resume or self._retry_pending:
+            return
+        if self._retries_left <= 0:
+            LOG.error("Az új kimenet a próbák után sem nyílt meg")
+            self._failed_resume, self._resume = self._resume, None
+            self.output_status.emit("")
+            self.output_failed.emit()
+            return
+        self._retries_left -= 1
+        total = SWITCH_RETRIES.get(self._output[0], SWITCH_RETRIES["default"])
+        self.output_status.emit(
+            f"A kimenet foglalt vagy nem érhető el, újrapróbálom ({total - self._retries_left}/{total})…")
+        self._retry_pending = True
+        if self._output[0] == "alsa":
+            self._release_idle_sinks()  # ne kelljen kivárni a PipeWire tétlenségi időzítőjét
+        QTimer.singleShot(SWITCH_RETRY_DELAY, self._retry_open)
+
+    @staticmethod
+    def _release_idle_sinks() -> None:
+        """A PipeWire/PulseAudio tétlen (IDLE) kimeneteit azonnal felfüggeszti, így az ALSA megkapja
+        az eszközt. Futó (RUNNING) kimenethez nem nyúl; ha nincs `pactl`, nem csinál semmit."""
+        pactl = shutil.which("pactl")
+        if not pactl:
+            return
+        try:
+            out = subprocess.run([pactl, "list", "short", "sinks"], capture_output=True,
+                                 text=True, timeout=2, check=False).stdout
+            for line in out.splitlines():
+                cols = line.split("\t")
+                if len(cols) >= 5 and cols[4] == "IDLE":
+                    subprocess.run([pactl, "suspend-sink", cols[1], "1"], timeout=2, check=False,
+                                   capture_output=True)
+                    LOG.info("Tétlen kimenet felfüggesztve az ALSA-hoz: %s", cols[1])
+        except (OSError, subprocess.SubprocessError) as exc:
+            LOG.debug("A tétlen kimenetek felfüggesztése nem sikerült: %s", exc)
+
+    def _watch_output(self) -> None:
+        """Felügyelet: az mpv foglalt eszköznél néha hiba nélkül „beragad” (PCM-re visszaesik, de
+        nem nyitja újra a kimenetet), ezért hibajel nélkül is újrapróbáljuk, ha nem nyílt meg."""
+        QTimer.singleShot(SWITCH_WATCH, self._check_output_opened)
+
+    def _check_output_opened(self) -> None:
+        if self._closed or not self._resume or self._retry_pending:
+            return
+        try:
+            opened = bool(self._mpv.current_ao)
+        except Exception:
+            opened = False
+        if opened:
+            LOG.info("Az új kimenet megnyílt: %s", self._mpv.current_ao)
+            self._resume = None
+            self.output_status.emit("")
+        else:
+            LOG.warning("Az új kimenet %d mp után sem nyílt meg, újrapróbálás", SWITCH_WATCH // 1000)
+            self._schedule_retry()
+
+    def resume_after_failure(self) -> None:
+        """Sikertelen kimenetváltás után (a kimenet már visszaállítva) folytatja a számot onnan, ahol tartott."""
+        if self._closed or not self._failed_resume:
+            return
+        path, pos = self._failed_resume
+        self._failed_resume = None
+        LOG.info("Folytatás a(z) %.1f. másodperctől a visszaállított kimeneten", pos)
+        self._mpv.pause = False
+        self._mpv.command("loadfile", path, "replace", -1, f"start={pos:.3f}" if pos else "")
+
+    def _retry_open(self) -> None:
+        self._retry_pending = False
+        if self._closed or not self._resume:
+            return
+        try:
+            self._load_resume()  # a fájl újratöltése a kimenetet is újranyitja
+            self._watch_output()
+        except Exception as exc:
+            LOG.warning("Az újrapróbálás nem sikerült: %s", exc)
 
     def output_info(self) -> dict:
         """A tényleges kimenet: ao, eszköz, mintavétel, csatornák, formátum (ami még nem ismert: None)."""
