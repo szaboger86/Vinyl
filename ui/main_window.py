@@ -71,6 +71,7 @@ from ui.folder_tree import fill_tree
 from ui.icons import app_icon
 from ui.notifier import TrackNotifier
 from ui.playlist_widget import PlaylistList
+from ui.track_table import ROLE_TRACKS, TrackList, split_mka_name, tracks_from_label
 from ui.settings_dialog import BACKENDS, SettingsDialog, audio_output_args
 from ui.visualizer import VisualizerBar, VizSource, WinampCanvas, WinampWindow
 
@@ -590,7 +591,7 @@ class MainWindow(QMainWindow):
         badge_row.addStretch(1)
         info.addLayout(badge_row)
         info.addWidget(self.open_meta)
-        self.track_list = QListWidget()
+        self.track_list = TrackList()
         self.track_list.itemDoubleClicked.connect(
             lambda _it: self._track_activated(self.track_list.currentRow()))
         self.track_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -925,9 +926,11 @@ class MainWindow(QMainWindow):
         total = sum(t[3] for t in tracks)
         rows = []
         for n, (no, title, track_artist, dur, path) in enumerate(tracks, 1):
-            rows.append((f"{no or n:02d}    {title}    —    {fmt_time(dur)}", path,
-                         {"path": path, "title": title, "artist": track_artist,
-                          "album": album, "duration": dur}))
+            shown, extra = split_mka_name(path, title)
+            rows.append({"no": f"{no or n:02d}", "title": shown, "extra": extra,
+                         "tracks": tracks_from_label(extra), "time": fmt_time(dur), "path": path,
+                         "data": {"path": path, "title": title, "artist": track_artist,
+                                  "album": album, "duration": dur}})
         self._show_rows(album, f"{artist} · {len(tracks)} szám · {fmt_time(total)}", rows)
 
     def _folder_selected(self, item, _previous) -> None:
@@ -941,14 +944,18 @@ class MainWindow(QMainWindow):
         for n, (no, title, artist, dur, path, fmt) in enumerate(files, 1):
             name = os.path.relpath(path, directory)
             total += dur
-            rows.append((f"{n:02d}    {name}    {fmt}    {fmt_time(dur)}", path,
-                         {"path": path, "title": title, "artist": artist,
-                          "album": os.path.basename(os.path.dirname(path)), "duration": dur}))
+            shown, extra = split_mka_name(path, os.path.splitext(os.path.basename(path))[0])
+            if shown == os.path.splitext(os.path.basename(path))[0]:
+                shown = name  # nem MKA-nevezéktan: a fájlnév (almappával, ha van)
+            rows.append({"no": f"{n:02d}", "title": shown, "extra": extra or str(fmt or ""),
+                         "tracks": tracks_from_label(extra), "time": fmt_time(dur), "path": path,
+                         "data": {"path": path, "title": title, "artist": artist,
+                                  "album": os.path.basename(os.path.dirname(path)), "duration": dur}})
         name = os.path.basename(directory) or directory
         self.center_title.setText(name)
         self.center_sub.setText(directory)
         extra = " · almappákkal együtt" if recursive else ""
-        self._show_rows(name, f"{len(files)} fájl · {fmt_time(total)}{extra}", rows)
+        self._show_rows(name, f"{len(files)} fájl · {fmt_time(total)}{extra}", rows, "Formátum")
 
     def _set_format_badge(self, paths: list[str]) -> None:
         """Neon címke a számok formátumáról: egy formátumnál annak neve, többnél „Többféle formátum”."""
@@ -976,19 +983,15 @@ class MainWindow(QMainWindow):
         self.format_badge.setGraphicsEffect(glow)
         self.format_badge.show()
 
-    def _show_rows(self, title: str, meta: str, rows: list[tuple[str, str, dict]]) -> None:
-        """A közepén lévő megnyitott panel: borító, cím, és a lejátszható sorok."""
-        self._set_format_badge([path for _text, path, _data in rows])
-        sample = rows[0][1] if rows else None
+    def _show_rows(self, title: str, meta: str, rows: list[dict],
+                   extra_title: str = "Hangsávok") -> None:
+        """A közepén lévő megnyitott panel: borító, cím, és a táblázatos számlista."""
+        self._set_format_badge([r["path"] for r in rows])
+        sample = rows[0]["path"] if rows else None
         self.open_cover.setPixmap(cover_for(title, 120, sample))
         self.open_title.setText(title)
         self.open_meta.setText(meta)
-        self.track_list.clear()
-        for text, path, data in rows:
-            row = QListWidgetItem(text)
-            row.setToolTip(path)
-            row.setData(Qt.UserRole, data)
-            self.track_list.addItem(row)
+        self.track_list.set_rows(rows, extra_title)
 
     def _focus_search(self) -> None:
         self.search_edit.setFocus()
