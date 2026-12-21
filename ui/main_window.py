@@ -1436,7 +1436,8 @@ class MainWindow(QMainWindow):
                                 audio_devices=self.player.audio_devices() if self.player else None,
                                 page=page if isinstance(page, str) else None,
                                 folders_panel=self.folders_panel,
-                                preview_cover=self.info_panel.set_watermark)
+                                preview_cover=self.info_panel.set_watermark,
+                                preview_theme=self.change_theme)
         self.settings_dialog = dialog
         if self.worker is None:
             self._scan_state = (False, "", 0, 0)  # a korábbi eredmény már nem érdekes

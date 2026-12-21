@@ -250,6 +250,17 @@ QPushButton#play {{
 QPushButton#flat {{ border: none; color: {TEXT1}; font-size: 15px; padding: 4px 8px; }}
 QPushButton#flat:hover {{ color: {TEXT0}; }}
 
+/* „chip”: kattintható címke a több is választható listákhoz (pl. passthrough-kodekek) */
+QPushButton#chip {{
+    background: transparent; border: 1px solid {BORDER}; border-radius: 13px;
+    padding: 4px 14px; color: {TEXT1};
+}}
+QPushButton#chip:hover {{ border-color: {TEXT1}; color: {TEXT0}; }}
+QPushButton#chip:checked {{ background: {rgba(ACCENT, 0.16)}; border-color: {ACCENT}; color: {TEXT0}; }}
+QPushButton#chip:checked:hover {{ background: {rgba(ACCENT, 0.24)}; }}
+QPushButton#chip:disabled {{ border-color: {LINE}; color: {TEXT2}; }}
+QPushButton#chip:checked:disabled {{ background: {rgba(ACCENT, 0.06)}; border-color: {ACCENT_DIM}; }}
+
 /* az állapotsor audio-kimenet választója (ui/audio_popup.py) */
 QFrame#audioPopup {{ background: {BG2}; border: 1px solid {BORDER}; border-radius: 8px; }}
 QFrame#audioOption {{ background: transparent; border: 1px solid {LINE}; border-radius: 6px; }}
