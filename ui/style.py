@@ -74,7 +74,15 @@ def make_palette():
     return p
 
 
+def rgba(color: str, alpha: float) -> str:
+    """„#rrggbb” → „rgba(r, g, b, a)” a stíluslaphoz (áttetsző kiemelésekhez)."""
+    c = color.lstrip("#")
+    r, g, b = (int(c[i:i + 2], 16) for i in (0, 2, 4))
+    return f"rgba({r}, {g}, {b}, {alpha})"
+
+
 def build_stylesheet() -> str:
+    sel_bg = rgba(ACCENT, 0.16)  # kijelölt sor: halvány borostyán, minden háttéren látszik
     return f"""
 QWidget {{ background: {BG0}; color: {TEXT0}; font-size: 13px; }}
 QMainWindow, QSplitter {{ background: {BG0}; }}
@@ -125,6 +133,21 @@ QTreeWidget#wishlist::indicator:checked {{ background: {ACCENT}; border-color: {
 QTreeWidget#wishlist QHeaderView::section {{
     background: transparent; color: {TEXT2}; border: none; padding: 2px 4px;
 }}
+QTreeWidget#storage {{
+    background: {BG1}; alternate-background-color: {BG0};
+    border: 1px solid {LINE}; border-radius: 6px;
+}}
+QTreeWidget#storage::item {{ padding: 5px 8px; border: none; }}
+QTreeWidget#storage::item:hover {{ background: {LINE}; color: {TEXT0}; }}
+QTreeWidget#storage::item:selected {{ background: {sel_bg}; color: {TEXT0}; }}
+QTreeWidget#storage QHeaderView {{ background: {BG1}; border: none; }}
+QTreeWidget#storage QHeaderView::section {{
+    background: {BG1}; color: {TEXT2}; font-size: 11px; font-weight: 600;
+    padding: 7px 8px; border: none; border-bottom: 1px solid {LINE};
+    border-right: 1px solid {LINE};
+}}
+QTreeWidget#storage QHeaderView::section:last {{ border-right: none; }}
+QTreeWidget#storage QHeaderView::section:hover {{ color: {TEXT1}; }}
 QStackedWidget {{ background: transparent; }}
 
 QWidget:disabled {{ color: {TEXT2}; }}

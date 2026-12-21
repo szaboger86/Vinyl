@@ -53,6 +53,7 @@ from app_paths import CACHE_DIR, app_settings
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
+from library.storage import StorageRegistry
 from library.wishlist import Wishlist
 from library.worker import ScanWorker
 from player.engine import MPV_ERROR, Player
@@ -74,6 +75,8 @@ from ui.notifier import TrackNotifier
 from ui.playlist_widget import PlaylistList
 from ui.track_table import ROLE_TRACKS, TrackList, split_mka_name, tracks_from_label
 from ui.settings_dialog import BACKENDS, SettingsDialog, audio_output_args
+from ui.storage_window import StorageWindow
+from ui.library_folders import LibraryFoldersPanel
 from ui.visualizer import VisualizerBar, VizSource, WinampCanvas, WinampWindow
 from ui.wishlist_panel import WishlistPanel
 
@@ -221,6 +224,10 @@ class MainWindow(QMainWindow):
 
         self.library = Library()
         self.worker: ScanWorker | None = None
+        self.folders_panel: LibraryFoldersPanel | None = None  # csak amíg a Beállítások nyitva
+        self.settings_dialog: SettingsDialog | None = None
+        self.storage_window: StorageWindow | None = None  # első megnyitáskor jön létre
+        self._scan_state = (False, "", 0, 0)  # (fut-e, felirat, kész, összes) – a Beállításoknak
         self.current_artist: str | None = None
         self.settings = app_settings()
         self.muted = self.settings.value("muted", False, type=bool)
@@ -416,6 +423,9 @@ class MainWindow(QMainWindow):
         eq_action = QAction("Equalizer…", self)
         eq_action.triggered.connect(self._open_equalizer)
         tools_menu.addAction(eq_action)
+        storage_action = QAction("Zenék tárolása…", self)
+        storage_action.triggered.connect(self._open_storage)
+        tools_menu.addAction(storage_action)
         tools_menu.addSeparator()
         settings_action = QAction("Beállítások…", self)
         settings_action.setShortcut(QKeySequence("Ctrl+,"))
@@ -682,12 +692,15 @@ class MainWindow(QMainWindow):
         if self.worker:
             return
         start = str(Path.home() / "Zenék") if (Path.home() / "Zenék").is_dir() else str(Path.home())
-        path = QFileDialog.getExistingDirectory(self, "Zenemappa kiválasztása", start)
+        parent = QApplication.activeModalWidget() or self
+        path = QFileDialog.getExistingDirectory(parent, "Zenemappa kiválasztása", start)
         if not path:
             return
         folder_id, state = self.library.add_folder(path)
         if state == "exists":
-            self.statusBar().showMessage("Ez a mappa (vagy egy fölötte lévő) már a tárban van.", 6000)
+            msg = "Ez a mappa (vagy egy fölötte lévő) már a tárban van."
+            self.statusBar().showMessage(msg, 6000)
+            self._show_scan_state(False, msg)
             return
         self._start_scan([folder_id])
 
@@ -715,10 +728,12 @@ class MainWindow(QMainWindow):
         self.rescan_action.setEnabled(False)
         LOG.info("Zenetár beolvasása indul (mappák: %s)", folder_ids or "mind")
         self.worker = ScanWorker(folder_ids)
-        self.worker.folder_started.connect(lambda p: self.statusBar().showMessage(f"Beolvasás: {p}"))
-        self.worker.progress.connect(
-            lambda done, total, _f: self.statusBar().showMessage(f"Beolvasás… {done} / {total} fájl")
-        )
+        self.worker.folder_started.connect(self._scan_folder_started)
+        self.worker.progress.connect(self._scan_progress)
+        if self.folders_panel:
+            self.folders_panel.refresh()  # az újonnan felvett mappa már látsszon
+        self._scan_folder = ""
+        self._show_scan_state(True, "Zenetár beolvasása indul…")
         self.worker.finished_scan.connect(self._scan_finished)
         self.worker.start()
 
@@ -735,8 +750,64 @@ class MainWindow(QMainWindow):
             msg += f", {stats.removed} eltűnt"
         if stats.unreadable:
             msg += f", {stats.unreadable} fájl címkéje nem olvasható"
+        if stats.unavailable:
+            msg += f", {stats.unavailable} mappa nem elérhető (kimaradt)"
         LOG.info("Beolvasás kész: %s", msg)
         self.statusBar().showMessage(msg, 10000)
+        if self.folders_panel:
+            self.folders_panel.refresh()
+        self._refresh_storage_window()
+        self._show_scan_state(False, f"Zenetár beolvasása – {msg[0].lower()}{msg[1:]}")
+
+    def _scan_folder_started(self, path: str) -> None:
+        self._scan_folder = path
+        self.statusBar().showMessage(f"Beolvasás: {path}")
+        self._show_scan_state(True, f"Zenetár beolvasása: {path}")
+
+    def _scan_progress(self, done: int, total: int, _file: str) -> None:
+        self.statusBar().showMessage(f"Beolvasás… {done} / {total} fájl")
+        self._show_scan_state(True, f"Zenetár beolvasása: {self._scan_folder}", done, total)
+
+    def _show_scan_state(self, scanning: bool, text: str, done: int = 0, total: int = 0) -> None:
+        """A beolvasás állapota a Beállítások ablakban: a Zenetár oldalon és a gombsor mellett."""
+        self._scan_state = (scanning, text, done, total)
+        if self.folders_panel:
+            self.folders_panel.set_scanning(*self._scan_state)
+        if self.settings_dialog:
+            self.settings_dialog.scan_indicator.show_state(*self._scan_state)
+
+    def _open_storage(self) -> None:
+        """Eszközök → Zenék tárolása: a nyilvántartó ablak (előadó · album · tárolás helye)."""
+        if self.storage_window is None:
+            self.storage_window = StorageWindow(self.library, StorageRegistry(), self.settings, self)
+        self.storage_window.show()  # a megjelenéskor frissül
+        self.storage_window.raise_()
+        self.storage_window.activateWindow()
+
+    def _refresh_storage_window(self) -> None:
+        if self.storage_window is not None and self.storage_window.isVisible():
+            self.storage_window.refresh()
+
+    def _make_folders_panel(self) -> LibraryFoldersPanel:
+        """A Beállítások → Zenetár oldal tartalma, a beolvasáshoz bekötve."""
+        panel = LibraryFoldersPanel(self.library)
+        panel.add_requested.connect(self.add_folder)
+        panel.rescan_requested.connect(self._rescan_folders)
+        panel.folder_removed.connect(self._storage_changed)
+        return panel
+
+    def _rescan_folders(self, folder_ids: list[int] | None) -> None:
+        if self.worker or folder_ids == []:
+            return
+        self._start_scan(folder_ids)
+
+    def _storage_changed(self) -> None:
+        """Mappát vettek ki a tárból: borító-gyorsítótár és a bal lista frissítése."""
+        forget_covers()
+        _cover_cache.clear()
+        self.reload_library()
+        self._refresh_storage_window()
+        self.statusBar().showMessage("A mappa kikerült a tárból.", 6000)
 
     # ---------- nézetváltás ----------
     def _set_view(self, view: str, reload: bool = True) -> None:
@@ -1272,10 +1343,18 @@ class MainWindow(QMainWindow):
         self._update_audio_status()
 
     def _open_settings(self, page: str | None = None) -> None:
+        self.folders_panel = self._make_folders_panel()
         dialog = SettingsDialog(self.settings, QSystemTrayIcon.isSystemTrayAvailable(), self,
                                 audio_devices=self.player.audio_devices() if self.player else None,
-                                page=page if isinstance(page, str) else None)
-        if dialog.exec():
+                                page=page if isinstance(page, str) else None,
+                                folders_panel=self.folders_panel)
+        self.settings_dialog = dialog
+        if self.worker is None:
+            self._scan_state = (False, "", 0, 0)  # a korábbi eredmény már nem érdekes
+        self._show_scan_state(*self._scan_state)
+        accepted = dialog.exec()
+        self.folders_panel = self.settings_dialog = None  # az ablakkal együtt megszűnnek
+        if accepted:
             app_log.apply(self.settings)
             LOG.info("Beállítások mentve")
             self._apply_audio_output()

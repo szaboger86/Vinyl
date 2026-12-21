@@ -1,4 +1,4 @@
-"""A Beállítások ablak: Általános, Lejátszás, Audió, Naplózás és Megjelenés fül."""
+"""A Beállítások ablak: Általános, Zenetár, Lejátszás, Audió, Naplózás és Megjelenés fül."""
 
 import re
 
@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 import app_log
+from ui.library_folders import ScanIndicator
 
 
 # hangerő-kiegyenlítés módjai
@@ -86,14 +87,19 @@ class SettingsDialog(QDialog):
     """Az értékeket csak az OK menti el; a Mégse eldobja a módosításokat."""
 
     def __init__(self, settings, tray_available: bool, parent=None,
-                 audio_devices: list[dict] | None = None, page: str | None = None) -> None:
+                 audio_devices: list[dict] | None = None, page: str | None = None,
+                 folders_panel: QWidget | None = None) -> None:
+        """folders_panel: a Zenetár oldal tartalma (a főablak adja, mert ő végzi a beolvasást).
+
+        A gombsor mellett a zenetár beolvasásának állapota bármelyik oldalon látszik
+        (scan_indicator – a főablak frissíti)."""
         super().__init__(parent)
         self._settings = settings
         self._devices = audio_devices or []
         self.setWindowTitle("Beállítások")
         self.setModal(True)
         self.setMinimumSize(620, 480)
-        self.resize(680, 680)
+        self.resize(760, 680)
 
         pages = QStackedWidget()
         names = []  # a bal oldali lista elemei, az oldalakkal egy sorrendben
@@ -132,6 +138,13 @@ class SettingsDialog(QDialog):
         self.close_cb.setEnabled(tray_available and self.tray_cb.isChecked())
         self.tray_cb.toggled.connect(
             lambda on: self.close_cb.setEnabled(tray_available and on))
+
+        # ---------- Zenetár ----------
+        if folders_panel is not None:
+            lib_page, lp = _page()
+            lp.addWidget(folders_panel, 1)
+            _add_page(pages, lib_page)
+            names.append("Zenetár")
 
         # ---------- Lejátszás ----------
         play, pl = _page()
@@ -425,7 +438,13 @@ class SettingsDialog(QDialog):
         lay.setContentsMargins(14, 14, 14, 12)
         lay.setSpacing(12)
         lay.addLayout(body, 1)
-        lay.addWidget(buttons, 0, Qt.AlignRight)
+        footer = QHBoxLayout()
+        footer.setSpacing(16)
+        self.scan_indicator = ScanIndicator()
+        footer.addWidget(self.scan_indicator, 1)
+        footer.addStretch(0)
+        footer.addWidget(buttons, 0, Qt.AlignRight)
+        lay.addLayout(footer)
         self.nav = nav  # (a próbákhoz is kényelmes)
 
     def _update_norm_rows(self) -> None:
