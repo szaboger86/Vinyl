@@ -257,6 +257,9 @@ class MainWindow(QMainWindow):
         self._grid_sizes: list[int] | None = None
         self.queue: list[dict] = []
         self.queue_index = -1
+        self._soundbar_waiting = False    # a soundbar-kérdés után várunk a lejátszás indításával
+        self._soundbar_confirmed = False  # a program futása alatt egyszer kérdezünk rá
+        self._auto_next = False           # igaz, ha a szám magától ért véget (nem kérdezünk rá)
         self.shuffle = self.settings.value("shuffle", False, type=bool)
         self.repeat = self.settings.value("repeat", False, type=bool)
         self.order: list[int] = []  # a lejátszás sorrendje (a queue indexei); kevertnél véletlen
@@ -1998,8 +2001,43 @@ class MainWindow(QMainWindow):
             order[0], order[k] = order[k], order[0]
         self.order = order
 
+    def _soundbar_off_warning(self, i: int, rebuild: bool) -> bool:
+        """Indítás után az első lejátszás előtt egyszer rákérdez, be van-e kapcsolva a soundbar –
+        csak „közvetlenül a soundbarra” (ALSA) módban; a Linux hangrendszerén át nem.
+        Kikapcsolható: Beállítások → Audió („audio/soundbar_ask”).
+
+        A kikapcsolt soundbart nem lehet felismerni: készenlétben is bejelentkezik a HDMI-n
+        (azonos ELD-vel), és elfogadja a hangot, HDMI-CEC pedig nincs. Ezért kérdezünk.
+        Igaz, ha a lejátszás most nem indul (a kérdés után, kb. 3 mp múlva indul, vagy Mégse)."""
+        if self._soundbar_confirmed or self._soundbar_waiting or self._auto_next:
+            return False
+        if not self.settings.value("audio/soundbar_ask", True, type=bool):
+            return False  # Beállítások → Audió: kikapcsolva nem kérdez
+        if not self.settings.value("audio/direct_name", "") \
+                or self.settings.value("audio/backend") != "alsa":
+            return False
+        box = QMessageBox(QMessageBox.Question, "Soundbar",
+                          "Be van kapcsolva a soundbar?\n\n"
+                          "Ha nincs, előbb kapcsold be, és állítsd be a hangerőt.",
+                          QMessageBox.Ok | QMessageBox.Cancel, self)
+        box.button(QMessageBox.Ok).setText("Lejátszás")
+        box.button(QMessageBox.Cancel).setText("Mégse")
+        if box.exec() != QMessageBox.Ok:
+            return True  # nem indul; a következő lejátszásnál újra kérdez
+        self._soundbar_confirmed = True
+        self._soundbar_waiting = True
+        QTimer.singleShot(3000, lambda: self._start_after_soundbar(i, rebuild))
+        return True
+
+    def _start_after_soundbar(self, i: int, rebuild: bool) -> None:
+        self._soundbar_waiting = False
+        self._apply_audio_output()  # a HDMI-eszköz sorszáma bekapcsoláskor elcsúszhat
+        self._play_index(i, rebuild)
+
     def _play_index(self, i: int, rebuild: bool = True) -> None:
         if not self.player or not (0 <= i < len(self.queue)):
+            return
+        if self._soundbar_off_warning(i, rebuild):
             return
         if rebuild:  # kézi választásnál (dupla kattintás stb.) innen számoljuk a sorrendet
             self._rebuild_order(i)
@@ -2143,9 +2181,13 @@ class MainWindow(QMainWindow):
             self.visualizer.start()
 
     def _on_track_ended(self) -> None:
-        if not self._step(+1):
-            self.seek_slider.setValue(0)
-            self.time_left.setText("0:00")
+        self._auto_next = True
+        try:
+            if not self._step(+1):
+                self.seek_slider.setValue(0)
+                self.time_left.setText("0:00")
+        finally:
+            self._auto_next = False
 
     def _seek_released(self) -> None:
         self._seeking = False

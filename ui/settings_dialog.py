@@ -351,6 +351,14 @@ class SettingsDialog(QDialog):
                                 "kiválasztásával. Ha a kimenet nem fogadja, a program PCM-re vált.", 24)
         self.spdif_warn.setStyleSheet("color: #e0a030;")
         au.addWidget(self.spdif_warn)
+        au.addSpacing(10)
+        self.soundbar_ask_cb = QCheckBox("Rákérdezés a soundbar bekapcsolására az első lejátszás előtt")
+        au.addWidget(self.soundbar_ask_cb)
+        au.addWidget(_hint("Ha a program „közvetlenül a soundbarra” (ALSA) kimenettel indul, az első "
+                           "lejátszás előtt egyszer megkérdezi, be van-e kapcsolva a soundbar, és a "
+                           "zene csak kb. 3 mp-cel a válasz után indul. Linux hangrendszernél nem "
+                           "kérdez. (A kikapcsolt soundbart a program magától nem ismeri fel: "
+                           "készenlétben is bejelentkezik a HDMI-n.)", 24))
         au.addStretch(1)
         _add_page(pages, audio)
         names.append("Audió")
@@ -363,6 +371,7 @@ class SettingsDialog(QDialog):
         self.spdif_cb.setChecked(settings.value("audio/passthrough", False, type=bool))
         self.ac3_cb.setChecked(settings.value("audio/ac3_encode", False, type=bool))
         self.follow_cb.setChecked(settings.value("audio/follow_system_volume", True, type=bool))
+        self.soundbar_ask_cb.setChecked(settings.value("audio/soundbar_ask", True, type=bool))
         enabled = settings.value("audio/spdif_codecs", ",".join(c for c, _n in SPDIF_CODECS))
         for key, cb in self.codec_cbs.items():
             cb.setChecked(key in str(enabled).split(","))
@@ -569,6 +578,7 @@ class SettingsDialog(QDialog):
         s.setValue("audio/passthrough", self.spdif_cb.isChecked())
         s.setValue("audio/ac3_encode", self.ac3_cb.isChecked())
         s.setValue("audio/follow_system_volume", self.follow_cb.isChecked())
+        s.setValue("audio/soundbar_ask", self.soundbar_ask_cb.isChecked())
         s.setValue("audio/track_pref", self.track_cb.currentData())
         s.setValue("viz/follow_gain", self.viz_gain_cb.isChecked())
         s.setValue("normalize/mode", self.norm_cb.currentData())
