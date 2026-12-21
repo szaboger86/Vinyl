@@ -3,5 +3,5 @@
 
 APP_NAME = "Vinyl"
 APP_ID = "vinyl"  # az adat-, beállítás- és cache-mappák neve (lásd app_paths.py)
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 APP_CHANNEL = "Stabil verzió"
