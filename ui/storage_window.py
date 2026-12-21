@@ -172,8 +172,7 @@ class _FieldDelegate(QStyledItemDelegate):
         if key is None or index.parent().isValid():
             return None
         editor = QLineEdit(parent)
-        # a globális QLineEdit-stílus belső margója a cellában levágná a szöveget
-        editor.setStyleSheet("QLineEdit { padding: 0px 6px; }")
+        editor.setObjectName("cellEditor")  # kis belső margó, különben levágná a szöveget
         completer = QCompleter(self._window.registry.values(key), editor)
         completer.setCaseSensitivity(Qt.CaseInsensitive)
         completer.setFilterMode(Qt.MatchContains)
@@ -220,7 +219,7 @@ class StorageWindow(QWidget):
         lay.addLayout(head)
 
         self.tree = QTreeWidget()
-        self.tree.setObjectName("storage")  # saját stílus: látható kijelölés, fejléc (ui.style)
+        self.tree.setProperty("card", True)  # saját stílus: látható kijelölés, fejléc (ui.style)
         self.tree.setHeaderLabels(["Előadó", "Album", "Formátum", *(t for _k, t in FIELDS)])
         self.tree.setAlternatingRowColors(True)
         self.tree.setUniformRowHeights(True)

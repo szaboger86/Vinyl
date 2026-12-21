@@ -133,21 +133,37 @@ QTreeWidget#wishlist::indicator:checked {{ background: {ACCENT}; border-color: {
 QTreeWidget#wishlist QHeaderView::section {{
     background: transparent; color: {TEXT2}; border: none; padding: 2px 4px;
 }}
-QTreeWidget#storage {{
+QTreeWidget[card="true"] {{
     background: {BG1}; alternate-background-color: {BG0};
     border: 1px solid {LINE}; border-radius: 6px;
 }}
-QTreeWidget#storage::item {{ padding: 5px 8px; border: none; }}
-QTreeWidget#storage::item:hover {{ background: {LINE}; color: {TEXT0}; }}
-QTreeWidget#storage::item:selected {{ background: {sel_bg}; color: {TEXT0}; }}
-QTreeWidget#storage QHeaderView {{ background: {BG1}; border: none; }}
-QTreeWidget#storage QHeaderView::section {{
+QTreeWidget[card="true"]::item {{ padding: 5px 8px; border: none; }}
+QTreeWidget[card="true"]::item:hover {{ background: {LINE}; color: {TEXT0}; }}
+QTreeWidget[card="true"]::item:selected {{ background: {sel_bg}; color: {TEXT0}; }}
+QTreeWidget[card="true"] QHeaderView {{ background: {BG1}; border: none; }}
+QTreeWidget[card="true"] QHeaderView::section {{
     background: {BG1}; color: {TEXT2}; font-size: 11px; font-weight: 600;
     padding: 7px 8px; border: none; border-bottom: 1px solid {LINE};
     border-right: 1px solid {LINE};
 }}
-QTreeWidget#storage QHeaderView::section:last {{ border-right: none; }}
-QTreeWidget#storage QHeaderView::section:hover {{ color: {TEXT1}; }}
+QTreeWidget[card="true"] QHeaderView::section:last {{ border-right: none; }}
+QTreeWidget[card="true"] QHeaderView::section:hover {{ color: {TEXT1}; }}
+QTreeWidget[card="true"]::branch:hover {{ background: transparent; }}
+
+/* kulcs–érték táblázat (címkeszerkesztő): soronként vékony vonal, halvány kijelölés */
+QTableWidget#tagTable {{
+    background: transparent; border: none; outline: none;
+    selection-background-color: {sel_bg}; selection-color: {TEXT0};
+}}
+QTableWidget#tagTable::item {{ padding: 4px 8px; border: none; border-bottom: 1px solid {LINE}; }}
+QTableWidget#tagTable::item:hover {{ background: {BG2}; }}
+QTableWidget#tagTable::item:selected {{ background: {sel_bg}; color: {TEXT0}; }}
+
+/* cellán belüli szerkesztőmező: sötét háttér, borostyán keret */
+QLineEdit#cellEditor {{
+    background: {BG0}; color: {TEXT0}; border: 1px solid {ACCENT}; border-radius: 3px;
+    padding: 0px 6px; selection-background-color: {ACCENT_DIM}; selection-color: {TEXT0};
+}}
 QStackedWidget {{ background: transparent; }}
 
 QWidget:disabled {{ color: {TEXT2}; }}
