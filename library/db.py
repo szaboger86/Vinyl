@@ -175,6 +175,12 @@ class Library:
                FROM tracks GROUP BY group_artist, album, format"""
         ).fetchall()
 
+    def track_by_path(self, path: str) -> dict | None:
+        """Egy szám összes tárolt adata (oszlopnév -> érték), vagy None, ha nincs a tárban."""
+        cur = self.conn.execute("SELECT * FROM tracks WHERE path = ?", (path,))
+        row = cur.fetchone()
+        return dict(zip((d[0] for d in cur.description), row)) if row else None
+
     def folder_rows(self, query: str = "") -> list[tuple[str, str]]:
         """(útvonal, formátum) minden találathoz – ebből épül a mappafa."""
         cond, args = self._filter(query)

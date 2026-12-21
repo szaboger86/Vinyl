@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QRadioButton,
     QScrollArea,
+    QSlider,
     QSpinBox,
     QStackedWidget,
     QVBoxLayout,
@@ -88,14 +89,18 @@ class SettingsDialog(QDialog):
 
     def __init__(self, settings, tray_available: bool, parent=None,
                  audio_devices: list[dict] | None = None, page: str | None = None,
-                 folders_panel: QWidget | None = None) -> None:
+                 folders_panel: QWidget | None = None, preview_cover=None) -> None:
         """folders_panel: a Zenetár oldal tartalma (a főablak adja, mert ő végzi a beolvasást).
+
+        preview_cover(látszik, átlátszatlanság): az infópanel háttérborítójának azonnali
+        előnézete – a kapcsoló és a csúszka nem az OK-ra, hanem rögtön hat; Mégse visszaállítja.
 
         A gombsor mellett a zenetár beolvasásának állapota bármelyik oldalon látszik
         (scan_indicator – a főablak frissíti)."""
         super().__init__(parent)
         self._settings = settings
         self._devices = audio_devices or []
+        self._preview_cover = preview_cover
         self.setWindowTitle("Beállítások")
         self.setModal(True)
         self.setMinimumSize(620, 480)
@@ -126,6 +131,37 @@ class SettingsDialog(QDialog):
             g.addSpacing(10)
             g.addWidget(_hint("Ezen a rendszeren nem érhető el a tálca, ezért ezek a beállítások "
                               "most nem használhatók."))
+        g.addSpacing(10)
+        self.web_info_cb = QCheckBox("Zenei infók letöltése az internetről")
+        g.addWidget(self.web_info_cb)
+        g.addWidget(_hint("A jobb panel alján megjelenik a lejátszott szám előadójáról, albumáról "
+                          "és magáról a számról szóló leírás a MusicBrainzről és a Wikipédiáról "
+                          "(előbb magyarul, ha nincs, angolul); ha nincs leírás, a fájl címkéi. "
+                          "Ehhez a program elküldi nekik az előadó, az album és a szám nevét. "
+                          "Kikapcsolva az infó rész eltűnik, és a Lejátszási lista tölti ki a helyét.", 24))
+        g.addSpacing(6)
+        self.info_cover_cb = QCheckBox("Albumborító megjelenítése a háttérben")
+        cover_row = QHBoxLayout()
+        cover_row.setContentsMargins(24, 0, 0, 0)
+        cover_row.addWidget(self.info_cover_cb)
+        cover_row.addStretch(1)
+        g.addLayout(cover_row)
+        opacity_row = QHBoxLayout()
+        opacity_row.setContentsMargins(48, 0, 0, 0)
+        self.opacity_lbl = QLabel("Erőssége:")
+        self.opacity_sl = QSlider(Qt.Horizontal)
+        self.opacity_sl.setRange(2, 40)
+        self.opacity_sl.setMaximumWidth(220)
+        self.opacity_val = QLabel()
+        self.opacity_val.setMinimumWidth(40)
+        opacity_row.addWidget(self.opacity_lbl)
+        opacity_row.addWidget(self.opacity_sl)
+        opacity_row.addWidget(self.opacity_val)
+        opacity_row.addStretch(1)
+        g.addLayout(opacity_row)
+        g.addWidget(_hint("Az album borítója halványan, vízjelként a szöveg mögött. A kapcsoló és "
+                          "a csúszka azonnal hat, így közben látod az eredményt; a Mégse visszaállítja.",
+                          48))
         g.addStretch(1)
         _add_page(pages, general)
         names.append("Általános")
@@ -133,6 +169,16 @@ class SettingsDialog(QDialog):
         self.tray_cb.setChecked(settings.value("options/tray_icon", False, type=bool))
         self.close_cb.setChecked(settings.value("options/close_to_tray", False, type=bool))
         self.notify_cb.setChecked(settings.value("options/notify_track", True, type=bool))
+        self.web_info_cb.setChecked(settings.value("options/web_info", True, type=bool))
+        self._cover_orig = (settings.value("options/info_cover", True, type=bool),
+                            settings.value("options/info_cover_opacity", 10, type=int))
+        self.info_cover_cb.setChecked(self._cover_orig[0])
+        self.opacity_sl.setValue(self._cover_orig[1])
+        self.opacity_val.setText(f"{self._cover_orig[1]} %")
+        self.web_info_cb.toggled.connect(lambda _on: self._update_cover_rows())
+        self.info_cover_cb.toggled.connect(lambda _on: self._cover_changed())
+        self.opacity_sl.valueChanged.connect(lambda _v: self._cover_changed())
+        self._update_cover_rows()
         # a „Bezárás a tálcára” csak akkor kapcsolható, ha van tálcaikon
         self.tray_cb.setEnabled(tray_available)
         self.close_cb.setEnabled(tray_available and self.tray_cb.isChecked())
@@ -447,6 +493,25 @@ class SettingsDialog(QDialog):
         lay.addLayout(footer)
         self.nav = nav  # (a próbákhoz is kényelmes)
 
+    def _update_cover_rows(self) -> None:
+        web = self.web_info_cb.isChecked()
+        self.info_cover_cb.setEnabled(web)
+        on = web and self.info_cover_cb.isChecked()
+        for w in (self.opacity_lbl, self.opacity_sl, self.opacity_val):
+            w.setEnabled(on)
+
+    def _cover_changed(self) -> None:
+        """A háttérborító beállítása rögtön látszik az infópanelen (előnézet)."""
+        self.opacity_val.setText(f"{self.opacity_sl.value()} %")
+        self._update_cover_rows()
+        if self._preview_cover:
+            self._preview_cover(self.info_cover_cb.isChecked(), self.opacity_sl.value())
+
+    def reject(self) -> None:
+        if self._preview_cover:  # Mégse: az előnézet visszaáll a mentett értékre
+            self._preview_cover(*self._cover_orig)
+        super().reject()
+
     def _update_norm_rows(self) -> None:
         mode = self.norm_cb.currentData()
         for w in (self.target_lbl, self.target_sp):
@@ -493,6 +558,9 @@ class SettingsDialog(QDialog):
         s.setValue("options/tray_icon", self.tray_cb.isChecked())
         s.setValue("options/close_to_tray", self.close_cb.isChecked())
         s.setValue("options/notify_track", self.notify_cb.isChecked())
+        s.setValue("options/web_info", self.web_info_cb.isChecked())
+        s.setValue("options/info_cover", self.info_cover_cb.isChecked())
+        s.setValue("options/info_cover_opacity", self.opacity_sl.value())
         if (self.backend_cb.currentData() != s.value("audio/backend", "auto")
                 or (self.device_cb.currentData() or "auto") != s.value("audio/device", "auto")):
             s.remove("audio/direct_name")  # kézzel más kimenet: már nem a „közvetlenül a soundbarra” mód

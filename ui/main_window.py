@@ -71,6 +71,7 @@ from ui.audio_popup import AudioOutputPopup
 from ui.equalizer_panel import EqualizerPanel, EqualizerWindow
 from ui.folder_tree import fill_tree
 from ui.icons import app_icon
+from ui.info_panel import InfoPanel
 from ui.notifier import TrackNotifier
 from ui.playlist_widget import PlaylistList
 from ui.track_table import ROLE_TRACKS, TrackList, split_mka_name, tracks_from_label
@@ -1167,6 +1168,15 @@ class MainWindow(QMainWindow):
         self.tray.setVisible(show)
         # tálcaikon nélkül a bezárás a tálcára kizárná magát az ablakból: csak akkor él, ha látszik az ikon
         self._close_to_tray = show and self.settings.value("options/close_to_tray", False, type=bool)
+        self._apply_info_settings()
+
+    def _apply_info_settings(self) -> None:
+        """Infópanel: látszik-e (a letöltés be van-e kapcsolva) és a háttérborító beállítása."""
+        web = self.settings.value("options/web_info", True, type=bool)
+        self.info_panel.set_web_enabled(web)
+        self.info_section.setVisible(web)
+        self.info_panel.set_watermark(self.settings.value("options/info_cover", True, type=bool),
+                                      self.settings.value("options/info_cover_opacity", 10, type=int))
 
     # ---------- állapotsor: az audio kimenet ----------
     def _build_status_bar(self) -> None:
@@ -1347,7 +1357,8 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(self.settings, QSystemTrayIcon.isSystemTrayAvailable(), self,
                                 audio_devices=self.player.audio_devices() if self.player else None,
                                 page=page if isinstance(page, str) else None,
-                                folders_panel=self.folders_panel)
+                                folders_panel=self.folders_panel,
+                                preview_cover=self.info_panel.set_watermark)
         self.settings_dialog = dialog
         if self.worker is None:
             self._scan_state = (False, "", 0, 0)  # a korábbi eredmény már nem érdekes
@@ -1421,6 +1432,7 @@ class MainWindow(QMainWindow):
         self._set_format_badge(self._badge_paths)  # a címke színe is témafüggő
         self.reload_library()                  # a listák ikonjai újra készülnek
         self.visualizer.update()
+        self.info_panel.refresh_style()
 
     def _notification_cover(self, t: dict) -> str:
         """Az értesítéshez a borító képfájlként (a gyorsítótár-mappában, a legutóbbi 20 marad)."""
@@ -1552,20 +1564,10 @@ class MainWindow(QMainWindow):
         blay.addWidget(lbl2)
         blay.addWidget(separator())
 
-        info = QWidget()
-        ilay = QVBoxLayout(info)
-        ilay.setContentsMargins(14, 12, 14, 12)
-        self.info_cover = QLabel()
-        self.info_cover.setPixmap(cover_pixmap(*COVER_COLORS[1], 150))
-        self.info_cover.setFixedSize(150, 150)
-        ilay.addWidget(self.info_cover, 0, Qt.AlignHCenter)
-        text = QLabel("Itt lesz majd az előadóról és az albumról szóló, "
-                      "internetről letöltött leírás.")
-        text.setObjectName("dim")
-        text.setWordWrap(True)
-        ilay.addWidget(text)
-        ilay.addStretch(1)
-        blay.addWidget(info, 1)
+        self.info_panel = InfoPanel()
+        blay.addWidget(self.info_panel, 1)
+        self.info_section = bottom  # kikapcsolt infónál rejtve: a Lejátszási lista tölti ki a helyét
+        self._apply_info_settings()
 
         self.right_splitter = QSplitter(Qt.Vertical)
         self.right_splitter.setChildrenCollapsible(False)
@@ -1924,7 +1926,7 @@ class MainWindow(QMainWindow):
             self.tray.setToolTip(f"Vinyl\n{t['title']} — {t['artist']}")
         self._notify_track(t)
         self.np_cover.setPixmap(cover_for(t["album"], 46, t["path"]))
-        self.info_cover.setPixmap(cover_for(t["album"], 150, t["path"]))
+        self.info_panel.show_track(t, self.library.track_by_path(t["path"]))
         self.time_left.setText("0:00")
         self.seek_slider.setValue(0)
 
