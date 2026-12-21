@@ -66,8 +66,9 @@ def _get_json(url: str, retries: int = 3) -> dict:
     raise Offline(url)
 
 
-def _mb(path: str, **params) -> dict:
-    """MusicBrainz-kérés, legfeljebb másodpercenként egy."""
+def _mb(path: str, _retries: int = 3, **params) -> dict:
+    """MusicBrainz-kérés, legfeljebb másodpercenként egy. _retries: túlterheltség (503)
+    esetén ennyiszer próbálja újra."""
     global _mb_last
     params["fmt"] = "json"
     url = f"{MB_API}/{path}?{urllib.parse.urlencode(params)}"
@@ -76,7 +77,7 @@ def _mb(path: str, **params) -> dict:
         if wait > 0:
             time.sleep(wait)
         try:
-            return _get_json(url)
+            return _get_json(url, _retries)
         finally:
             _mb_last = time.monotonic()
 

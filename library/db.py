@@ -1,10 +1,13 @@
 """A zenetár SQLite-adatbázisa (cache): mappák és számok."""
 
 import sqlite3
+import time
 import unicodedata
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from app_paths import DATA_DIR
+from library.covers import album_dir
 
 DB_PATH = DATA_DIR / "library.db"
 
@@ -32,6 +35,11 @@ CREATE TABLE IF NOT EXISTS tracks (
     missing      INTEGER NOT NULL DEFAULT 0   -- 1: a legutóbbi beolvasáskor nem volt a lemezen
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_group ON tracks(group_artist, album);
+-- albummappák, amelyekhez az interneten nem volt borító: az automatikus keresés kihagyja őket
+CREATE TABLE IF NOT EXISTS cover_misses (
+    dir  TEXT PRIMARY KEY,
+    time REAL NOT NULL
+);
 """
 
 
@@ -112,6 +120,37 @@ class Library:
             n += self.conn.execute("DELETE FROM tracks WHERE path = ?", (path,)).rowcount
         self.conn.commit()
         return n
+
+    # ---------- borítókezelő ----------
+    def album_dirs(self) -> list[tuple[str, str, str, int | None, int, str]]:
+        """Albummappánként: (mappa, előadó, album, év, számok száma, példa-fájl).
+
+        Az album itt mappát jelent (CD1/CD2 almappák a közös szülőmappába számítanak); ha egy
+        mappában több album címkéjű szám van, a leggyakoribb előadó és album látszik."""
+        groups = defaultdict(list)
+        for path, artist, album, year in self.conn.execute(
+                "SELECT path, group_artist, album, year FROM tracks WHERE missing = 0"):
+            groups[album_dir(path)].append((path, artist, album, year))
+        result = []
+        for directory, rows in groups.items():
+            artist, album = Counter((r[1], r[2]) for r in rows).most_common(1)[0][0]
+            years = [r[3] for r in rows if r[3]]
+            result.append((directory, artist, album, min(years) if years else None, len(rows),
+                           min(r[0] for r in rows)))
+        return sorted(result, key=lambda r: (fold(r[1]), r[3] or 9999, fold(r[2])))
+
+    def cover_misses(self) -> set[str]:
+        """Albummappák, amelyekhez korábban nem volt borító az interneten."""
+        return {d for (d,) in self.conn.execute("SELECT dir FROM cover_misses")}
+
+    def mark_cover_miss(self, directory: str) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO cover_misses(dir, time) VALUES (?, ?)",
+                          (directory, time.time()))
+        self.conn.commit()
+
+    def clear_cover_miss(self, directories: list[str]) -> None:
+        self.conn.executemany("DELETE FROM cover_misses WHERE dir = ?", [(d,) for d in directories])
+        self.conn.commit()
 
     def folder_stats(self) -> list[tuple[int, str, int, int, float]]:
         """(id, útvonal, számok száma, méret bájtban, hossz mp) minden felvett mappára."""

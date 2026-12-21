@@ -58,7 +58,7 @@ from library.scanner import rescan_files
 from library.storage import StorageRegistry
 from library.tags import is_writable
 from library.wishlist import Wishlist
-from library.worker import ScanWorker
+from library.worker import CoverSearchWorker, ScanWorker
 from player.engine import MPV_ERROR, Player
 from player.hdmi import alsa_device_for
 
@@ -79,6 +79,7 @@ from ui.notifier import TrackNotifier
 from ui.playlist_widget import PlaylistList
 from ui.track_table import ROLE_TRACKS, TrackList, split_mka_name, tracks_from_label
 from ui.settings_dialog import BACKENDS, SettingsDialog, audio_output_args
+from ui.cover_manager import CoverManagerWindow
 from ui.storage_window import StorageWindow
 from ui.tag_editor import TagEditor, TagEditorDialog
 from ui.library_folders import LibraryFoldersPanel
@@ -232,6 +233,8 @@ class MainWindow(QMainWindow):
         self.folders_panel: LibraryFoldersPanel | None = None  # csak amíg a Beállítások nyitva
         self.settings_dialog: SettingsDialog | None = None
         self.storage_window: StorageWindow | None = None  # első megnyitáskor jön létre
+        self.cover_window: CoverManagerWindow | None = None  # első megnyitáskor jön létre
+        self.cover_worker: CoverSearchWorker | None = None  # borítók keresése az interneten
         self.tag_dialog: TagEditorDialog | None = None
         self._scan_state = (False, "", 0, 0)  # (fut-e, felirat, kész, összes) – a Beállításoknak
         self.current_artist: str | None = None
@@ -438,6 +441,9 @@ class MainWindow(QMainWindow):
         storage_action = QAction("Zenék tárolása…", self)
         storage_action.triggered.connect(self._open_storage)
         tools_menu.addAction(storage_action)
+        covers_action = QAction("Borítókezelő…", self)
+        covers_action.triggered.connect(self._open_cover_manager)
+        tools_menu.addAction(covers_action)
         tag_action = QAction("Tag szerkesztő…", self)
         tag_action.triggered.connect(self._open_tag_dialog)
         tools_menu.addAction(tag_action)
@@ -778,7 +784,10 @@ class MainWindow(QMainWindow):
         if self.folders_panel:
             self.folders_panel.refresh()
         self._refresh_storage_window()
+        self._refresh_cover_window()
         self._show_scan_state(False, f"Zenetár beolvasása – {msg[0].lower()}{msg[1:]}")
+        if self.settings.value("covers/auto_search", False, type=bool):
+            self._start_cover_search()
 
     def _scan_folder_started(self, path: str) -> None:
         self._scan_folder = path
@@ -808,6 +817,80 @@ class MainWindow(QMainWindow):
     def _refresh_storage_window(self) -> None:
         if self.storage_window is not None and self.storage_window.isVisible():
             self.storage_window.refresh()
+
+    # ---------- borítókezelő ----------
+    def _open_cover_manager(self) -> None:
+        """Eszközök → Borítókezelő: az albumok borítóállapota, letöltés, csere, törlés."""
+        if self.cover_window is None:
+            self.cover_window = CoverManagerWindow(self.library, self.settings, self)
+            self.cover_window.covers_changed.connect(self._covers_changed)
+            self.cover_window.auto_requested.connect(self._start_cover_search)
+            self.cover_window.auto_stop_requested.connect(self._stop_cover_search)
+            if self.cover_worker is not None:
+                self.cover_window.set_auto_state(True, "Keresés…")
+        self.cover_window.show()  # a megjelenéskor frissül
+        self.cover_window.raise_()
+        self.cover_window.activateWindow()
+
+    def _refresh_cover_window(self) -> None:
+        if self.cover_window is not None and self.cover_window.isVisible():
+            self.cover_window.refresh()
+
+    def _covers_changed(self) -> None:
+        """Borító került a lemezre vagy a Lomtárba: a listák és a borítók frissítése."""
+        forget_covers()
+        _cover_cache.clear()
+        self.reload_library()
+
+    def _start_cover_search(self) -> None:
+        """Borítók keresése a borító nélküli albumokhoz (beolvasás után vagy a Borítókezelőből)."""
+        if self.cover_worker is not None:
+            return
+        if self.worker is not None:
+            if self.cover_window is not None:
+                self.cover_window.set_auto_state(False, "A borítókeresés a zenetár beolvasása után "
+                                                    "indítható.", "warning")
+            return
+        self.cover_worker = CoverSearchWorker()
+        self.cover_worker.progress.connect(self._cover_search_progress)
+        self.cover_worker.finished_search.connect(self._cover_search_finished)
+        if self.cover_window is not None:
+            self.cover_window.set_auto_state(True, "Keresés indul…")
+        self.cover_worker.start()
+
+    def _stop_cover_search(self) -> None:
+        if self.cover_worker is not None:
+            self.cover_worker.stop()
+            if self.cover_window is not None:
+                self.cover_window.set_auto_state(True, "Leállítás…")
+
+    def _cover_search_progress(self, done: int, total: int, album: str) -> None:
+        if self.cover_window is not None:
+            self.cover_window.set_auto_state(True, f"Borítókeresés: {done} / {total}\n{album}")
+
+    def _cover_search_finished(self, stats) -> None:
+        self.cover_worker.wait()
+        self.cover_worker = None
+        parts = [f"{stats.saved} letöltve"]
+        if stats.not_found:
+            parts.append(f"{stats.not_found} nincs találat")
+        if stats.failed:
+            parts.append(f"{stats.failed} kimaradt (legközelebb újra)")
+        msg = "Borítók: " + ", ".join(parts)
+        if stats.offline:
+            msg += " (megszakadt: nincs hálózat)"
+        LOG.info(msg)
+        if stats.saved or stats.not_found or stats.failed or stats.offline:
+            self.statusBar().showMessage(msg, 10000)
+        if stats.saved:
+            self._covers_changed()
+        if self.cover_window is not None:
+            # piros: megszakadt (nincs hálózat); borostyán: volt kihagyott album;
+            # fehér: csak „nincs találat” volt; zöld: minden megvan
+            kind = ("error" if stats.offline else "warning" if stats.failed
+                    else "neutral" if stats.not_found and not stats.saved else "success")
+            self.cover_window.set_auto_state(False, msg, kind)
+            self._refresh_cover_window()
 
     # ---------- tagszerkesztő ----------
     def _edit_tags(self, paths: list[str], skipped: int = 0) -> None:
@@ -1635,6 +1718,9 @@ class MainWindow(QMainWindow):
         if self.worker:
             self.worker.stop()
             self.worker.wait()
+        if self.cover_worker:
+            self.cover_worker.stop()
+            self.cover_worker.wait()  # legfeljebb az épp futó letöltés idejéig vár
         # bezáráskor a listák már ne kérdezzenek az (épp lezárt) adatbázisból
         self._icon_timer.stop()
         for w in (self.artist_list, self.album_list, self.folder_tree, self.album_grid):
@@ -2069,6 +2155,7 @@ class MainWindow(QMainWindow):
         _cover_cache.clear()
         self.reload_library()
         self._refresh_storage_window()
+        self._refresh_cover_window()
 
     # ---------- sorrend: kevert / ismétlés ----------
     def _rebuild_order(self, current: int) -> None:
