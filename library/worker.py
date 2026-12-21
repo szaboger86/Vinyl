@@ -1,9 +1,14 @@
 """Háttérszál a beolvasáshoz, hogy az ablak közben ne fagyjon le."""
 
+import logging
+import os
+
 from PySide6.QtCore import QThread, Signal
 
 from library.db import Library
 from library.scanner import ScanStats, scan_folder
+
+LOG = logging.getLogger("vinyl.library")
 
 
 class ScanWorker(QThread):
@@ -29,6 +34,11 @@ class ScanWorker(QThread):
                     continue
                 if self._stop:
                     break
+                if not os.path.isdir(path):
+                    # pl. lecsatolt külső lemez: különben minden száma „eltűntnek” látszana és törlődne
+                    LOG.warning("A tármappa nem elérhető, kimarad: %s", path)
+                    total.unavailable += 1
+                    continue
                 self.folder_started.emit(path)
                 s = scan_folder(lib, fid, path, self.progress.emit, lambda: self._stop)
                 total.new_or_changed += s.new_or_changed

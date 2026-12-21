@@ -1,4 +1,4 @@
-"""A Beállítások ablak: Általános, Lejátszás, Audió, Naplózás és Megjelenés fül."""
+"""A Beállítások ablak: Általános, Zenetár, Lejátszás, Audió, Naplózás és Megjelenés fül."""
 
 import re
 
@@ -6,7 +6,6 @@ from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QButtonGroup,
-    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -18,6 +17,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QRadioButton,
     QScrollArea,
+    QSlider,
     QSpinBox,
     QStackedWidget,
     QVBoxLayout,
@@ -25,6 +25,9 @@ from PySide6.QtWidgets import (
 )
 
 import app_log
+from ui import style
+from ui.toggle_switch import ToggleSwitch
+from ui.library_folders import ScanIndicator
 
 
 # hangerő-kiegyenlítés módjai
@@ -63,6 +66,55 @@ def _hint(text: str, indent: int = 0) -> QLabel:
     return label
 
 
+def _sep() -> QFrame:
+    line = QFrame()
+    line.setObjectName("sep")
+    line.setFixedHeight(1)
+    return line
+
+
+def _switch(lay: QVBoxLayout, title: str, hint: str = "", indent: int = 0,
+            sep: bool = True) -> ToggleSwitch:
+    """Beállítás-sor: balra a cím (alatta halványan a súgó), jobbra a be/ki csúszka.
+    A címre vagy a súgóra kattintás is kapcsol. indent: alárendelt beállítás beljebb."""
+    row = QWidget()
+    h = QHBoxLayout(row)
+    h.setContentsMargins(indent, 6, 0, 6)
+    h.setSpacing(18)
+    text = QVBoxLayout()
+    text.setSpacing(3)
+    label = QLabel(title)
+    label.setWordWrap(True)
+    text.addWidget(label)
+    labels = [label]
+    if hint:
+        labels.append(_hint(hint))
+        text.addWidget(labels[-1])
+    h.addLayout(text, 1)
+    switch = ToggleSwitch()
+    h.addWidget(switch, 0, Qt.AlignTop)
+    switch.link_labels(*labels)
+    lay.addWidget(row)
+    if sep:
+        lay.addWidget(_sep())
+    return switch
+
+
+def _chip(name: str) -> QPushButton:
+    """Kattintható címke (be/ki) a több is választható listákhoz. Bekapcsolva „✓” áll előtte;
+    a szélessége a pipás változathoz igazodik, így kattintáskor nem ugrál a sor."""
+    chip = QPushButton(name)
+    chip.setObjectName("chip")
+    chip.setCheckable(True)
+    chip.setCursor(Qt.PointingHandCursor)
+    chip.toggled.connect(lambda on: chip.setText(f"✓ {name}" if on else name))
+    chip.setText(f"✓ {name}")
+    chip.ensurePolished()
+    chip.setFixedWidth(chip.sizeHint().width())
+    chip.setText(name)
+    return chip
+
+
 def _add_page(stack: QStackedWidget, page: QWidget) -> None:
     """Az oldal görgethető dobozban kerül a veremre: hosszú oldalon sem vágódik le a szöveg."""
     scroll = QScrollArea()
@@ -86,40 +138,73 @@ class SettingsDialog(QDialog):
     """Az értékeket csak az OK menti el; a Mégse eldobja a módosításokat."""
 
     def __init__(self, settings, tray_available: bool, parent=None,
-                 audio_devices: list[dict] | None = None, page: str | None = None) -> None:
+                 audio_devices: list[dict] | None = None, page: str | None = None,
+                 folders_panel: QWidget | None = None, preview_cover=None,
+                 preview_theme=None) -> None:
+        """folders_panel: a Zenetár oldal tartalma (a főablak adja, mert ő végzi a beolvasást).
+
+        preview_cover(látszik, átlátszatlanság): az infópanel háttérborítójának azonnali
+        előnézete – a kapcsoló és a csúszka nem az OK-ra, hanem rögtön hat; Mégse visszaállítja.
+        preview_theme(téma): a téma-csúszka ugyanígy azonnal hat („dark” / „light”).
+
+        A gombsor mellett a zenetár beolvasásának állapota bármelyik oldalon látszik
+        (scan_indicator – a főablak frissíti)."""
         super().__init__(parent)
         self._settings = settings
         self._devices = audio_devices or []
+        self._preview_cover = preview_cover
+        self._preview_theme = preview_theme
         self.setWindowTitle("Beállítások")
         self.setModal(True)
         self.setMinimumSize(620, 480)
-        self.resize(680, 680)
+        self.resize(760, 680)
 
         pages = QStackedWidget()
         names = []  # a bal oldali lista elemei, az oldalakkal egy sorrendben
 
         # ---------- Általános ----------
         general, g = _page()
-        self.tray_cb = QCheckBox("Tálcaikon megjelenítése")
-        self.close_cb = QCheckBox("Bezárás a tálcára")
-        g.addWidget(self.tray_cb)
-        g.addWidget(_hint("Ikon az értesítési területen (tálcán). Kattintásra elrejti vagy "
-                          "előhozza az ablakot, jobb kattintásra lejátszásvezérlő menü nyílik.", 24))
-        g.addSpacing(10)
-        g.addWidget(self.close_cb)
-        g.addWidget(_hint("Az ablak bezárásakor a program nem lép ki, hanem a tálcán fut tovább, "
-                          "és a zene szól. Kilépés: a tálcaikon menüjéből vagy a Fájl → Kilépés "
-                          "(Ctrl+Q) menüpontból.", 24))
-        g.addSpacing(10)
-        self.notify_cb = QCheckBox("Értesítés új számnál")
-        g.addWidget(self.notify_cb)
-        g.addWidget(_hint("Ha a program ablaka nincs az előtérben (minimalizálva van, a tálcán fut, "
-                          "vagy másik program van elöl), a következő szám indulásakor értesítést "
-                          "kapsz a számról: címmel, előadóval és borítóval.", 24))
+        self.tray_cb = _switch(g, "Tálcaikon megjelenítése",
+                               "Ikon az értesítési területen (tálcán). Kattintásra elrejti vagy "
+                               "előhozza az ablakot, jobb kattintásra lejátszásvezérlő menü nyílik.")
+        self.close_cb = _switch(g, "Bezárás a tálcára",
+                                "Az ablak bezárásakor a program nem lép ki, hanem a tálcán fut "
+                                "tovább, és a zene szól. Kilépés: a tálcaikon menüjéből vagy a "
+                                "Fájl → Kilépés (Ctrl+Q) menüpontból.", indent=24)
+        self.notify_cb = _switch(g, "Értesítés új számnál",
+                                 "Ha a program ablaka nincs az előtérben (minimalizálva van, a "
+                                 "tálcán fut, vagy másik program van elöl), a következő szám "
+                                 "indulásakor értesítést kapsz a számról: címmel, előadóval és "
+                                 "borítóval.")
         if not tray_available:
-            g.addSpacing(10)
-            g.addWidget(_hint("Ezen a rendszeren nem érhető el a tálca, ezért ezek a beállítások "
+            g.addWidget(_hint("Ezen a rendszeren nem érhető el a tálca, ezért a tálcás beállítások "
                               "most nem használhatók."))
+            g.addWidget(_sep())
+        self.web_info_cb = _switch(g, "Zenei infók letöltése az internetről",
+                                   "A jobb panel alján megjelenik a lejátszott szám előadójáról, "
+                                   "albumáról és magáról a számról szóló leírás a MusicBrainzről és "
+                                   "a Wikipédiáról (előbb magyarul, ha nincs, angolul); ha nincs "
+                                   "leírás, a fájl címkéi. Ehhez a program elküldi nekik az előadó, "
+                                   "az album és a szám nevét. Kikapcsolva az infó rész eltűnik, és "
+                                   "a Lejátszási lista tölti ki a helyét.")
+        self.info_cover_cb = _switch(g, "Albumborító megjelenítése a háttérben",
+                                     "Az album borítója halványan, vízjelként a szöveg mögött. A "
+                                     "kapcsoló és a csúszka azonnal hat, így közben látod az "
+                                     "eredményt; a Mégse visszaállítja.", indent=24, sep=False)
+        opacity_row = QHBoxLayout()
+        opacity_row.setContentsMargins(24, 0, 0, 6)
+        self.opacity_lbl = QLabel("Erőssége:")
+        self.opacity_sl = QSlider(Qt.Horizontal)
+        self.opacity_sl.setRange(2, 40)
+        self.opacity_sl.setMaximumWidth(220)
+        self.opacity_val = QLabel()
+        self.opacity_val.setMinimumWidth(40)
+        opacity_row.addWidget(self.opacity_lbl)
+        opacity_row.addWidget(self.opacity_sl)
+        opacity_row.addWidget(self.opacity_val)
+        opacity_row.addStretch(1)
+        g.addLayout(opacity_row)
+        g.addWidget(_sep())
         g.addStretch(1)
         _add_page(pages, general)
         names.append("Általános")
@@ -127,11 +212,28 @@ class SettingsDialog(QDialog):
         self.tray_cb.setChecked(settings.value("options/tray_icon", False, type=bool))
         self.close_cb.setChecked(settings.value("options/close_to_tray", False, type=bool))
         self.notify_cb.setChecked(settings.value("options/notify_track", True, type=bool))
+        self.web_info_cb.setChecked(settings.value("options/web_info", True, type=bool))
+        self._cover_orig = (settings.value("options/info_cover", True, type=bool),
+                            settings.value("options/info_cover_opacity", 10, type=int))
+        self.info_cover_cb.setChecked(self._cover_orig[0])
+        self.opacity_sl.setValue(self._cover_orig[1])
+        self.opacity_val.setText(f"{self._cover_orig[1]} %")
+        self.web_info_cb.toggled.connect(lambda _on: self._update_cover_rows())
+        self.info_cover_cb.toggled.connect(lambda _on: self._cover_changed())
+        self.opacity_sl.valueChanged.connect(lambda _v: self._cover_changed())
+        self._update_cover_rows()
         # a „Bezárás a tálcára” csak akkor kapcsolható, ha van tálcaikon
         self.tray_cb.setEnabled(tray_available)
         self.close_cb.setEnabled(tray_available and self.tray_cb.isChecked())
         self.tray_cb.toggled.connect(
             lambda on: self.close_cb.setEnabled(tray_available and on))
+
+        # ---------- Zenetár ----------
+        if folders_panel is not None:
+            lib_page, lp = _page()
+            lp.addWidget(folders_panel, 1)
+            _add_page(pages, lib_page)
+            names.append("Zenetár")
 
         # ---------- Lejátszás ----------
         play, pl = _page()
@@ -207,12 +309,12 @@ class SettingsDialog(QDialog):
         pl.addWidget(_hint("A csúszka 100%-a legfeljebb ekkora tényleges hangerőt ad (a csúszka "
                            "ennek arányában működik). Véd attól, hogy egy véletlen mozdulat "
                            "túl hangos hangot adjon.", 0))
-        self.safe_cb = QCheckBox("Passthrough kimenetre váltáskor a lejátszás szünetel")
+        pl.addSpacing(6)
+        self.safe_cb = _switch(pl, "Passthrough kimenetre váltáskor a lejátszás szünetel",
+                               "Nyers bitstream (passthrough) kimenetnél a hangerőt csak a soundbar "
+                               "szabályozza. A szünet alatt előbb lehalkíthatod, utána folytatod "
+                               "a lejátszást (▶).")
         self.safe_cb.setChecked(settings.value("audio/safe_switch", True, type=bool))
-        pl.addWidget(self.safe_cb)
-        pl.addWidget(_hint("Nyers bitstream (passthrough) kimenetnél a hangerőt csak a soundbar "
-                           "szabályozza. A szünet alatt előbb lehalkíthatod, utána folytatod "
-                           "a lejátszást (▶).", 24))
         pl.addStretch(1)
         _add_page(pages, play)
         names.append("Lejátszás")
@@ -240,31 +342,31 @@ class SettingsDialog(QDialog):
                            "Ha az új kimenet nem nyitható meg, a program visszaáll az "
                            "automatikusra.", 0))
         au.addSpacing(14)
-        self.spdif_cb = QCheckBox("Passthrough (bitstream) engedélyezése")
-        au.addWidget(self.spdif_cb)
+        self.spdif_cb = _switch(au, "Passthrough (bitstream) engedélyezése",
+                                "A tömörített hangsávot (AC3, DTS…) feldolgozás nélkül küldi az "
+                                "erősítőnek, például HDMI-n. Zenefájloknál (MP3, FLAC) nincs hatása. "
+                                "Bekapcsolt Equalizer mellett nem működik, és nem minden kimenet "
+                                "támogatja (ALSA/HDMI eszközzel a legmegbízhatóbb).", sep=False)
+        self.codecs_lbl = _hint("Átengedett formátumok (kattintással ki/be):")
+        au.addWidget(self.codecs_lbl)
         codecs = QHBoxLayout()
-        codecs.setContentsMargins(24, 0, 0, 0)
+        codecs.setContentsMargins(0, 2, 0, 8)
+        codecs.setSpacing(8)
         self.codec_cbs = {}
         for key, name in SPDIF_CODECS:
-            cb = QCheckBox(name)
-            self.codec_cbs[key] = cb
-            codecs.addWidget(cb)
+            self.codec_cbs[key] = chip = _chip(name)
+            codecs.addWidget(chip)
         codecs.addStretch(1)
         au.addLayout(codecs)
-        au.addWidget(_hint("A tömörített hangsávot (AC3, DTS…) feldolgozás nélkül küldi az "
-                           "erősítőnek, például HDMI-n. Zenefájloknál (MP3, FLAC) nincs hatása. "
-                           "Bekapcsolt Equalizer mellett nem működik, és nem minden kimenet "
-                           "támogatja (ALSA/HDMI eszközzel a legmegbízhatóbb).", 24))
-        au.addSpacing(10)
-        self.ac3_cb = QCheckBox("Többcsatornás hang Dolby Digitalként (AC3, 640 kbps)")
-        au.addWidget(self.ac3_cb)
-        au.addWidget(_hint("A 3 vagy több csatornás hangot (DTS, DTS-HD, többcsatornás FLAC/PCM) "
-                           "menet közben Dolby Digital 5.1-be kódolja, és bitstreamként küldi. "
-                           "Soundbarhoz, amely Dolby-t fogad, de DTS-t vagy többcsatornás PCM-et "
-                           "nem. A stereo hang PCM marad; az Equalizer ebben a módban is működik. "
-                           "A passthrough-val együtt is bekapcsolható: a fent kijelölt kodekek "
-                           "változatlanul mennek át, a többi kódolva.", 24))
-        au.addSpacing(10)
+        au.addWidget(_sep())
+        self.ac3_cb = _switch(au, "Többcsatornás hang Dolby Digitalként (AC3, 640 kbps)",
+                              "A 3 vagy több csatornás hangot (DTS, DTS-HD, többcsatornás FLAC/PCM) "
+                              "menet közben Dolby Digital 5.1-be kódolja, és bitstreamként küldi. "
+                              "Soundbarhoz, amely Dolby-t fogad, de DTS-t vagy többcsatornás PCM-et "
+                              "nem. A stereo hang PCM marad; az Equalizer ebben a módban is működik. "
+                              "A passthrough-val együtt is bekapcsolható: a fent kijelölt kodekek "
+                              "változatlanul mennek át, a többi kódolva.")
+        au.addSpacing(6)
         row = QHBoxLayout()
         row.addWidget(QLabel("Többsávos fájlnál (pl. MKA) előnyben:"))
         self.track_cb = QComboBox()
@@ -276,22 +378,29 @@ class SettingsDialog(QDialog):
         au.addWidget(_hint("Egy MKA-ban több hangsáv lehet (például DTS 5.1 és FLAC 2.0). Itt "
                            "dönthető el, melyik szóljon alapból; lejátszás közben az állapotsor "
                            "hangsáv-gombjával átválthatsz. A beállítás a következő számtól érvényes.", 0))
-        au.addSpacing(10)
-        self.follow_cb = QCheckBox("Rendszerhangerő követése Dolby Digital (AC3) módban")
-        au.addWidget(self.follow_cb)
-        au.addWidget(_hint("A bitstream megkerüli a Linux hangrendszerét, ezért a soundbar "
-                           "PipeWire-hangereje (és az Easy Effects) rá nem hat. Bekapcsolva a "
-                           "program a kódolás előtt maga alkalmazza a soundbar rendszerhangerejét, "
-                           "és követi, ha a rendszer hangerőszabályzóján változtatod. Így ugyanaz "
-                           "a soundbar-hangerő ugyanolyan hangos, mint PCM-nél. Csak közvetlen "
-                           "(ALSA) kimenetnél működik.", 24))
+        au.addSpacing(6)
+        au.addWidget(_sep())
+        self.follow_cb = _switch(au, "Rendszerhangerő követése Dolby Digital (AC3) módban",
+                                 "A bitstream megkerüli a Linux hangrendszerét, ezért a soundbar "
+                                 "PipeWire-hangereje (és az Easy Effects) rá nem hat. Bekapcsolva a "
+                                 "program a kódolás előtt maga alkalmazza a soundbar "
+                                 "rendszerhangerejét, és követi, ha a rendszer hangerőszabályzóján "
+                                 "változtatod. Így ugyanaz a soundbar-hangerő ugyanolyan hangos, "
+                                 "mint PCM-nél. Csak közvetlen (ALSA) kimenetnél működik.")
         self.spdif_warn = _hint("⚠ Automatikus vagy PipeWire kimenetnél a bitstream (passthrough, "
                                 "Dolby Digital) csak akkor megy át, ha a HDMI-kimeneten a "
                                 "rendszerben engedélyezve van (pavucontrol → Kimeneti eszközök → "
                                 "Speciális). Megbízhatóbb: ALSA hangrendszer, a HDMI-eszköz "
-                                "kiválasztásával. Ha a kimenet nem fogadja, a program PCM-re vált.", 24)
+                                "kiválasztásával. Ha a kimenet nem fogadja, a program PCM-re vált.")
         self.spdif_warn.setStyleSheet("color: #e0a030;")
         au.addWidget(self.spdif_warn)
+        self.soundbar_ask_cb = _switch(au, "Rákérdezés a soundbar bekapcsolására az első lejátszás előtt",
+                                       "Ha a program „közvetlenül a soundbarra” (ALSA) kimenettel "
+                                       "indul, az első lejátszás előtt egyszer megkérdezi, be van-e "
+                                       "kapcsolva a soundbar, és a zene csak kb. 3 mp-cel a válasz "
+                                       "után indul. Linux hangrendszernél nem kérdez. (A kikapcsolt "
+                                       "soundbart a program magától nem ismeri fel: készenlétben is "
+                                       "bejelentkezik a HDMI-n.)")
         au.addStretch(1)
         _add_page(pages, audio)
         names.append("Audió")
@@ -304,12 +413,14 @@ class SettingsDialog(QDialog):
         self.spdif_cb.setChecked(settings.value("audio/passthrough", False, type=bool))
         self.ac3_cb.setChecked(settings.value("audio/ac3_encode", False, type=bool))
         self.follow_cb.setChecked(settings.value("audio/follow_system_volume", True, type=bool))
+        self.soundbar_ask_cb.setChecked(settings.value("audio/soundbar_ask", True, type=bool))
         enabled = settings.value("audio/spdif_codecs", ",".join(c for c, _n in SPDIF_CODECS))
         for key, cb in self.codec_cbs.items():
             cb.setChecked(key in str(enabled).split(","))
             cb.setEnabled(self.spdif_cb.isChecked())
+        self.codecs_lbl.setEnabled(self.spdif_cb.isChecked())
         self.spdif_cb.toggled.connect(
-            lambda on: [cb.setEnabled(on) for cb in self.codec_cbs.values()])
+            lambda on: [w.setEnabled(on) for w in (*self.codec_cbs.values(), self.codecs_lbl)])
         for sig in (self.spdif_cb.toggled, self.ac3_cb.toggled, self.backend_cb.currentIndexChanged):
             sig.connect(lambda *_: self._update_spdif_warning())
         self._update_spdif_warning()
@@ -343,16 +454,15 @@ class SettingsDialog(QDialog):
         lg.addWidget(_hint("Hangproblémánál (nem szól, nem indul a szám) a „Részletes” az mpv-nél "
                            "megmutatja, milyen hangsávot talált, és melyik kimenetet nyitotta meg. "
                            "A „Debug” rendkívül sok üzenetet ír.", 0))
-        lg.addSpacing(10)
-        self.log_file_cb = QCheckBox("Naplófájl írása")
+        lg.addSpacing(6)
+        lg.addWidget(_sep())
+        self.log_file_cb = _switch(lg, "Naplófájl írása")
         self.log_file_cb.setChecked(cfg["file"])
-        lg.addWidget(self.log_file_cb)
-        self.log_console_cb = QCheckBox("Kiírás a terminálba is")
+        self.log_console_cb = _switch(lg, "Kiírás a terminálba is",
+                                      "A terminálba csak akkor látszik, ha a programot onnan "
+                                      "indítottad. A fejlesztői változatban alapból be van kapcsolva.")
         self.log_console_cb.setChecked(cfg["console"])
-        lg.addWidget(self.log_console_cb)
-        lg.addWidget(_hint("A terminálba csak akkor látszik, ha a programot onnan indítottad. "
-                           "A fejlesztői változatban alapból be van kapcsolva.", 24))
-        lg.addSpacing(10)
+        lg.addSpacing(6)
         path = QLabel(str(app_log.LOG_FILE))
         path.setObjectName("dim")
         path.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -371,36 +481,46 @@ class SettingsDialog(QDialog):
         title = QLabel("Téma")
         title.setStyleSheet("font-weight: 600;")
         a.addWidget(title)
-        self.dark_rb = QRadioButton("Sötét")
-        self.light_rb = QRadioButton("Világos")
-        group = QButtonGroup(self)
-        group.addButton(self.dark_rb)
-        group.addButton(self.light_rb)
-        a.addWidget(self.dark_rb)
-        a.addWidget(self.light_rb)
-        a.addWidget(_hint("A téma az OK gombra azonnal érvénybe lép, újraindítás nélkül.", 24))
+        a.addWidget(_sep())
+        # Sötét ⟨csúszka⟩ Világos – azonnal hat (előnézet); a Mégse visszaállítja
+        theme_row = QHBoxLayout()
+        theme_row.setContentsMargins(0, 8, 0, 4)
+        theme_row.setSpacing(12)
+        self._dark_lbl, self._light_lbl = dark_lbl, light_lbl = QLabel("Sötét"), QLabel("Világos")
+        self.theme_sw = ToggleSwitch(two_way=True)
+        self.theme_sw.link_labels(dark_lbl, light_lbl)
+        theme_row.addWidget(dark_lbl)
+        theme_row.addWidget(self.theme_sw)
+        theme_row.addWidget(light_lbl)
+        theme_row.addStretch(1)
+        a.addLayout(theme_row)
+        a.addWidget(_hint("A téma azonnal életbe lép, újraindítás nélkül; a Mégse visszaállítja."))
         a.addSpacing(18)
         vt = QLabel("Vizualizáció")
         vt.setStyleSheet("font-weight: 600;")
         a.addWidget(vt)
-        self.viz_gain_cb = QCheckBox("A sávok mutassák az Equalizer erősítését")
+        a.addWidget(_sep())
+        self.viz_gain_cb = _switch(a, "A sávok mutassák az Equalizer erősítését",
+                                   "Bekapcsolva a sávok az Equalizer sávjainak és előerősítőjének "
+                                   "hatását mutatják (a hangerőszabályzóét nem), és piros fejet "
+                                   "kapnak, ha az EQ túlvezérli őket, vagyis torzít. Kikapcsolva a "
+                                   "felvétel eredeti szintjét rajzolják.")
         self.viz_gain_cb.setChecked(settings.value("viz/follow_gain", True, type=bool))
-        a.addWidget(self.viz_gain_cb)
-        a.addWidget(_hint("Bekapcsolva a sávok az Equalizer sávjainak és előerősítőjének hatását "
-                          "mutatják (a hangerőszabályzóét nem), és piros fejet kapnak, ha az EQ "
-                          "túlvezérli őket, vagyis torzít. Kikapcsolva a felvétel eredeti szintjét "
-                          "rajzolják.", 24))
-        theme = settings.value("appearance/theme", "dark")
-        self.dark_rb.setChecked(theme != "light")
-        self.light_rb.setChecked(theme == "light")
+        self._theme_orig = settings.value("appearance/theme", "dark")
+        self.theme_sw.setChecked(self._theme_orig == "light")
+        self.theme_sw.toggled.connect(self._theme_changed)
+        self._mark_theme_side()
         a.addStretch(1)
         _add_page(pages, look)
         names.append("Megjelenés")
 
         # ---------- gombok ----------
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText("OK")
-        buttons.button(QDialogButtonBox.Cancel).setText("Mégse")
+        # saját feliratú gombok: a szabványos gombok szövegét a Qt stílusváltáskor (pl. a
+        # téma élő előnézetekor) visszaírja angolra („Cancel”)
+        buttons = QDialogButtonBox()
+        ok = buttons.addButton("OK", QDialogButtonBox.AcceptRole)
+        ok.setDefault(True)
+        buttons.addButton("Mégse", QDialogButtonBox.RejectRole)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
 
@@ -425,8 +545,46 @@ class SettingsDialog(QDialog):
         lay.setContentsMargins(14, 14, 14, 12)
         lay.setSpacing(12)
         lay.addLayout(body, 1)
-        lay.addWidget(buttons, 0, Qt.AlignRight)
+        footer = QHBoxLayout()
+        footer.setSpacing(16)
+        self.scan_indicator = ScanIndicator()
+        footer.addWidget(self.scan_indicator, 1)
+        footer.addStretch(0)
+        footer.addWidget(buttons, 0, Qt.AlignRight)
+        lay.addLayout(footer)
         self.nav = nav  # (a próbákhoz is kényelmes)
+
+    def _update_cover_rows(self) -> None:
+        web = self.web_info_cb.isChecked()
+        self.info_cover_cb.setEnabled(web)
+        on = web and self.info_cover_cb.isChecked()
+        for w in (self.opacity_lbl, self.opacity_sl, self.opacity_val):
+            w.setEnabled(on)
+
+    def _cover_changed(self) -> None:
+        """A háttérborító beállítása rögtön látszik az infópanelen (előnézet)."""
+        self.opacity_val.setText(f"{self.opacity_sl.value()} %")
+        self._update_cover_rows()
+        if self._preview_cover:
+            self._preview_cover(self.info_cover_cb.isChecked(), self.opacity_sl.value())
+
+    def _mark_theme_side(self) -> None:
+        """A kiválasztott téma felirata félkövér, a másiké halvány."""
+        light = self.theme_sw.isChecked()
+        for label, active in ((self._dark_lbl, not light), (self._light_lbl, light)):
+            label.setStyleSheet("font-weight: 600;" if active else f"color: {style.TEXT2};")
+
+    def _theme_changed(self, light: bool) -> None:
+        if self._preview_theme:
+            self._preview_theme("light" if light else "dark")
+        self._mark_theme_side()  # utána: a halvány szín már az új témából jön
+
+    def reject(self) -> None:
+        if self._preview_cover:  # Mégse: az előnézet visszaáll a mentett értékre
+            self._preview_cover(*self._cover_orig)
+        if self._preview_theme and self.theme_sw.isChecked() != (self._theme_orig == "light"):
+            self._preview_theme(self._theme_orig)
+        super().reject()
 
     def _update_norm_rows(self) -> None:
         mode = self.norm_cb.currentData()
@@ -474,6 +632,9 @@ class SettingsDialog(QDialog):
         s.setValue("options/tray_icon", self.tray_cb.isChecked())
         s.setValue("options/close_to_tray", self.close_cb.isChecked())
         s.setValue("options/notify_track", self.notify_cb.isChecked())
+        s.setValue("options/web_info", self.web_info_cb.isChecked())
+        s.setValue("options/info_cover", self.info_cover_cb.isChecked())
+        s.setValue("options/info_cover_opacity", self.opacity_sl.value())
         if (self.backend_cb.currentData() != s.value("audio/backend", "auto")
                 or (self.device_cb.currentData() or "auto") != s.value("audio/device", "auto")):
             s.remove("audio/direct_name")  # kézzel más kimenet: már nem a „közvetlenül a soundbarra” mód
@@ -482,6 +643,7 @@ class SettingsDialog(QDialog):
         s.setValue("audio/passthrough", self.spdif_cb.isChecked())
         s.setValue("audio/ac3_encode", self.ac3_cb.isChecked())
         s.setValue("audio/follow_system_volume", self.follow_cb.isChecked())
+        s.setValue("audio/soundbar_ask", self.soundbar_ask_cb.isChecked())
         s.setValue("audio/track_pref", self.track_cb.currentData())
         s.setValue("viz/follow_gain", self.viz_gain_cb.isChecked())
         s.setValue("normalize/mode", self.norm_cb.currentData())
@@ -496,5 +658,5 @@ class SettingsDialog(QDialog):
         s.setValue("log/file", self.log_file_cb.isChecked())
         s.setValue("log/console", self.log_console_cb.isChecked())
         s.setValue("options/dblclick_whole_album", self.whole_rb.isChecked())
-        s.setValue("appearance/theme", "light" if self.light_rb.isChecked() else "dark")
+        s.setValue("appearance/theme", "light" if self.theme_sw.isChecked() else "dark")
         super().accept()

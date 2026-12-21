@@ -86,6 +86,31 @@ class Library:
         self.conn.commit()
         return cur.lastrowid, "added"
 
+    def remove_folder(self, folder_id: int) -> int:
+        """Mappa kivétele a tárból (a fájlok a lemezen maradnak). Visszaad: hány szám került ki."""
+        removed = self.conn.execute(
+            "SELECT COUNT(*) FROM tracks WHERE folder_id = ?", (folder_id,)).fetchone()[0]
+        self.conn.execute("DELETE FROM tracks WHERE folder_id = ?", (folder_id,))
+        self.conn.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
+        self.conn.commit()
+        return removed
+
+    def folder_stats(self) -> list[tuple[int, str, int, int, float]]:
+        """(id, útvonal, számok száma, méret bájtban, hossz mp) minden felvett mappára."""
+        return self.conn.execute(
+            """SELECT f.id, f.path, COUNT(t.id), COALESCE(SUM(t.size), 0),
+                      COALESCE(SUM(t.duration), 0)
+               FROM folders f LEFT JOIN tracks t ON t.folder_id = f.id
+               GROUP BY f.id ORDER BY f.path"""
+        ).fetchall()
+
+    def format_stats(self) -> list[tuple[str, int, int]]:
+        """(formátum, számok száma, méret bájtban) – a legtöbb helyet foglaló elöl."""
+        return self.conn.execute(
+            """SELECT COALESCE(NULLIF(format, ''), '?'), COUNT(*), COALESCE(SUM(size), 0)
+               FROM tracks GROUP BY 1 ORDER BY 3 DESC"""
+        ).fetchall()
+
     # ---------- lekérdezések a felülethez ----------
     def totals(self, query: str = "") -> tuple[int, int, int]:
         """(előadók, albumok, számok) – a keresésre szűrve, ha van."""
@@ -141,6 +166,29 @@ class Library:
             args,
         ).fetchall()
         return sorted(rows, key=lambda r: (r[0].casefold(), r[1].casefold()))
+
+    def album_formats(self) -> list[tuple[str, str, str, str]]:
+        """(előadó, album, formátum, példa-fájl) albumonként és formátumonként – a tárolási
+        lista Formátum oszlopához (az MKA hangsávjai a példa-fájl nevéből olvashatók ki)."""
+        return self.conn.execute(
+            """SELECT group_artist, album, COALESCE(format, ''), MIN(path)
+               FROM tracks GROUP BY group_artist, album, format"""
+        ).fetchall()
+
+    def tracks_of_format(self, fmt: str) -> list[tuple]:
+        """Egy formátum (pl. MP3) számai: (előadó, album, év, lemez, sorszám, cím, útvonal),
+        előadó, album, lemez és sorszám szerint rendezve – a tagszerkesztő fájához."""
+        rows = self.conn.execute(
+            """SELECT group_artist, album, year, disc_no, track_no, title, path
+               FROM tracks WHERE format = ?""", (fmt.upper(),)).fetchall()
+        return sorted(rows, key=lambda r: (fold(r[0]), r[2] or 9999, fold(r[1]), r[3] or 1,
+                                           r[4] or 9999, r[6].casefold()))
+
+    def track_by_path(self, path: str) -> dict | None:
+        """Egy szám összes tárolt adata (oszlopnév -> érték), vagy None, ha nincs a tárban."""
+        cur = self.conn.execute("SELECT * FROM tracks WHERE path = ?", (path,))
+        row = cur.fetchone()
+        return dict(zip((d[0] for d in cur.description), row)) if row else None
 
     def folder_rows(self, query: str = "") -> list[tuple[str, str]]:
         """(útvonal, formátum) minden találathoz – ebből épül a mappafa."""

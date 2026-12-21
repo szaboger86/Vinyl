@@ -74,7 +74,15 @@ def make_palette():
     return p
 
 
+def rgba(color: str, alpha: float) -> str:
+    """„#rrggbb” → „rgba(r, g, b, a)” a stíluslaphoz (áttetsző kiemelésekhez)."""
+    c = color.lstrip("#")
+    r, g, b = (int(c[i:i + 2], 16) for i in (0, 2, 4))
+    return f"rgba({r}, {g}, {b}, {alpha})"
+
+
 def build_stylesheet() -> str:
+    sel_bg = rgba(ACCENT, 0.16)  # kijelölt sor: halvány borostyán, minden háttéren látszik
     return f"""
 QWidget {{ background: {BG0}; color: {TEXT0}; font-size: 13px; }}
 QMainWindow, QSplitter {{ background: {BG0}; }}
@@ -82,6 +90,7 @@ QSplitter::handle {{ background: {BG0}; }}
 QSplitter::handle:horizontal {{ width: 5px; }}
 QSplitter::handle:vertical {{ height: 5px; }}
 QSplitter::handle:hover, QSplitter::handle:pressed {{ background: {ACCENT_DIM}; }}
+QSplitter::handle:disabled {{ background: {BG0}; }}
 
 QMenuBar {{ background: {BG1}; color: {TEXT1}; }}
 QMenuBar::item {{ padding: 5px 10px; border-radius: 4px; background: transparent; }}
@@ -117,6 +126,44 @@ QTreeWidget {{ background: transparent; border: none; outline: none; }}
 QTreeWidget::item {{ padding: 5px 2px; color: {TEXT1}; }}
 QTreeWidget::item:hover {{ background: {BG2}; color: {TEXT0}; }}
 QTreeWidget::item:selected {{ background: {BG2}; color: {TEXT0}; }}
+QTreeWidget#wishlist::indicator {{
+    width: 14px; height: 14px; border: 1px solid {BORDER}; border-radius: 4px; background: {BG0};
+}}
+QTreeWidget#wishlist::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
+QTreeWidget#wishlist QHeaderView::section {{
+    background: transparent; color: {TEXT2}; border: none; padding: 2px 4px;
+}}
+QTreeWidget[card="true"] {{
+    background: {BG1}; alternate-background-color: {BG0};
+    border: 1px solid {LINE}; border-radius: 6px;
+}}
+QTreeWidget[card="true"]::item {{ padding: 5px 8px; border: none; }}
+QTreeWidget[card="true"]::item:hover {{ background: {LINE}; color: {TEXT0}; }}
+QTreeWidget[card="true"]::item:selected {{ background: {sel_bg}; color: {TEXT0}; }}
+QTreeWidget[card="true"] QHeaderView {{ background: {BG1}; border: none; }}
+QTreeWidget[card="true"] QHeaderView::section {{
+    background: {BG1}; color: {TEXT2}; font-size: 11px; font-weight: 600;
+    padding: 7px 8px; border: none; border-bottom: 1px solid {LINE};
+    border-right: 1px solid {LINE};
+}}
+QTreeWidget[card="true"] QHeaderView::section:last {{ border-right: none; }}
+QTreeWidget[card="true"] QHeaderView::section:hover {{ color: {TEXT1}; }}
+QTreeWidget[card="true"]::branch:hover {{ background: transparent; }}
+
+/* kulcs–érték táblázat (címkeszerkesztő): soronként vékony vonal, halvány kijelölés */
+QTableWidget#tagTable {{
+    background: transparent; border: none; outline: none;
+    selection-background-color: {sel_bg}; selection-color: {TEXT0};
+}}
+QTableWidget#tagTable::item {{ padding: 4px 8px; border: none; border-bottom: 1px solid {LINE}; }}
+QTableWidget#tagTable::item:hover {{ background: {BG2}; }}
+QTableWidget#tagTable::item:selected {{ background: {sel_bg}; color: {TEXT0}; }}
+
+/* cellán belüli szerkesztőmező: sötét háttér, borostyán keret */
+QLineEdit#cellEditor {{
+    background: {BG0}; color: {TEXT0}; border: 1px solid {ACCENT}; border-radius: 3px;
+    padding: 0px 6px; selection-background-color: {ACCENT_DIM}; selection-color: {TEXT0};
+}}
 QStackedWidget {{ background: transparent; }}
 
 QWidget:disabled {{ color: {TEXT2}; }}
@@ -202,6 +249,17 @@ QPushButton#play {{
 }}
 QPushButton#flat {{ border: none; color: {TEXT1}; font-size: 15px; padding: 4px 8px; }}
 QPushButton#flat:hover {{ color: {TEXT0}; }}
+
+/* „chip”: kattintható címke a több is választható listákhoz (pl. passthrough-kodekek) */
+QPushButton#chip {{
+    background: transparent; border: 1px solid {BORDER}; border-radius: 13px;
+    padding: 4px 14px; color: {TEXT1};
+}}
+QPushButton#chip:hover {{ border-color: {TEXT1}; color: {TEXT0}; }}
+QPushButton#chip:checked {{ background: {rgba(ACCENT, 0.16)}; border-color: {ACCENT}; color: {TEXT0}; }}
+QPushButton#chip:checked:hover {{ background: {rgba(ACCENT, 0.24)}; }}
+QPushButton#chip:disabled {{ border-color: {LINE}; color: {TEXT2}; }}
+QPushButton#chip:checked:disabled {{ background: {rgba(ACCENT, 0.06)}; border-color: {ACCENT_DIM}; }}
 
 /* az állapotsor audio-kimenet választója (ui/audio_popup.py) */
 QFrame#audioPopup {{ background: {BG2}; border: 1px solid {BORDER}; border-radius: 8px; }}

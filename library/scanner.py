@@ -27,6 +27,7 @@ class ScanStats:
     unchanged: int = 0
     removed: int = 0
     unreadable: int = 0
+    unavailable: int = 0  # kihagyott, nem elérhető tármappák
 
 
 def _first(tags, key: str) -> str:
@@ -58,7 +59,37 @@ def probe_duration(path: Path) -> float | None:
     return value if value > 0 else None
 
 
-def read_tags(path: Path) -> dict:
+# „ABBA - 2008 - Gold Complete Edition”: így nevezett albummappából kiolvasható az előadó, az év
+# és az album – a címke nélküli fájlokhoz (pl. MKA)
+_FOLDER_RES = (
+    re.compile(r"^(?P<artist>.+?)\s+-\s+(?P<year>(?:19|20)\d\d)\s+-\s+(?P<album>.+)$"),
+    # „Vangelis - Chariots of Fire - 1981 (DTS 5.1 24-48, FLAC 2.0 16-44)”
+    re.compile(r"^(?P<artist>.+?)\s+-\s+(?P<album>.+?)\s+-\s+(?P<year>(?:19|20)\d\d)(?:\s*\(.*\))?$"),
+)
+# a mappanév végén álló hangsáv-leírás („(DTS 5.1 24-48, FLAC 2.0 16-44)”) nem része az albumcímnek
+_CODEC_TAIL = re.compile(r"\s*\([^()]*\b(?:DTS|FLAC|AC-?3|TRUEHD|PCM)\b[^()]*\)\s*$", re.I)
+_VARIOUS = {"va", "v.a.", "various", "various artists", "válogatás"}
+
+
+def folder_meta(path: Path, root: str | None = None) -> dict | None:
+    """Előadó, év és album a fájl mappájának nevéből („Előadó - Év - Album”), ha olyan a neve.
+
+    „VA - …” (válogatás) esetén a szülőmappa az előadó (pl. ABBA/VA - 2008 - Mamma Mia!),
+    hacsak az nem maga a beolvasott tármappa."""
+    name = path.parent.name
+    m = next((m for rx in _FOLDER_RES if (m := rx.match(name))), None)
+    if not m:
+        return None
+    artist = m["artist"].strip()
+    if artist.casefold() in _VARIOUS:
+        grand = path.parent.parent
+        if grand.name and (root is None or os.path.normpath(str(grand)) != os.path.normpath(root)):
+            artist = grand.name
+    album = _CODEC_TAIL.sub("", m["album"]).strip()
+    return {"artist": artist, "year": int(m["year"]), "album": album}
+
+
+def read_tags(path: Path, root: str | None = None) -> dict:
     """Egy fájl címkéi. Ha nem olvasható a címke, a fájl- és mappanevekből pótol."""
     tags, length, ok = None, None, True
     try:
@@ -76,15 +107,23 @@ def read_tags(path: Path) -> dict:
 
     artist = _first(tags, "artist")
     album_artist = _first(tags, "albumartist")
+    album = _first(tags, "album")
+    year = _leading_int(_first(tags, "date"))
+    folder = folder_meta(path, root) if not (album_artist or artist) or not album else None
+    if folder:  # címke nélkül: a mappanévből („Előadó - Év - Album”)
+        if not (album_artist or artist):
+            album_artist = folder["artist"]
+        album = album or folder["album"]
+        year = year or folder["year"]
     return {
         "artist": artist,
         "album_artist": album_artist,
         "group_artist": album_artist or artist or UNKNOWN_ARTIST,
-        "album": _first(tags, "album") or path.parent.name or UNKNOWN_ALBUM,
+        "album": album or path.parent.name or UNKNOWN_ALBUM,
         "title": _first(tags, "title") or path.stem,
         "track_no": _leading_int(_first(tags, "tracknumber")),
         "disc_no": _leading_int(_first(tags, "discnumber")),
-        "year": _leading_int(_first(tags, "date")),
+        "year": year,
         "duration": length,
         "format": path.suffix.lstrip(".").upper(),
         "readable": ok,
@@ -103,6 +142,43 @@ def find_audio_files(root: str) -> list[str]:
     return sorted(found)
 
 
+def _store_track(conn, path: str, folder_id: int, t: dict, st: os.stat_result) -> None:
+    """Egy szám beírása (vagy frissítése) az adatbázisba a beolvasott címkéiből."""
+    conn.execute(
+        """INSERT INTO tracks(path, folder_id, artist, album_artist, group_artist,
+                              album, title, track_no, disc_no, year, duration,
+                              format, mtime, size)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(path) DO UPDATE SET
+             folder_id=excluded.folder_id, artist=excluded.artist,
+             album_artist=excluded.album_artist, group_artist=excluded.group_artist,
+             album=excluded.album, title=excluded.title, track_no=excluded.track_no,
+             disc_no=excluded.disc_no, year=excluded.year, duration=excluded.duration,
+             format=excluded.format, mtime=excluded.mtime, size=excluded.size""",
+        (path, folder_id, t["artist"], t["album_artist"], t["group_artist"],
+         t["album"], t["title"], t["track_no"], t["disc_no"], t["year"],
+         t["duration"], t["format"], st.st_mtime, st.st_size),
+    )
+
+
+def rescan_files(lib: Library, paths: list[str]) -> int:
+    """Néhány (pl. a tagszerkesztővel módosított) fájl újraolvasása a tárba. Visszaad: hányat."""
+    roots = dict(lib.folders())
+    done = 0
+    for path in paths:
+        row = lib.conn.execute("SELECT folder_id FROM tracks WHERE path = ?", (path,)).fetchone()
+        if row is None:
+            continue  # nincs a tárban: nincs mit frissíteni
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        _store_track(lib.conn, path, row[0], read_tags(Path(path), roots.get(row[0])), st)
+        done += 1
+    lib.conn.commit()
+    return done
+
+
 def scan_folder(
     lib: Library,
     folder_id: int,
@@ -114,13 +190,17 @@ def scan_folder(
     stats = ScanStats()
     conn = lib.conn
     files = find_audio_files(root)
-    known, no_length = {}, set()
-    for path, mtime, size, duration in conn.execute(
-        "SELECT path, mtime, size, duration FROM tracks WHERE folder_id = ?", (folder_id,)
+    known, no_length, unknown = {}, set(), set()
+    for path, mtime, size, duration, group in conn.execute(
+        "SELECT path, mtime, size, duration, group_artist FROM tracks WHERE folder_id = ?",
+        (folder_id,)
     ):
         known[path] = (mtime, size)
         if not duration:  # korábban hossz nélkül került be (pl. MKA): újra megpróbáljuk
             no_length.add(path)
+        # korábban előadó nélkül került be, de a mappanévből már kiolvasható: újraolvassuk
+        if group == UNKNOWN_ARTIST and folder_meta(Path(path), root):
+            unknown.add(path)
     total = len(files)
     seen = set()
     stopped = False
@@ -135,28 +215,14 @@ def scan_folder(
         except OSError:
             stats.unreadable += 1
             continue
-        if known.get(path) == (st.st_mtime, st.st_size) and (
+        if known.get(path) == (st.st_mtime, st.st_size) and path not in unknown and (
                 path not in no_length or Path(path).suffix.lower() not in (".mka", ".mkv")):
             stats.unchanged += 1
         else:
-            t = read_tags(Path(path))
+            t = read_tags(Path(path), root)
             if not t["readable"]:
                 stats.unreadable += 1
-            conn.execute(
-                """INSERT INTO tracks(path, folder_id, artist, album_artist, group_artist,
-                                      album, title, track_no, disc_no, year, duration,
-                                      format, mtime, size)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                   ON CONFLICT(path) DO UPDATE SET
-                     folder_id=excluded.folder_id, artist=excluded.artist,
-                     album_artist=excluded.album_artist, group_artist=excluded.group_artist,
-                     album=excluded.album, title=excluded.title, track_no=excluded.track_no,
-                     disc_no=excluded.disc_no, year=excluded.year, duration=excluded.duration,
-                     format=excluded.format, mtime=excluded.mtime, size=excluded.size""",
-                (path, folder_id, t["artist"], t["album_artist"], t["group_artist"],
-                 t["album"], t["title"], t["track_no"], t["disc_no"], t["year"],
-                 t["duration"], t["format"], st.st_mtime, st.st_size),
-            )
+            _store_track(conn, path, folder_id, t, st)
             stats.new_or_changed += 1
         if i % BATCH == 0:
             conn.commit()
