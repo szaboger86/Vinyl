@@ -142,6 +142,43 @@ def find_audio_files(root: str) -> list[str]:
     return sorted(found)
 
 
+def _store_track(conn, path: str, folder_id: int, t: dict, st: os.stat_result) -> None:
+    """Egy szám beírása (vagy frissítése) az adatbázisba a beolvasott címkéiből."""
+    conn.execute(
+        """INSERT INTO tracks(path, folder_id, artist, album_artist, group_artist,
+                              album, title, track_no, disc_no, year, duration,
+                              format, mtime, size)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(path) DO UPDATE SET
+             folder_id=excluded.folder_id, artist=excluded.artist,
+             album_artist=excluded.album_artist, group_artist=excluded.group_artist,
+             album=excluded.album, title=excluded.title, track_no=excluded.track_no,
+             disc_no=excluded.disc_no, year=excluded.year, duration=excluded.duration,
+             format=excluded.format, mtime=excluded.mtime, size=excluded.size""",
+        (path, folder_id, t["artist"], t["album_artist"], t["group_artist"],
+         t["album"], t["title"], t["track_no"], t["disc_no"], t["year"],
+         t["duration"], t["format"], st.st_mtime, st.st_size),
+    )
+
+
+def rescan_files(lib: Library, paths: list[str]) -> int:
+    """Néhány (pl. a tagszerkesztővel módosított) fájl újraolvasása a tárba. Visszaad: hányat."""
+    roots = dict(lib.folders())
+    done = 0
+    for path in paths:
+        row = lib.conn.execute("SELECT folder_id FROM tracks WHERE path = ?", (path,)).fetchone()
+        if row is None:
+            continue  # nincs a tárban: nincs mit frissíteni
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        _store_track(lib.conn, path, row[0], read_tags(Path(path), roots.get(row[0])), st)
+        done += 1
+    lib.conn.commit()
+    return done
+
+
 def scan_folder(
     lib: Library,
     folder_id: int,
@@ -185,21 +222,7 @@ def scan_folder(
             t = read_tags(Path(path), root)
             if not t["readable"]:
                 stats.unreadable += 1
-            conn.execute(
-                """INSERT INTO tracks(path, folder_id, artist, album_artist, group_artist,
-                                      album, title, track_no, disc_no, year, duration,
-                                      format, mtime, size)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                   ON CONFLICT(path) DO UPDATE SET
-                     folder_id=excluded.folder_id, artist=excluded.artist,
-                     album_artist=excluded.album_artist, group_artist=excluded.group_artist,
-                     album=excluded.album, title=excluded.title, track_no=excluded.track_no,
-                     disc_no=excluded.disc_no, year=excluded.year, duration=excluded.duration,
-                     format=excluded.format, mtime=excluded.mtime, size=excluded.size""",
-                (path, folder_id, t["artist"], t["album_artist"], t["group_artist"],
-                 t["album"], t["title"], t["track_no"], t["disc_no"], t["year"],
-                 t["duration"], t["format"], st.st_mtime, st.st_size),
-            )
+            _store_track(conn, path, folder_id, t, st)
             stats.new_or_changed += 1
         if i % BATCH == 0:
             conn.commit()

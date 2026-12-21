@@ -175,6 +175,15 @@ class Library:
                FROM tracks GROUP BY group_artist, album, format"""
         ).fetchall()
 
+    def tracks_of_format(self, fmt: str) -> list[tuple]:
+        """Egy formátum (pl. MP3) számai: (előadó, album, év, lemez, sorszám, cím, útvonal),
+        előadó, album, lemez és sorszám szerint rendezve – a tagszerkesztő fájához."""
+        rows = self.conn.execute(
+            """SELECT group_artist, album, year, disc_no, track_no, title, path
+               FROM tracks WHERE format = ?""", (fmt.upper(),)).fetchall()
+        return sorted(rows, key=lambda r: (fold(r[0]), r[2] or 9999, fold(r[1]), r[3] or 1,
+                                           r[4] or 9999, r[6].casefold()))
+
     def track_by_path(self, path: str) -> dict | None:
         """Egy szám összes tárolt adata (oszlopnév -> érték), vagy None, ha nincs a tárban."""
         cur = self.conn.execute("SELECT * FROM tracks WHERE path = ?", (path,))

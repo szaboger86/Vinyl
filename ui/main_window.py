@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QMenu,
     QMenuBar,
+    QMessageBox,
     QPushButton,
     QSlider,
     QStyle,
@@ -53,7 +54,9 @@ from app_paths import CACHE_DIR, app_settings
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
+from library.scanner import rescan_files
 from library.storage import StorageRegistry
+from library.tags import is_writable
 from library.wishlist import Wishlist
 from library.worker import ScanWorker
 from player.engine import MPV_ERROR, Player
@@ -77,6 +80,7 @@ from ui.playlist_widget import PlaylistList
 from ui.track_table import ROLE_TRACKS, TrackList, split_mka_name, tracks_from_label
 from ui.settings_dialog import BACKENDS, SettingsDialog, audio_output_args
 from ui.storage_window import StorageWindow
+from ui.tag_editor import TagEditor, TagEditorDialog
 from ui.library_folders import LibraryFoldersPanel
 from ui.visualizer import VisualizerBar, VizSource, WinampCanvas, WinampWindow
 from ui.wishlist_panel import WishlistPanel
@@ -228,6 +232,7 @@ class MainWindow(QMainWindow):
         self.folders_panel: LibraryFoldersPanel | None = None  # csak amíg a Beállítások nyitva
         self.settings_dialog: SettingsDialog | None = None
         self.storage_window: StorageWindow | None = None  # első megnyitáskor jön létre
+        self.tag_dialog: TagEditorDialog | None = None
         self._scan_state = (False, "", 0, 0)  # (fut-e, felirat, kész, összes) – a Beállításoknak
         self.current_artist: str | None = None
         self.settings = app_settings()
@@ -427,6 +432,9 @@ class MainWindow(QMainWindow):
         storage_action = QAction("Zenék tárolása…", self)
         storage_action.triggered.connect(self._open_storage)
         tools_menu.addAction(storage_action)
+        tag_action = QAction("Tag szerkesztő…", self)
+        tag_action.triggered.connect(self._open_tag_dialog)
+        tools_menu.addAction(tag_action)
         tools_menu.addSeparator()
         settings_action = QAction("Beállítások…", self)
         settings_action.setShortcut(QKeySequence("Ctrl+,"))
@@ -788,6 +796,73 @@ class MainWindow(QMainWindow):
     def _refresh_storage_window(self) -> None:
         if self.storage_window is not None and self.storage_window.isVisible():
             self.storage_window.refresh()
+
+    # ---------- tagszerkesztő ----------
+    def _edit_tags(self, paths: list[str], skipped: int = 0) -> None:
+        """Gyorsmenü → Címkék szerkesztése: a jobb panelen, a Lejátszási lista helyén."""
+        editor = self.panel_tag_editor
+        if self.top_stack.currentWidget() is editor and editor.is_dirty():
+            answer = QMessageBox.question(
+                self, "Címkék szerkesztése", "Az előző módosítások még nincsenek mentve. Menti őket?",
+                QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+            if answer == QMessageBox.Cancel or (answer == QMessageBox.Save and not editor.save()):
+                return
+        if not self.right_panel.isVisible():
+            self.toggle_right.setChecked(True)
+        editor.load(paths, skipped)
+        self._show_panel_editor(True)
+
+    def _show_panel_editor(self, show: bool) -> None:
+        """A szerkesztő idejére a jobb panel felső része nagyobb helyet kap; utána visszaáll."""
+        if show == (self.top_stack.currentIndex() == 1):
+            return
+        if show:
+            self._right_sizes = self.right_splitter.sizes()
+            total = sum(self._right_sizes)
+            self.top_stack.setCurrentIndex(1)
+            if self.info_section.isVisible():
+                self.right_splitter.setSizes([max(total - 140, 1), min(140, total)])
+        else:
+            self.top_stack.setCurrentIndex(0)
+            if getattr(self, "_right_sizes", None):
+                self.right_splitter.setSizes(self._right_sizes)
+
+    def _open_tag_dialog(self) -> None:
+        """Eszközök → Tag szerkesztő: külön ablak a zenetár MP3-as számaival."""
+        if self.tag_dialog is None:
+            self.tag_dialog = TagEditorDialog(self.library, self.settings, self)
+            self.tag_dialog.saved.connect(self._tags_saved)
+        else:
+            self.tag_dialog.refresh()
+        self.tag_dialog.show()
+        self.tag_dialog.raise_()
+        self.tag_dialog.activateWindow()
+
+    def _tags_saved(self, paths: list[str]) -> None:
+        """Címkék mentése után: a fájlok újraolvasása a tárba, és ahol látszanak, frissítés."""
+        rescan_files(self.library, paths)
+        changed = set(paths)
+        for t in self.queue:
+            if t["path"] in changed:
+                row = self.library.track_by_path(t["path"])
+                if row:
+                    t.update(title=row["title"], album=row["album"],
+                             artist=row["artist"] or row["group_artist"])
+        self._refresh_playlist()
+        if 0 <= self.queue_index < len(self.queue) and self.queue[self.queue_index]["path"] in changed:
+            t = self.queue[self.queue_index]
+            self.np_title.setText(t["title"])
+            self.np_artist.setText(f"{t['artist']} — {t['album']}")
+            self.info_panel.show_track(t, self.library.track_by_path(t["path"]))
+        self.reload_library()
+        self._refresh_storage_window()
+        if self.tag_dialog is not None and self.tag_dialog.isVisible():
+            self.tag_dialog.refresh()
+        if self.panel_tag_editor.paths and changed & set(self.panel_tag_editor.paths) \
+                and self.sender() is not self.panel_tag_editor:
+            self.panel_tag_editor.load(self.panel_tag_editor.paths)  # a másik ablakban írták át
+        LOG.info("Címkék mentve: %d fájl", len(paths))
+        self.statusBar().showMessage(f"Címkék mentve: {len(paths)} fájl.", 6000)
 
     def _make_folders_panel(self) -> LibraryFoldersPanel:
         """A Beállítások → Zenetár oldal tartalma, a beolvasáshoz bekötve."""
@@ -1553,6 +1628,14 @@ class MainWindow(QMainWindow):
         self.playlist_list.customContextMenuRequested.connect(self._playlist_menu)
         tlay.addWidget(self.playlist_list, 1)
 
+        # a felső rész helyén jelenhet meg a tagszerkesztő (a számlista gyorsmenüjéből)
+        self.panel_tag_editor = TagEditor(panel_mode=True)
+        self.panel_tag_editor.saved.connect(self._tags_saved)
+        self.panel_tag_editor.close_requested.connect(lambda: self._show_panel_editor(False))
+        self.top_stack = QStackedWidget()
+        self.top_stack.addWidget(top)
+        self.top_stack.addWidget(self.panel_tag_editor)
+
         bottom = QWidget()
         blay = QVBoxLayout(bottom)
         blay.setContentsMargins(0, 0, 0, 0)
@@ -1571,7 +1654,7 @@ class MainWindow(QMainWindow):
 
         self.right_splitter = QSplitter(Qt.Vertical)
         self.right_splitter.setChildrenCollapsible(False)
-        self.right_splitter.addWidget(top)
+        self.right_splitter.addWidget(self.top_stack)
         self.right_splitter.addWidget(bottom)
         self.right_splitter.setSizes([300, 200])
         lay.addWidget(self.right_splitter, 1)
@@ -1852,6 +1935,13 @@ class MainWindow(QMainWindow):
             lambda: self._playlist_insert(self._tracks_of(source)))
         menu.addAction("Lejátszás következőként").triggered.connect(
             lambda: self._playlist_insert(self._tracks_of(source), as_next=True))
+        menu.addSeparator()
+        paths = [t["path"] for t in self._tracks_of(source)]
+        mp3 = [p for p in paths if is_writable(p)]
+        edit = menu.addAction("Címkék szerkesztése…" if mp3 else
+                              "Címkék szerkesztése… (egyelőre csak MP3)")
+        edit.setEnabled(bool(mp3))
+        edit.triggered.connect(lambda: self._edit_tags(mp3, len(paths) - len(mp3)))
         menu.exec(source.viewport().mapToGlobal(pos))
 
     # ---------- sorrend: kevert / ismétlés ----------
