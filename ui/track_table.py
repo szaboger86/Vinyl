@@ -15,8 +15,10 @@ from PySide6.QtWidgets import QListWidget, QListWidgetItem, QStyle, QStyledItemD
 
 from ui import style
 
-ROLE_NO, ROLE_TITLE, ROLE_EXTRA, ROLE_TIME, ROLE_TRACKS, ROLE_ACTIVE, ROLE_FMT = (
-    Qt.UserRole + 10 + i for i in range(7))
+ROLE_NO, ROLE_TITLE, ROLE_EXTRA, ROLE_TIME, ROLE_TRACKS, ROLE_ACTIVE, ROLE_FMT, ROLE_MISSING = (
+    Qt.UserRole + 10 + i for i in range(8))
+MISSING_TEXT = "Eltűnt"
+MISSING_OPACITY = 0.4  # az eltűnt szám sora ennyire halvány
 PAD = 10            # megegyezik a stíluslap `QListWidget::item` bal/jobb belső margójával
 NO_W, TIME_W = 38, 62
 GAP = 14
@@ -95,6 +97,10 @@ class _Delegate(QStyledItemDelegate):
         p.save()
         p.setClipRect(r)
         fm = QFontMetrics(opt.font)
+        missing = bool(index.data(ROLE_MISSING))
+        badge_w = fm.horizontalAdvance(MISSING_TEXT) + 14 if missing else 0
+        if missing:
+            p.setOpacity(MISSING_OPACITY)
 
         def cell(x, w, text, color, align, elide=Qt.ElideRight):
             p.setPen(color)
@@ -102,13 +108,31 @@ class _Delegate(QStyledItemDelegate):
             p.drawText(QRect(x, r.top(), w, r.height()), align | Qt.AlignVCenter, shown)
 
         cell(no_x, NO_W, index.data(ROLE_NO) or "", strong if sel else dim, Qt.AlignRight)
-        cell(title_x, extra_x - title_x - GAP if extra_w else time_x - title_x - GAP,
-             index.data(ROLE_TITLE) or text_opt, strong if (sel or hot) else mid, Qt.AlignLeft,
+        title_w = (extra_x - title_x - GAP if extra_w else time_x - title_x - GAP)
+        if missing:
+            title_w -= badge_w + 8
+        cell(title_x, title_w, index.data(ROLE_TITLE) or text_opt, strong if (sel or hot) else mid, Qt.AlignLeft,
              Qt.ElideMiddle)  # hosszú névnél az eleje és a vége is látszik
         if extra_w:
             self._paint_extra(p, QRect(extra_x, r.top(), extra_w, r.height()), index, fm, dim)
         cell(time_x, TIME_W, index.data(ROLE_TIME) or "", mid, Qt.AlignRight)
+        if missing:
+            p.setOpacity(1.0)
+            self._paint_missing(p, QRect(title_x + max(title_w, 0) + 8, r.top(), badge_w, r.height()), fm)
         p.restore()
+
+    @staticmethod
+    def _paint_missing(p: QPainter, rect: QRect, fm: QFontMetrics) -> None:
+        """„Eltűnt” címke: a fájl a legutóbbi beolvasáskor nem volt meg a lemezen."""
+        color = QColor(style.MISSING)
+        box = QRect(rect.left(), rect.center().y() - fm.height() // 2 - 1, rect.width(), fm.height() + 2)
+        fill = QColor(color)
+        fill.setAlpha(30)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(color)
+        p.setBrush(fill)
+        p.drawRoundedRect(box, 4, 4)
+        p.drawText(box, Qt.AlignCenter, MISSING_TEXT)
 
 
     def _paint_extra(self, p: QPainter, rect: QRect, index, fm: QFontMetrics, dim: QColor) -> None:
@@ -217,7 +241,11 @@ class TrackList(QListWidget):
         self.clear()
         for row in rows:
             item = QListWidgetItem(row["title"])
-            item.setToolTip(f"{row['title']}\n{row['path']}" if row["title"] else row["path"])
+            tip = f"{row['title']}\n{row['path']}" if row["title"] else row["path"]
+            if row.get("missing"):
+                tip += "\n\nEltűnt: a legutóbbi beolvasáskor a fájl nem volt meg a lemezen."
+            item.setToolTip(tip)
+            item.setData(ROLE_MISSING, bool(row.get("missing")))
             item.setData(Qt.UserRole, row["data"])
             item.setData(ROLE_NO, row["no"])
             item.setData(ROLE_TITLE, row["title"])

@@ -22,6 +22,7 @@ PALETTES = {
             "WMA": "#ff5e5e",
         },
         "FORMAT_MIXED": "#e8e6df", "FORMAT_OTHER": "#9ea3ad", "GLOW_ALPHA": 190,
+        "MISSING": "#ff6b6b",  # az eltűnt (a lemezen nem található) számok címkéje
     },
     "light": {
         "BG0": "#f4f2ee", "BG1": "#fbfaf8", "BG2": "#eeece6", "LINE": "#ddd9d0",
@@ -38,6 +39,7 @@ PALETTES = {
             "WMA": "#d63b3b",
         },
         "FORMAT_MIXED": "#4a463d", "FORMAT_OTHER": "#6b675e", "GLOW_ALPHA": 90,
+        "MISSING": "#c0392b",
     },
 }
 

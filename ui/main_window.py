@@ -1110,11 +1110,13 @@ class MainWindow(QMainWindow):
     def _show_album(self, artist: str, album: str) -> None:
         tracks = self.library.tracks(artist, album, self.query)
         total = sum(t[3] for t in tracks)
+        gone = self.library.missing_paths()
         rows = []
         for n, (no, title, track_artist, dur, path) in enumerate(tracks, 1):
             shown, extra = split_mka_name(path, title)
             rows.append({"no": f"{no or n:02d}", "title": shown, "extra": extra,
                          "tracks": tracks_from_label(extra), "time": fmt_time(dur), "path": path,
+                         "missing": path in gone,
                          "data": {"path": path, "title": title, "artist": track_artist,
                                   "album": album, "duration": dur}})
         self._show_rows(album, f"{artist} · {len(tracks)} szám · {fmt_time(total)}", rows)
@@ -1126,6 +1128,7 @@ class MainWindow(QMainWindow):
         directory = item.data(0, Qt.UserRole)
         self.current_dir = directory
         files, recursive = self.library.dir_tracks(directory, self.query)
+        gone = self.library.missing_paths()
         rows, total = [], 0.0
         for n, (no, title, artist, dur, path, fmt) in enumerate(files, 1):
             name = os.path.relpath(path, directory)
@@ -1135,6 +1138,7 @@ class MainWindow(QMainWindow):
                 shown = name  # nem MKA-nevezéktan: a fájlnév (almappával, ha van)
             rows.append({"no": f"{n:02d}", "title": shown, "extra": extra or str(fmt or ""),
                          "tracks": tracks_from_label(extra), "time": fmt_time(dur), "path": path,
+                         "missing": path in gone,
                          "data": {"path": path, "title": title, "artist": artist,
                                   "album": os.path.basename(os.path.dirname(path)), "duration": dur}})
         name = os.path.basename(directory) or directory
@@ -1967,7 +1971,28 @@ class MainWindow(QMainWindow):
                               "Címkék szerkesztése… (egyelőre csak MP3)")
         edit.setEnabled(bool(mp3))
         edit.triggered.connect(lambda: self._edit_tags(mp3, len(paths) - len(mp3)))
+        gone_set = self.library.missing_paths()
+        gone = [p for p in paths if p in gone_set]
+        if gone:
+            menu.addSeparator()
+            menu.addAction(f"Eltűnt számok kivétele a tárból ({len(gone)})").triggered.connect(
+                lambda: self._remove_missing(gone))
         menu.exec(source.viewport().mapToGlobal(pos))
+
+    # ---------- eltűnt számok ----------
+    def _remove_missing(self, paths: list[str]) -> None:
+        """Az eltűntként jelölt számok kivétele a tárból (a lemezen úgysincsenek meg)."""
+        n = self.library.remove_tracks(paths)
+        LOG.info("Eltűnt számok kivéve a tárból: %d", n)
+        self._library_files_changed()
+        self.statusBar().showMessage(f"{n} eltűnt szám kikerült a tárból.", 6000)
+
+    def _library_files_changed(self) -> None:
+        """Számok kerültek ki a tárból: borító-gyorsítótár, listák, tárolási ablak frissítése."""
+        forget_covers()
+        _cover_cache.clear()
+        self.reload_library()
+        self._refresh_storage_window()
 
     # ---------- sorrend: kevert / ismétlés ----------
     def _rebuild_order(self, current: int) -> None:

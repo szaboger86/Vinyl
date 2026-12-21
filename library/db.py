@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS tracks (
     duration     REAL,
     format       TEXT,
     mtime        REAL,
-    size         INTEGER
+    size         INTEGER,
+    missing      INTEGER NOT NULL DEFAULT 0   -- 1: a legutóbbi beolvasáskor nem volt a lemezen
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_group ON tracks(group_artist, album);
 """
@@ -53,6 +54,10 @@ class Library:
         self.conn = sqlite3.connect(path)
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
+        cols = {row[1] for row in self.conn.execute("PRAGMA table_info(tracks)")}
+        if "missing" not in cols:  # régebbi adatbázis: az oszlop pótlása
+            self.conn.execute("ALTER TABLE tracks ADD COLUMN missing INTEGER NOT NULL DEFAULT 0")
+            self.conn.commit()
         self.conn.create_function("haystack", 5, _haystack, deterministic=True)
 
     @staticmethod
@@ -94,6 +99,19 @@ class Library:
         self.conn.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
         self.conn.commit()
         return removed
+
+    # ---------- eltűnt / törölt számok ----------
+    def missing_paths(self) -> set[str]:
+        """Az eltűntként megjelölt számok útvonalai (a legutóbbi beolvasáskor nem voltak meg)."""
+        return {p for (p,) in self.conn.execute("SELECT path FROM tracks WHERE missing = 1")}
+
+    def remove_tracks(self, paths: list[str]) -> int:
+        """Számok kivétele a tárból (a fájlokhoz nem nyúl). Visszaad: hány sor került ki."""
+        n = 0
+        for path in paths:
+            n += self.conn.execute("DELETE FROM tracks WHERE path = ?", (path,)).rowcount
+        self.conn.commit()
+        return n
 
     def folder_stats(self) -> list[tuple[int, str, int, int, float]]:
         """(id, útvonal, számok száma, méret bájtban, hossz mp) minden felvett mappára."""
