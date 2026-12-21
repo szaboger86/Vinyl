@@ -720,6 +720,21 @@ class Player(QObject):
         self._mpv.pause = False
         self._mpv.command("loadfile", path, "replace", -1, f"start={pos:.3f}" if pos else "")
 
+    def retry_failed_output(self) -> None:
+        """Sikertelen kimenetváltás után újra megpróbálja ugyanazt a kimenetet (pl. bekapcsolt soundbar),
+        a teljes próbasorozattal, onnan folytatva a számot, ahol tartott."""
+        if self._closed or not self._failed_resume:
+            return
+        self._resume, self._failed_resume = self._failed_resume, None
+        self._retries_left = SWITCH_RETRIES.get(self._output[0], SWITCH_RETRIES["default"])
+        LOG.info("A kimenet újrapróbálása kérésre")
+        try:
+            self._mpv.pause = False
+            self._load_resume()
+            self._watch_output()
+        except Exception as exc:
+            LOG.warning("Az újrapróbálás nem indult el: %s", exc)
+
     def _retry_open(self) -> None:
         self._retry_pending = False
         if self._closed or not self._resume:

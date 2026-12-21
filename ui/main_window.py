@@ -259,6 +259,7 @@ class MainWindow(QMainWindow):
         self.queue_index = -1
         self._soundbar_waiting = False    # a soundbar-kérdés után várunk a lejátszás indításával
         self._soundbar_confirmed = False  # a program futása alatt egyszer kérdezünk rá
+        self._output_fallback = False     # a mentett kimenet nem nyílt meg: ideiglenesen az automatikus szól
         self._auto_next = False           # igaz, ha a szám magától ért véget (nem kérdezünk rá)
         self.shuffle = self.settings.value("shuffle", False, type=bool)
         self.repeat = self.settings.value("repeat", False, type=bool)
@@ -1353,6 +1354,8 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "audio_status"):
             return
         backend, device, _spdif, _ac3 = audio_output_args(self.settings)
+        if getattr(self, "_output_fallback", False):
+            backend = device = "auto"
         info = self.player.output_info() if self.player else {}
         ao = info.get("ao")
         name = BACKENDS.get(ao) or (ao or "").capitalize()
@@ -1377,6 +1380,8 @@ class MainWindow(QMainWindow):
                 parts.append(f"bitstream: {codec.upper()}")
         elif info.get("bitstream_off"):
             parts.append("PCM (a bitstream nem ment át)")
+        if getattr(self, "_output_fallback", False):
+            parts[0] += " (tartalék)"
         self.audio_status.setText("Audio kimenet: " + " · ".join(parts))
         self._update_volume_controls(info.get("volume_control", True), info.get("system_volume"))
 
@@ -1413,6 +1418,7 @@ class MainWindow(QMainWindow):
             return
         self._resolve_direct_device()
         self._apply_volume_settings()
+        self._output_fallback = False
         self.player.set_audio_output(*audio_output_args(self.settings))
         self._update_audio_status()
         self._refresh_gain_display()
@@ -1421,13 +1427,27 @@ class MainWindow(QMainWindow):
         """A lejátszó az újrapróbálások után sem tudta megnyitni az új kimenetet."""
         if not self.player:
             return
-        LOG.warning("A beállított audio kimenet nem nyílt meg, visszaváltás az automatikusra")
-        self.settings.setValue("audio/backend", "auto")
-        self.settings.setValue("audio/device", "auto")
-        self.player.set_audio_output("auto", "auto", *audio_output_args(self.settings)[2:])
-        self.statusBar().showMessage(
-            "A kiválasztott audio kimenet nem nyitható meg, visszaváltottam az automatikusra.", 10000)
-        self.player.resume_after_failure()  # ugyanarról a pontról, nem elölről
+        LOG.warning("A beállított audio kimenet nem nyílt meg")
+        # a beállítást NEM írjuk felül, és magától sem szól tovább: a soundbar lehet, hogy csak
+        # ki van kapcsolva, ilyenkor egy váratlan hangszórós lejátszás rosszabb, mint a csend
+        box = QMessageBox(QMessageBox.Warning, "Audio kimenet",
+                          "A beállított audio kimenet nem nyitható meg.\n\n"
+                          "Ha soundbarra vagy erősítőre szól, ellenőrizd, hogy be van-e kapcsolva, "
+                          "majd próbáld újra.", QMessageBox.NoButton, self)
+        retry = box.addButton("Újrapróbálás", QMessageBox.AcceptRole)
+        fallback = box.addButton("Váltás a Linux hangrendszerre", QMessageBox.ActionRole)
+        box.addButton("Mégse", QMessageBox.RejectRole)
+        box.setDefaultButton(retry)
+        box.exec()
+        if box.clickedButton() is retry:
+            self.player.retry_failed_output()
+        elif box.clickedButton() is fallback:
+            # csak erre a futásra: a mentett kimenet marad, a következő indításkor újra azzal próbál
+            self._output_fallback = True
+            self.player.set_audio_output("auto", "auto", *audio_output_args(self.settings)[2:])
+            self.player.resume_after_failure()  # ugyanarról a pontról, nem elölről
+            self.statusBar().showMessage(
+                "Ideiglenesen a Linux hangrendszer szól; a beállított kimenet megmaradt.", 10000)
         self._update_audio_status()
 
     def _open_settings(self, page: str | None = None) -> None:
@@ -1582,6 +1602,7 @@ class MainWindow(QMainWindow):
             return
         self._cleaned = True
         self.tray.hide()  # ne maradjon szellemikon a tálcán
+        self.notifier.shutdown()
         if self.worker:
             self.worker.stop()
             self.worker.wait()

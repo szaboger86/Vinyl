@@ -37,8 +37,25 @@ class TrackNotifier(QObject):
         return True
 
     def _finished(self, proc: QProcess) -> None:
-        out = bytes(proc.readAllStandardOutput()).decode(errors="replace").strip()
+        # kilépéskor a Qt már lebontott QProcess-ről is küldhet finished jelet: ilyenkor nincs teendő
+        if proc not in self._procs:
+            return
+        self._procs.remove(proc)
+        try:
+            out = bytes(proc.readAllStandardOutput()).decode(errors="replace").strip()
+            proc.deleteLater()
+        except RuntimeError:
+            return
         if out.isdigit():
             self._id = int(out)
-        self._procs.remove(proc)
-        proc.deleteLater()
+
+    def shutdown(self) -> None:
+        """Kilépés előtt: a még futó notify-send folyamatok jeleit leválasztja, és röviden megvárja
+        őket (a notify-send az azonosító kiírása után azonnal kilép)."""
+        for proc in self._procs:
+            try:
+                proc.finished.disconnect()
+                proc.waitForFinished(300)
+            except (RuntimeError, TypeError):
+                pass
+        self._procs.clear()
