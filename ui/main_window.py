@@ -7,7 +7,7 @@ import random
 import zlib
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QSize, Qt, QTimer
+from PySide6.QtCore import QBuffer, QByteArray, QFile, QIODevice, QPoint, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QGuiApplication,
     QAction,
@@ -358,6 +358,8 @@ class MainWindow(QMainWindow):
         self._restore_queue()
         self._set_view(self.view, reload=False)
         self.reload_library()
+        if self.settings.value("library/scan_on_start", False, type=bool):
+            QTimer.singleShot(1500, self._scan_on_start)
         QTimer.singleShot(2000, self._fill_missing_durations)
         if self.settings.value("viz/docked", False, type=bool):
             self._dock_viz()  # legutóbb dokkolva maradt: úgy indul
@@ -726,6 +728,12 @@ class MainWindow(QMainWindow):
             return
         self._start_scan(None)
 
+    def _scan_on_start(self) -> None:
+        """Beállítások → Zenetár → „Gyűjtemény frissítése induláskor”: csendes újraolvasás."""
+        if self.worker is None and self.library.folders():
+            LOG.info("Gyűjtemény frissítése induláskor")
+            self._start_scan(None)
+
     def _fill_missing_durations(self) -> None:
         """Induláskor: ha vannak hossz nélküli MKA-k (a címkeolvasó nem látja), a háttérben pótoljuk."""
         if self.worker is not None or not self.library.folders():
@@ -939,7 +947,17 @@ class MainWindow(QMainWindow):
         album, sample = item.data(ICON_KEY)
         return QIcon(cover_for(album, LIST_ICON, sample))
 
+    def _list_covers(self) -> bool:
+        """Beállítások → Zenetár: látszanak-e a képek a bal oldali Előadó/Album listában."""
+        return self.settings.value("library/list_covers", True, type=bool)
+
     def _start_icon_loading(self, lst, loader) -> None:
+        on = self._list_covers()
+        lst.setIconSize(QSize(LIST_ICON, LIST_ICON) if on else QSize(0, 0))
+        if not on:
+            self._icon_target = None
+            self._icon_timer.stop()
+            return
         self._icon_target = (lst, loader)
         self._icon_timer.start()
 
@@ -1005,7 +1023,9 @@ class MainWindow(QMainWindow):
         self.artist_list.blockSignals(True)
         self.artist_list.clear()
         for name, n_albums in self.library.artists(self.query):
-            item = QListWidgetItem(QIcon(letter_tile(name, LIST_ICON)), name)
+            item = QListWidgetItem(name)
+            if self._list_covers():
+                item.setIcon(QIcon(letter_tile(name, LIST_ICON)))
             item.setData(Qt.UserRole, name)
             item.setData(ICON_KEY, name)
             item.setToolTip(f"{n_albums} album")
@@ -1025,7 +1045,9 @@ class MainWindow(QMainWindow):
         self.album_list.blockSignals(True)
         self.album_list.clear()
         for album, artist, year, n, _dur, sample in self.library.all_albums(self.query):
-            item = QListWidgetItem(QIcon(letter_tile(album, LIST_ICON)), f"{album}\n{artist}")
+            item = QListWidgetItem(f"{album}\n{artist}")
+            if self._list_covers():
+                item.setIcon(QIcon(letter_tile(album, LIST_ICON)))
             item.setData(Qt.UserRole, (artist, album, year))
             item.setData(ICON_KEY, (album, sample))
             item.setToolTip(f"{n} szám")
@@ -1466,6 +1488,7 @@ class MainWindow(QMainWindow):
         if self.worker is None:
             self._scan_state = (False, "", 0, 0)  # a korábbi eredmény már nem érdekes
         self._show_scan_state(*self._scan_state)
+        covers_before = self._list_covers()
         accepted = dialog.exec()
         self.folders_panel = self.settings_dialog = None  # az ablakkal együtt megszűnnek
         if accepted:
@@ -1476,6 +1499,8 @@ class MainWindow(QMainWindow):
             theme = self.settings.value("appearance/theme", "dark")
             if theme != style.THEME:
                 self.change_theme(theme)
+            if self._list_covers() != covers_before:
+                self.reload_library()
 
     # ---------- equalizer: a középső rész aljára dokkolva vagy külön ablakban ----------
     def _set_eq_docked(self, docked: bool) -> None:
@@ -1973,19 +1998,70 @@ class MainWindow(QMainWindow):
         edit.triggered.connect(lambda: self._edit_tags(mp3, len(paths) - len(mp3)))
         gone_set = self.library.missing_paths()
         gone = [p for p in paths if p in gone_set]
-        if gone:
+        present = [p for p in paths if p not in gone_set]
+        if gone or self.settings.value("library/allow_delete", False, type=bool):
             menu.addSeparator()
+        if gone:
             menu.addAction(f"Eltűnt számok kivétele a tárból ({len(gone)})").triggered.connect(
                 lambda: self._remove_missing(gone))
+        if self.settings.value("library/allow_delete", False, type=bool):
+            trash = menu.addAction("Áthelyezés a Lomtárba…")
+            trash.setEnabled(bool(present))
+            trash.triggered.connect(lambda: self._trash_tracks(present))
         menu.exec(source.viewport().mapToGlobal(pos))
 
-    # ---------- eltűnt számok ----------
+    # ---------- eltűnt számok, törlés a Lomtárba ----------
     def _remove_missing(self, paths: list[str]) -> None:
         """Az eltűntként jelölt számok kivétele a tárból (a lemezen úgysincsenek meg)."""
         n = self.library.remove_tracks(paths)
         LOG.info("Eltűnt számok kivéve a tárból: %d", n)
         self._library_files_changed()
         self.statusBar().showMessage(f"{n} eltűnt szám kikerült a tárból.", 6000)
+
+    def _trash_tracks(self, paths: list[str]) -> None:
+        """Gyorsmenü → Áthelyezés a Lomtárba: megerősítés után a fájlok a Lomtárba kerülnek,
+        és kikerülnek a tárból és a lejátszási listáról. A most szóló számhoz nem nyúl."""
+        playing = self.queue[self.queue_index]["path"] if 0 <= self.queue_index < len(self.queue) else None
+        skipped_playing = playing in paths
+        paths = [p for p in paths if p != playing]
+        if not paths:
+            QMessageBox.information(self, "Áthelyezés a Lomtárba",
+                                    "A most szóló számot nem lehet a Lomtárba helyezni.")
+            return
+        names = "\n".join(f"•  {os.path.basename(p)}" for p in paths[:12])
+        if len(paths) > 12:
+            names += f"\n…és még {len(paths) - 12} fájl"
+        text = (f"Biztosan a Lomtárba helyezed ezt a(z) {len(paths)} fájlt?\n\n{names}\n\n"
+                "A fájlok kikerülnek a zenetárból és a lejátszási listáról; a Lomtárból "
+                "visszaállíthatók.")
+        if skipped_playing:
+            text += "\n\nA most szóló számot kihagyom."
+        box = QMessageBox(QMessageBox.Warning, "Áthelyezés a Lomtárba", text,
+                          QMessageBox.Yes | QMessageBox.Cancel, self)
+        box.button(QMessageBox.Yes).setText("Áthelyezés a Lomtárba")
+        box.button(QMessageBox.Cancel).setText("Mégse")
+        box.setDefaultButton(QMessageBox.Cancel)
+        if box.exec() != QMessageBox.Yes:
+            return
+        done, failed = [], []
+        for p in paths:
+            (done if QFile.moveToTrash(p) else failed).append(p)
+        if done:
+            self.library.remove_tracks(done)
+            gone = set(done)
+            rows = [i for i, t in enumerate(self.queue) if t.get("path") in gone]
+            if rows:
+                self._playlist_remove(rows)
+            self._library_files_changed()
+        LOG.info("Lomtárba helyezve: %d fájl, sikertelen: %d", len(done), len(failed))
+        self.statusBar().showMessage(f"{len(done)} fájl a Lomtárba került.", 6000)
+        if failed:
+            more = f"\n…és még {len(failed) - 12}" if len(failed) > 12 else ""
+            QMessageBox.warning(
+                self, "Áthelyezés a Lomtárba",
+                f"{len(failed)} fájlt nem sikerült a Lomtárba helyezni (pl. nincs írási jog, "
+                "vagy a meghajtón nincs Lomtár):\n\n"
+                + "\n".join(os.path.basename(p) for p in failed[:12]) + more)
 
     def _library_files_changed(self) -> None:
         """Számok kerültek ki a tárból: borító-gyorsítótár, listák, tárolási ablak frissítése."""

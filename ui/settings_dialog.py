@@ -229,9 +229,28 @@ class SettingsDialog(QDialog):
             lambda on: self.close_cb.setEnabled(tray_available and on))
 
         # ---------- Zenetár ----------
+        self.scan_start_cb = self.list_covers_cb = self.allow_delete_cb = None
         if folders_panel is not None:
             lib_page, lp = _page()
             lp.addWidget(folders_panel, 1)
+            lp.addSpacing(10)
+            lp.addWidget(_sep())
+            self.scan_start_cb = _switch(
+                lp, "Gyűjtemény frissítése induláskor",
+                "A program indulásakor a háttérben újraolvassa a tármappákat: felveszi az új "
+                "számokat, frissíti a megváltozottakat, és megjelöli az eltűnteket.")
+            self.list_covers_cb = _switch(
+                lp, "Borítók a bal oldali listákban",
+                "Az Előadó és az Album nézet listájában a sorok előtt az előadó képe, illetve az "
+                "album borítója. Kikapcsolva a lista csak szöveges, így több sor fér el.")
+            self.allow_delete_cb = _switch(
+                lp, "Fájlok törlésének engedélyezése a gyorsmenüből",
+                "A számlistán és az albumrácson jobb kattintásra megjelenik az „Áthelyezés a "
+                "Lomtárba…” menüpont. A törlés előtt mindig megerősítést kér, és a fájlok a "
+                "Lomtárból visszaállíthatók.", sep=False)
+            self.scan_start_cb.setChecked(settings.value("library/scan_on_start", False, type=bool))
+            self.list_covers_cb.setChecked(settings.value("library/list_covers", True, type=bool))
+            self.allow_delete_cb.setChecked(settings.value("library/allow_delete", False, type=bool))
             _add_page(pages, lib_page)
             names.append("Zenetár")
 
@@ -659,4 +678,8 @@ class SettingsDialog(QDialog):
         s.setValue("log/console", self.log_console_cb.isChecked())
         s.setValue("options/dblclick_whole_album", self.whole_rb.isChecked())
         s.setValue("appearance/theme", "light" if self.theme_sw.isChecked() else "dark")
+        if self.scan_start_cb is not None:
+            s.setValue("library/scan_on_start", self.scan_start_cb.isChecked())
+            s.setValue("library/list_covers", self.list_covers_cb.isChecked())
+            s.setValue("library/allow_delete", self.allow_delete_cb.isChecked())
         super().accept()
