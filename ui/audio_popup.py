@@ -6,7 +6,7 @@ Két út közül lehet választani:
 A részletes kimenet-beállítás továbbra is a Beállítások → Audió fülön van.
 """
 
-from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, Qt, Signal
 from PySide6.QtWidgets import QFrame, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from player.hdmi import alsa_device_for, hdmi_sinks
@@ -181,12 +181,17 @@ class AudioOutputPopup(QFrame):
         self.details_requested.emit()
 
     def popup_above(self, anchor: QWidget) -> None:
-        """Megnyitás a gomb fölött, jobbra igazítva (a képernyőn belül tartva)."""
+        """Megnyitás a gomb fölött, jobbra igazítva (a programablakon belül tartva).
+
+        Nem a képernyőhöz igazítunk: Wayland alatt minden kijelző a (0,0) pontból indul, és
+        tükrözött második kijelzőnél (pl. HDMI) az `anchor.screen()` a kisebbet adhatja vissza,
+        amitől a panel a képernyő aljának közepére csúszott."""
         self.adjustSize()
         top_right = anchor.mapToGlobal(QPoint(anchor.width(), 0))
         pos = QPoint(top_right.x() - self.width(), top_right.y() - self.height() - 6)
-        screen = anchor.screen().availableGeometry()
-        pos.setX(max(screen.left() + 4, min(pos.x(), screen.right() - self.width() - 4)))
-        pos.setY(max(screen.top() + 4, pos.y()))
+        win = anchor.window()
+        area = QRect(win.mapToGlobal(QPoint(0, 0)), win.size())
+        pos.setX(max(area.left() + 4, min(pos.x(), area.right() - self.width() - 4)))
+        pos.setY(max(area.top() + 4, pos.y()))
         self.move(pos)
         self.show()
