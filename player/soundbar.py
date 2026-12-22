@@ -342,6 +342,11 @@ class SoundbarVolume(QObject):
         return self.connected and self._control
 
     @property
+    def real(self) -> tuple[int, bool]:
+        """A soundbar saját, legutóbb visszajelzett hangereje: (%, némítva) – a trim nélkül."""
+        return self._real
+
+    @property
     def controllable(self) -> bool:
         return self.linked and self._player.output_kind != "raw"
 

@@ -7,7 +7,7 @@ A részletes kimenet-beállítás továbbra is a Beállítások → Audió fül�
 """
 
 from PySide6.QtCore import QPoint, QRect, Qt, Signal
-from PySide6.QtWidgets import QFrame, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from player.hdmi import alsa_device_for, hdmi_sinks
 from ui.settings_dialog import SPDIF_CODECS
@@ -45,6 +45,7 @@ TEXTS = {
                            "és nyisd meg újra ezt a panelt.",
 
     "custom_note": "Most egyéni kimenet van beállítva (Beállítások → Audió).",
+    "diagnose": "Miért nem szól?",
     "details": "Részletes beállítások…",
 }
 
@@ -116,6 +117,7 @@ class AudioOutputPopup(QFrame):
 
     chosen = Signal()            # a kimenet megváltozott (a beállítások már elmentve)
     details_requested = Signal()  # „Részletes beállítások…”
+    diagnose_requested = Signal()  # „Miért nem szól?”
 
     def __init__(self, settings, audio_devices: list[dict], parent: QWidget | None = None) -> None:
         super().__init__(parent, Qt.Popup)
@@ -168,12 +170,17 @@ class AudioOutputPopup(QFrame):
             note.setWordWrap(True)
             lay.addWidget(note)
 
-        details = QPushButton(TEXTS["details"])
-        details.setObjectName("flat")
-        details.setStyleSheet("font-size: 12px; padding: 2px 0;")
-        details.setCursor(Qt.PointingHandCursor)
-        details.clicked.connect(self._details)
-        lay.addWidget(details, 0, Qt.AlignRight)
+        links = QHBoxLayout()
+        for key, signal in (("diagnose", self.diagnose_requested), ("details", self.details_requested)):
+            link = QPushButton(TEXTS[key])
+            link.setObjectName("flat")
+            link.setStyleSheet("font-size: 12px; padding: 2px 0;")
+            link.setCursor(Qt.PointingHandCursor)
+            link.clicked.connect(lambda _c=False, s=signal: self._follow(s))
+            links.addWidget(link)
+            if key == "diagnose":
+                links.addStretch(1)
+        lay.addLayout(links)
 
         self.system_opt.clicked.connect(lambda: self._choose("system"))
         self.direct_opt.clicked.connect(lambda: self._choose("direct"))
@@ -184,9 +191,9 @@ class AudioOutputPopup(QFrame):
             self.chosen.emit()
         self.close()
 
-    def _details(self) -> None:
+    def _follow(self, signal) -> None:
         self.close()
-        self.details_requested.emit()
+        signal.emit()
 
     def popup_above(self, anchor: QWidget) -> None:
         """Megnyitás a gomb fölött, jobbra igazítva (a programablakon belül tartva).

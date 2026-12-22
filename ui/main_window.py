@@ -61,6 +61,7 @@ from library.tags import is_writable
 from library.wishlist import Wishlist
 from library.worker import CoverSearchWorker, ScanWorker
 from player.engine import MPV_ERROR, Player
+from player.diagnose import output_blocker
 from player.hdmi import SinkWatcher, alsa_device_for, pipewire_hdmi_name
 from player.soundbar import SoundbarVolume
 
@@ -76,6 +77,7 @@ from ui.audio_popup import AudioOutputPopup
 from ui.equalizer_panel import EqualizerPanel, EqualizerWindow
 from ui.folder_tree import fill_tree
 from ui.osd import VolumeOsd
+from ui.sound_check import SoundCheckWindow
 from ui.toast import Toast
 from ui.icons import app_icon
 from ui.info_panel import InfoPanel
@@ -191,6 +193,9 @@ def letter_tile(text: str, size: int) -> QPixmap:
     return _tile_cache[key]
 
 
+SKIP_FAILED_DELAY = 1000  # ms: hibás fájl után ennyi idő múlva jön a következő szám
+
+
 def fmt_time(seconds: float) -> str:
     seconds = int(round(seconds or 0))
     h, rest = divmod(seconds, 3600)
@@ -269,6 +274,8 @@ class MainWindow(QMainWindow):
         self._soundbar_waiting = False    # a soundbar-kérdés után várunk a lejátszás indításával
         self._soundbar_confirmed = False  # a program futása alatt egyszer kérdezünk rá
         self._output_fallback = False     # a mentett kimenet nem nyílt meg: ideiglenesen az automatikus szól
+        self._failed_in_row = 0           # egymás után ennyi szám nem volt lejátszható
+        self.sound_check: SoundCheckWindow | None = None  # „Miért nem szól?”, első megnyitáskor jön létre
         self._auto_next = False           # igaz, ha a szám magától ért véget (nem kérdezünk rá)
         self.shuffle = self.settings.value("shuffle", False, type=bool)
         self.repeat = self.settings.value("repeat", False, type=bool)
@@ -343,10 +350,9 @@ class MainWindow(QMainWindow):
             p.duration_changed.connect(self._on_duration)
             p.playing_changed.connect(self._on_playing_changed)
             p.track_ended.connect(self._on_track_ended)
-            p.failed.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
+            p.failed.connect(self._on_play_failed)
             p.bitstream_failed.connect(lambda msg: self.statusBar().showMessage(msg, 15000))
-            p.output_status.connect(lambda msg: self.statusBar().showMessage(msg, 0) if msg
-                                    else self.statusBar().clearMessage())
+            p.output_status.connect(self._output_status)
             p.output_failed.connect(self._audio_output_failed)
             p.safety_pause.connect(lambda msg: self.statusBar().showMessage(msg, 20000))
             self.soundbar = SoundbarVolume(p, self.settings, self)
@@ -354,6 +360,7 @@ class MainWindow(QMainWindow):
             self.sink_watcher = SinkWatcher(self)
             self.sink_watcher.changed.connect(self._configure_soundbar)
             self.osd_toast = Toast(self)
+            self.output_toast = Toast(self)
             self.osd = VolumeOsd(lambda text: self.osd_toast.show_message(text, "info", 1500), self)
             self.soundbar.remote_changed.connect(self._soundbar_remote)
             self.soundbar.message.connect(lambda msg: self.statusBar().showMessage(msg, 10000))
@@ -454,6 +461,9 @@ class MainWindow(QMainWindow):
         eq_action = QAction("Equalizer…", self)
         eq_action.triggered.connect(self._open_equalizer)
         tools_menu.addAction(eq_action)
+        sound_action = QAction("Miért nem szól?…", self)
+        sound_action.triggered.connect(self._open_sound_check)
+        tools_menu.addAction(sound_action)
         storage_action = QAction("Zenék tárolása…", self)
         storage_action.triggered.connect(self._open_storage)
         tools_menu.addAction(storage_action)
@@ -1455,9 +1465,28 @@ class MainWindow(QMainWindow):
                                  self.player.audio_devices() if self.player else [], self)
         popup.chosen.connect(self._apply_audio_output)
         popup.details_requested.connect(lambda: self._open_settings("Audió"))
+        popup.diagnose_requested.connect(self._open_sound_check)
         if not self.player:
             popup.setEnabled(False)
         popup.popup_above(self.audio_status)
+
+    def _open_sound_check(self) -> None:
+        if self.sound_check is None:
+            self.sound_check = SoundCheckWindow(self._sound_facts, self)
+        self.sound_check.show()
+        self.sound_check.raise_()
+        self.sound_check.activateWindow()
+
+    def _sound_facts(self) -> tuple[dict | None, dict, list[dict]]:
+        """A „Miért nem szól?” panel adatai: (lejátszó, soundbar, az mpv eszközlistája)."""
+        if not self.player:
+            return None, {"connected": False, "level": 0, "muted": False}, []
+        info = self.player.diagnostic_info()
+        info["direct_name"] = self.settings.value("audio/direct_name", "") if info["backend"] == "alsa" else ""
+        info["fallback"] = self._output_fallback
+        level, muted = self.soundbar.real
+        return (info, {"connected": self.soundbar.connected, "level": level, "muted": muted},
+                self.player.audio_devices())
 
     def _resolve_direct_device(self) -> None:
         """„Közvetlenül a soundbarra” módban az ALSA-eszközt a készülék neve alapján keressük
@@ -1607,6 +1636,25 @@ class MainWindow(QMainWindow):
         self._update_audio_status()
         self._refresh_gain_display()
 
+    def _output_blocker(self) -> str:
+        """A program neve, amely a beállított közvetlen (ALSA) kimenetet foglalja; különben üres."""
+        backend, device, *_rest = audio_output_args(self.settings)
+        if backend != "alsa" or self._output_fallback:
+            return ""
+        return output_blocker(device, self.player.audio_devices())
+
+    def _output_status(self, msg: str) -> None:
+        """Kimenetváltás közbeni állapot toastban; ha más program foglalja a kimenetet, megnevezzük."""
+        if not msg:  # megnyílt, vagy a hibaablak következik
+            self.output_toast.dismiss()
+            return
+        blocker = self._output_blocker()
+        if blocker:
+            msg = (f"A kimenetet most ez használja: {blocker}. Állítsd le ott a hangot, "
+                   "és a Vinyl átveszi…")
+        # próbánként (1–3 mp) megújul; ha közben mást indítanak, magától eltűnik
+        self.output_toast.show_message(msg, "warning" if blocker else "info", 4000)
+
     def _audio_output_failed(self) -> None:
         """A lejátszó az újrapróbálások után sem tudta megnyitni az új kimenetet."""
         if not self.player:
@@ -1614,10 +1662,16 @@ class MainWindow(QMainWindow):
         LOG.warning("A beállított audio kimenet nem nyílt meg")
         # a beállítást NEM írjuk felül, és magától sem szól tovább: a soundbar lehet, hogy csak
         # ki van kapcsolva, ilyenkor egy váratlan hangszórós lejátszás rosszabb, mint a csend
-        box = QMessageBox(QMessageBox.Warning, "Audio kimenet",
-                          "A beállított audio kimenet nem nyitható meg.\n\n"
-                          "Ha soundbarra vagy erősítőre szól, ellenőrizd, hogy be van-e kapcsolva, "
-                          "majd próbáld újra.", QMessageBox.NoButton, self)
+        blocker = self._output_blocker()
+        if blocker:
+            text = (f"A kimenetet most más program használja: {blocker}.\n\n"
+                    "Közvetlen módban egyszerre csak egy program szólhat. Állítsd le ott a hangot, majd "
+                    "próbáld újra, vagy válts a Linux hangrendszerére: azon együtt is szólhatnak.")
+        else:
+            text = ("A beállított audio kimenet nem nyitható meg.\n\n"
+                    "Ha soundbarra vagy erősítőre szól, ellenőrizd, hogy be van-e kapcsolva, "
+                    "majd próbáld újra.")
+        box = QMessageBox(QMessageBox.Warning, "Audio kimenet", text, QMessageBox.NoButton, self)
         retry = box.addButton("Újrapróbálás", QMessageBox.AcceptRole)
         fallback = box.addButton("Váltás a Linux hangrendszerre", QMessageBox.ActionRole)
         box.addButton("Mégse", QMessageBox.RejectRole)
@@ -2410,6 +2464,8 @@ class MainWindow(QMainWindow):
         self.play_tracks(tracks, row)
 
     def _on_position(self, pos: float) -> None:
+        if pos > 0:
+            self._failed_in_row = 0
         self.time_left.setText(fmt_time(pos))
         if self._duration and not self._seeking:
             self.seek_slider.setValue(int(pos / self._duration * 1000))
@@ -2489,6 +2545,29 @@ class MainWindow(QMainWindow):
         self.play_btn.setText("⏸" if playing else "▶")
         if playing:
             self.visualizer.start()
+
+    def _on_play_failed(self, message: str, bad_file: bool) -> None:
+        """Nem szólalt meg a szám. Hibás fájlnál (ha be van kapcsolva) rövid várakozás után a
+        következő jön; ha a kimenettel van baj, nem, mert az sem szólalna meg."""
+        name = ""
+        if 0 <= self.queue_index < len(self.queue):
+            name = self.queue[self.queue_index]["title"]
+        skip = bad_file and self.settings.value("options/skip_failed", True, type=bool)
+        if not skip:
+            self.statusBar().showMessage(f"{message} ({name})" if name and bad_file else message, 6000)
+            return
+        self._failed_in_row += 1
+        if self._failed_in_row >= len(self.queue):  # körbeért: a listában semmi sem játszható le
+            self._failed_in_row = 0
+            self.statusBar().showMessage("A lejátszási lista egyik száma sem játszható le.", 15000)
+            return
+        self.statusBar().showMessage(f"Hibás fájl, átugorva: {name}", 8000)
+        QTimer.singleShot(SKIP_FAILED_DELAY, lambda i=self.queue_index: self._skip_failed(i))
+
+    def _skip_failed(self, index: int) -> None:
+        # ha közben a felhasználó mást indított, nem szólunk bele
+        if self.player and self.player.is_idle and self.queue_index == index:
+            self._on_track_ended()
 
     def _on_track_ended(self) -> None:
         self._auto_next = True

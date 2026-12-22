@@ -59,6 +59,25 @@ def alsa_device_for(name: str, devices: list[dict]) -> str | None:
     return None
 
 
+def hw_paths(device: str, devices: list[dict]) -> set[str]:
+    """Az mpv ALSA-eszközéhez (pl. alsa/hdmi:CARD=Generic,DEV=2) tartozó hardvereszközök („hw:Generic,8”).
+
+    Az mpv HDMI-sorszáma nem azonos az ALSA hw-sorszámmal, ezért a leírás alapján (a
+    csatlakoztatott készülék neve) keressük meg a megfelelő plughw-eszközt."""
+    m = re.match(r"alsa/\w+:CARD=([^,]+),DEV=(\d+)", device or "")
+    if not m:
+        return set()
+    card, hw = m.group(1), {int(m.group(2))}
+    desc = next((d.get("description") or "" for d in devices if d.get("name") == device), "")
+    if device.startswith("alsa/hdmi:") and desc:
+        prefix = desc.split("/")[0] + "/"
+        found = {int(n.group(1)) for d in devices
+                 if (n := re.match(rf"alsa/plughw:CARD={re.escape(card)},DEV=(\d+)$", d.get("name", "")))
+                 and (d.get("description") or "").startswith(prefix)}
+        hw = found or hw
+    return {f"hw:{card},{n}" for n in hw}
+
+
 def pipewire_hdmi_name(devices: list[dict], node: str = "") -> str | None:
     """Melyik HDMI-készülékre szól a PipeWire (vagy PulseAudio): az ELD szerinti név, különben None.
 

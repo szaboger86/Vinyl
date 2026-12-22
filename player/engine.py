@@ -7,7 +7,6 @@ import json
 import locale
 import logging
 import math
-import re
 import shutil
 import subprocess
 import time
@@ -15,6 +14,7 @@ import time
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
 import app_log
+from player.hdmi import hw_paths
 
 LOG = logging.getLogger("vinyl.player")
 
@@ -47,7 +47,7 @@ class Player(QObject):
     duration_changed = Signal(float)   # mp
     playing_changed = Signal(bool)     # True = szól, False = szünet/megállt
     track_ended = Signal()             # a szám magától végigért
-    failed = Signal(str)               # nem sikerült lejátszani
+    failed = Signal(str, bool)         # nem sikerült lejátszani: üzenet, a fájl hibás-e (nem a kimenet)
     output_changed = Signal()          # az audio kimenet (ao, formátum) megváltozott
     bitstream_failed = Signal(str)     # a passthrough / AC3 kimenet nem nyílt meg: PCM-re váltott
     _ao_failing = Signal()             # belső: az mpv szálából a főszálra
@@ -84,9 +84,17 @@ class Player(QObject):
         self._switch_failed.connect(self._schedule_retry)
         self._rg_loaded.connect(self._set_rg_gain)
         self._resume: tuple[str, float] | None = None  # kimenetváltás közbeni szám: (fájl, pozíció)
+        self._resume_sent = False    # az új kimenethez a szám újratöltése már elindult
+        self._file_loaded = False    # az utoljára indított fájl betöltődött (lassú lemeznél ez idő)
+        self._watch_timer = QTimer(self)
+        self._watch_timer.setSingleShot(True)
+        self._watch_timer.setInterval(SWITCH_WATCH)
+        self._watch_timer.timeout.connect(self._check_output_opened)
         self._retries_left = 0
         self._failed_resume: tuple[str, float] | None = None
         self._retry_pending = False
+        self._path = ""              # az utoljára indított fájl
+        self._last_error = ("", "")  # az utolsó indítás hibája: (üzenet, fájl)
         self._muted = False
         self.external_volume = False  # a hangerőt a soundbar szabályozza: a program nem halkít
         self._trim, self._trim_muted = 1.0, False  # … kivéve a kiegészítő halkítást (set_trim)
@@ -140,7 +148,10 @@ class Player(QObject):
     def _on_output(self, name, value) -> None:
         if not self._closed:
             LOG.debug("Kimenet változott: %s = %s", name, value)
-            if name == "current-ao" and value and self._resume:
+            # csak az újratöltés utáni megnyitás számít: a beállítások átírása közben az mpv egy
+            # pillanatra más eszközt is megnyithat
+            if (name == "current-ao" and value and self._resume and self._resume_sent
+                    and self._mpv.current_ao):
                 LOG.info("Az új kimenet megnyílt: %s", value)
                 self._resume = None
                 self.output_status.emit("")
@@ -184,6 +195,7 @@ class Player(QObject):
         """A fájl betöltődött: ReplayGain az AC3 módhoz, majd mit talált benne az mpv."""
         if self._closed:
             return
+        self._file_loaded = True
         self._pick_preferred_track()
         self._raw_check()
         self._rg_loaded.emit(self._compute_rg())
@@ -213,15 +225,21 @@ class Player(QObject):
             LOG.info("A szám végigért")
             self.track_ended.emit()
         elif reason == b"error":
+            # ha a kimenet nem nyílt meg, a fájl jó: a következő szám sem szólalna meg
+            bad_file = b"audio output" not in (info.get("file_error") or b"")
+            if bad_file:
+                self._resume = None  # nincs mit újrapróbálni
             if self._hold and not self._resume:  # be sem töltődött: a szünet ne ragadjon be
                 self._hold = False
                 self._mpv.pause = False
-            if self._resume and b"audio output" in (info.get("file_error") or b""):
+            if self._resume:
                 LOG.warning("A kimenet nem nyílt meg (próbák hátra: %d)", self._retries_left)
                 self._switch_failed.emit()  # nem hiba még: újrapróbáljuk
                 return
             LOG.error("A fájl nem játszható le: %s", info)
-            self.failed.emit("A fájl nem játszható le.")
+            text = "A fájl nem játszható le." if bad_file else "A hangkimenet nem nyitható meg."
+            self._last_error = (text, self._path)
+            self.failed.emit(text, bad_file)
         else:
             LOG.debug("A lejátszás véget ért: %s", reason)
 
@@ -260,11 +278,17 @@ class Player(QObject):
         if self._closed:
             return
         LOG.info("Lejátszás: %s", path)
-        self._resume = None  # új szám: a függőben lévő kimenet-újrapróbálás érvénytelen
+        self._path, self._last_error = path, ("", "")
+        # új szám: a függőben lévő újrapróbálás érvénytelen. Az indítást ugyanúgy felügyeljük, mint a
+        # kimenetváltást, mert foglalt eszköznél az mpv akár egy percig némán áll
+        self._resume, self._resume_sent, self._file_loaded = (path, 0.0), True, False
+        self._failed_resume = None
+        self._retries_left = SWITCH_RETRIES.get(self._output[0], SWITCH_RETRIES["default"])
         self._hold = self._raw_possible()
         self._mpv.pause = self._hold
         self._refresh_chain()
         self._mpv.play(path)
+        self._watch_output()
 
     def toggle_pause(self) -> None:
         if not self._closed and not self._mpv.idle_active:
@@ -272,6 +296,7 @@ class Player(QObject):
 
     def stop(self) -> None:
         if not self._closed:
+            self._resume = None
             self._mpv.stop()
 
     def seek(self, seconds: float) -> None:
@@ -446,24 +471,10 @@ class Player(QObject):
             self.output_changed.emit()
 
     def _sink_for_alsa(self, device: str) -> dict | None:
-        """Az ALSA-eszközhöz (pl. alsa/hdmi:CARD=Generic,DEV=2) tartozó PipeWire-sink hangereje.
-
-        Az mpv HDMI-sorszáma nem azonos az ALSA hw-sorszámmal, ezért a leírás alapján (a
-        csatlakoztatott készülék neve) keressük meg a megfelelő plughw-eszközt."""
-        m = re.match(r"alsa/\w+:CARD=([^,]+),DEV=(\d+)", device or "")
-        if not m:
+        """Az ALSA-eszközhöz (pl. alsa/hdmi:CARD=Generic,DEV=2) tartozó PipeWire-sink hangereje."""
+        paths = hw_paths(device, self.audio_devices())
+        if not paths:
             return None
-        card, dev = m.group(1), int(m.group(2))
-        devices = self.audio_devices()
-        desc = next((d.get("description", "") for d in devices if d.get("name") == device), "")
-        hw = {dev}
-        if device.startswith("alsa/hdmi:") and desc:
-            prefix = desc.split("/")[0] + "/"
-            for d in devices:
-                n = re.match(rf"alsa/plughw:CARD={re.escape(card)},DEV=(\d+)$", d.get("name", ""))
-                if n and d.get("description", "").startswith(prefix):
-                    hw.add(int(n.group(1)))
-        paths = {f"hw:{card},{n}" for n in hw}
         try:
             out = subprocess.run(["pactl", "--format=json", "list", "sinks"], capture_output=True,
                                  text=True, timeout=2, check=False).stdout
@@ -735,10 +746,11 @@ class Player(QObject):
         else:
             self._apply_filters()
             self._sync_mpv_volume()
+        target = [("ao", "" if backend == "auto" else backend), ("audio_device", device)]
+        if backend == "alsa":  # előbb az eszköz: különben az ALSA alapértelmezett kimenete is megnyílna
+            target.reverse()
         for name, value in (("audio_channels", "7.1,5.1,stereo" if multi else "auto-safe"),
-                            ("ao", "" if backend == "auto" else backend),
-                            ("audio_device", device),
-                            ("audio_spdif", spdif)):
+                            *target, ("audio_spdif", spdif)):
             try:
                 setattr(self._mpv, name, value)
             except Exception as exc:
@@ -777,7 +789,7 @@ class Player(QObject):
         if not path:
             return False
         LOG.info("Kimenetváltás: a szám újratöltése a(z) %.1f. másodpercnél", pos or 0.0)
-        self._resume = (path, pos or 0.0)
+        self._resume, self._resume_sent = (path, pos or 0.0), False
         self._retries_left = SWITCH_RETRIES.get(backend, SWITCH_RETRIES["default"])
         return True
 
@@ -790,6 +802,7 @@ class Player(QObject):
         if self._raw_possible() and not self._mpv.pause:
             self._hold = True
             self._mpv.pause = True
+        self._resume_sent, self._file_loaded = True, False
         self._mpv.command("loadfile", path, "replace", -1, options)
 
     def _schedule_retry(self) -> None:
@@ -833,7 +846,7 @@ class Player(QObject):
     def _watch_output(self) -> None:
         """Felügyelet: az mpv foglalt eszköznél néha hiba nélkül „beragad” (PCM-re visszaesik, de
         nem nyitja újra a kimenetet), ezért hibajel nélkül is újrapróbáljuk, ha nem nyílt meg."""
-        QTimer.singleShot(SWITCH_WATCH, self._check_output_opened)
+        self._watch_timer.start()
 
     def _check_output_opened(self) -> None:
         if self._closed or not self._resume or self._retry_pending:
@@ -846,6 +859,8 @@ class Player(QObject):
             LOG.info("Az új kimenet megnyílt: %s", self._mpv.current_ao)
             self._resume = None
             self.output_status.emit("")
+        elif not self._file_loaded:
+            self._watch_output()  # a fájl még töltődik (pl. felpörgő lemez): a kimenet nem hibás
         else:
             LOG.warning("Az új kimenet %d mp után sem nyílt meg, újrapróbálás", SWITCH_WATCH // 1000)
             self._schedule_retry()
@@ -908,6 +923,26 @@ class Player(QObject):
                 "system_pct": self._sys_pct, "muted": muted, "norm": self._norm[0],
                 "target": self._norm[1]}
 
+    def diagnostic_info(self) -> dict:
+        """Minden, ami a „Miért nem szól?” panelhez kell a lejátszóról (player/diagnose.py)."""
+        gains, out = self.gain_info(), self.output_info()
+        track = next((t for t in self.audio_tracks() if t["selected"]), None)
+        paused = not self._closed and bool(self._mpv.pause)
+        return {
+            "idle": self.is_idle, "paused": paused, "retrying": self._resume is not None,
+            "safety_pause": paused and self._raw_announced and (self.position() or 0) < 1,
+            "error": self._last_error[0], "error_file": self._last_error[1],
+            "backend": self._output[0], "device": self._output[1], "ao": out["ao"],
+            "format": out["format"] or "", "rate": out["rate"], "channels": out["channels"],
+            "kind": self.output_kind, "bitstream_off": self._bitstream_off, "multi": self._multi,
+            "codec": f"{track['codec'].upper()} {track['layout']}".strip() if track else "",
+            "volume": self.volume, "cap": self._cap, "muted": self._muted,
+            "external": self.external_volume, "trim": self._trim, "trim_muted": self._trim_muted,
+            "system_db": gains["system_db"], "system_pct": gains["system_pct"],
+            "norm": gains["norm"], "rg_db": gains["rg_db"],
+            "eq_db": gains["eq_preamp_db"] if self._eq_state else None,
+        }
+
     def output_info(self) -> dict:
         """A tényleges kimenet: ao, eszköz, mintavétel, csatornák, formátum (ami még nem ismert: None)."""
         info = {"system_volume": self._sys_pct, "volume_control": True, "ao": None, "device": None, "rate": None, "channels": None, "format": None,
@@ -937,5 +972,6 @@ class Player(QObject):
             return
         LOG.info("A lejátszó leáll")
         self._stop_follow()
+        self._watch_timer.stop()
         self._closed = True  # innentől semmi sem nyúl az mpv-hez
         self._mpv.terminate()

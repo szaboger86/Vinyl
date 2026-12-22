@@ -388,6 +388,15 @@ class SettingsDialog(QDialog):
                                "szünet lesz: előbb lehalkíthatod a soundbart, utána folytatod "
                                "a lejátszást (▶).")
         self.safe_cb.setChecked(settings.value("audio/safe_switch", True, type=bool))
+        pl.addSpacing(18)
+        title = QLabel("Hibás fájlok")
+        title.setStyleSheet("font-weight: 600;")
+        pl.addWidget(title)
+        self.skip_cb = _switch(pl, "Hibás fájl átugrása",
+                               "Ha egy szám nem játszható le (sérült vagy hiányzó fájl), a program "
+                               "jelzi, és magától a következőre lép. Kikapcsolva megáll a hibás "
+                               "számnál. Ha a hangkimenettel van baj, nem ugrál.")
+        self.skip_cb.setChecked(settings.value("options/skip_failed", True, type=bool))
         pl.addStretch(1)
         _add_page(pages, play)
         names.append("Lejátszás")
@@ -742,6 +751,7 @@ class SettingsDialog(QDialog):
         s.setValue("audio/soundbar_volume", self.bar_vol_cb.isChecked())
         s.setValue("volume/soundbar_max", self.bar_max_sp.value())
         s.setValue("options/soundbar_osd", self.bar_osd_cb.isChecked())
+        s.setValue("options/skip_failed", self.skip_cb.isChecked())
         s.setValue("audio/safe_switch", self.safe_cb.isChecked())
         s.setValue("audio/spdif_codecs",
                    ",".join(k for k, cb in self.codec_cbs.items() if cb.isChecked()))
