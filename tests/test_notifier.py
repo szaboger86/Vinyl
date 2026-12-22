@@ -49,6 +49,10 @@ class NotificationTest(_Base):
         self.active = w
         w.toggle_play()
         self.assertEqual(self.sent, [])
+        self.settings.setValue("notify/foreground", True)
+        w.toggle_play()
+        w.toggle_play()
+        self.assertEqual([s[0] for s in self.sent], ["Folytatás"])  # a szünet külön ki van kapcsolva
 
     def test_volume_is_coalesced(self) -> None:
         """Értesítés: gyors hangerőváltásnál egy, a végső értékkel"""
@@ -83,12 +87,15 @@ class NotificationTest(_Base):
         self.assertEqual(previews, [(True, "pill", "top-center")])
         self.assertIsNone(self.settings.value("notify/type"))  # az előnézet nem ment
         dialog.notify_cbs["track"].setChecked(False)
+        self.assertFalse(dialog.notify_front_cb.isChecked())
+        dialog.notify_front_cb.setChecked(True)
         dialog.accept()
         self.assertEqual(self.settings.value("notify/type"), "builtin")
         w, _m = self.open_window()
         self.assertEqual((w.notifier.builtin, w.notifier.style, w.notifier.position),
                          (True, "pill", "top-center"))
         self.assertFalse(notifier.enabled(self.settings, "track"))
+        self.assertTrue(self.settings.value("notify/foreground", False, type=bool))
 
     def test_preview_uses_the_unsaved_choice(self) -> None:
         """Értesítés: az előnézet a választottat mutatja, a mentett beállítás marad"""

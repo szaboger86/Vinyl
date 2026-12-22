@@ -601,8 +601,6 @@ class SettingsDialog(QDialog):
         title = QLabel("Miről jöjjön értesítés")
         title.setStyleSheet("font-weight: 600;")
         nt.addWidget(title)
-        nt.addWidget(_hint("A számváltás, a szüneteltetés és a folytatás csak akkor jelez, ha a Vinyl "
-                           "ablaka nincs az előtérben.", 0))
         self.notify_cbs = {
             "track": _switch(nt, "Számváltás", "Új szám indulásakor, rádiónál új állomásnál és új számcímnél."),
             "pause": _switch(nt, "Szüneteltetés"),
@@ -613,6 +611,11 @@ class SettingsDialog(QDialog):
         }
         for event, cb in self.notify_cbs.items():
             cb.setChecked(notifier.enabled(settings, event))
+        self.notify_front_cb = _switch(
+            nt, "Akkor is, ha a Vinyl az előtérben van",
+            "Kikapcsolva a számváltás, a szüneteltetés és a folytatás csak akkor jelez, ha a Vinyl "
+            "ablaka nincs az előtérben.", sep=False)
+        self.notify_front_cb.setChecked(settings.value("notify/foreground", False, type=bool))
         nt.addStretch(1)
         _add_page(pages, note)
         names.append("Értesítések")
@@ -846,6 +849,7 @@ class SettingsDialog(QDialog):
         s.setValue("notify/position", position)
         for event, cb in self.notify_cbs.items():
             s.setValue(notifier.EVENTS[event][0], cb.isChecked())
+        s.setValue("notify/foreground", self.notify_front_cb.isChecked())
         s.setValue("options/web_info", self.web_info_cb.isChecked())
         s.setValue("options/info_cover", self.info_cover_cb.isChecked())
         s.setValue("options/info_cover_opacity", self.opacity_sl.value())

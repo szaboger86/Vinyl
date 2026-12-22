@@ -2166,10 +2166,12 @@ class MainWindow(QMainWindow):
 
     def _notify(self, event: str, title: str, body: str, progress: int | None = None) -> None:
         """Értesítés, ha az eseménynél be van kapcsolva. A hangerő kivételével csak akkor, ha a
-        program egyik ablaka sincs az előtérben: különben a változás amúgy is látszik."""
+        program egyik ablaka sincs az előtérben (különben a változás amúgy is látszik), hacsak a
+        „notify/foreground” beállítás mást nem mond."""
         if not notify_enabled(self.settings, event):
             return
-        if event != "volume" and QApplication.activeWindow() is not None:
+        if (event != "volume" and QApplication.activeWindow() is not None
+                and not self.settings.value("notify/foreground", False, type=bool)):
             return
         cover = self._notification_cover()
         if self.notifier.notify(title, body, cover, progress, transient=event != "track"):
