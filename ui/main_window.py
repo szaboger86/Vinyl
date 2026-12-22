@@ -55,6 +55,7 @@ from PySide6.QtWidgets import (
 import app_log
 from app_paths import CACHE_DIR, app_settings
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
+from library import playlist_file
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
 from library.now_playing import NowPlaying
@@ -2111,7 +2112,7 @@ class MainWindow(QMainWindow):
             "Volume": 0.0 if self._shown_muted() else s.value() / max(s.maximum(), 1),
             # a lista végén, ismétlés nélkül nincs következő: a gomb legyen inaktív
             "CanGoNext": st is not None or (self.repeat and bool(self.order))
-            or self.order_pos + 1 < len(self.order),
+            or self.order_pos + (self.queue_index >= 0) < len(self.order),
             "CanGoPrevious": bool(key), "CanPause": bool(key),
             "CanPlay": bool(key or self.queue or self.track_list.count()),
             "CanSeek": st is None and status != "Stopped" and length > 0,
@@ -2294,7 +2295,12 @@ class MainWindow(QMainWindow):
         lbl = QLabel("  LEJÁTSZÁSI LISTA")
         lbl.setObjectName("sectionTitle")
         lbl.setFixedHeight(32)
-        tlay.addWidget(lbl)
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 4, 0)
+        head.setSpacing(0)
+        head.addWidget(lbl, 1)
+        head.addWidget(self._build_playlist_button())
+        tlay.addLayout(head)
         tlay.addWidget(separator())
         self.playlist_list = PlaylistList()
         self.playlist_list.itemDoubleClicked.connect(
@@ -2513,6 +2519,8 @@ class MainWindow(QMainWindow):
             self.playlist_list.addItem(f"{n:02d}   {t['title']}")
         if 0 <= self.queue_index < len(self.queue):
             self.playlist_list.setCurrentRow(self.queue_index)
+        for act in (self.save_playlist_action, self.clear_playlist_action):
+            act.setEnabled(bool(self.queue))
         self._save_queue()
         self._mpris_update()
 
@@ -2600,6 +2608,111 @@ class MainWindow(QMainWindow):
         self.queue = []
         self.queue_index = -1
         self.order, self.order_pos = [], 0
+        self._refresh_playlist()
+
+    def _build_playlist_button(self) -> QPushButton:
+        """A lista fejlécének ☰ gombja; a menüje a gomb alatt, a jobb széléhez igazítva nyílik."""
+        self.playlist_btn = QPushButton("☰")
+        self.playlist_btn.setObjectName("flat")
+        self.playlist_btn.setToolTip("Lejátszólista betöltése, mentése, ürítése")
+        self.playlist_btn.clicked.connect(self._open_playlist_menu)
+        self.playlist_file_menu = QMenu(self)
+        # nyitott menünél a gombra kattintás csak becsukja, nem nyitja ki rögtön újra
+        self.playlist_file_menu.setAttribute(Qt.WA_NoMouseReplay)
+        self.load_playlist_action = self.playlist_file_menu.addAction("Lejátszólista betöltése…")
+        self.load_playlist_action.triggered.connect(self._load_playlist)
+        self.save_playlist_action = self.playlist_file_menu.addAction("Lejátszólista mentése…")
+        self.save_playlist_action.triggered.connect(self._save_playlist)
+        self.playlist_file_menu.addSeparator()
+        self.clear_playlist_action = self.playlist_file_menu.addAction("Lista ürítése")
+        self.clear_playlist_action.triggered.connect(self._playlist_clear)
+        for act in (self.save_playlist_action, self.clear_playlist_action):
+            act.setEnabled(False)  # üres listánál nincs mit
+        return self.playlist_btn
+
+    def _open_playlist_menu(self) -> None:
+        menu, btn = self.playlist_file_menu, self.playlist_btn
+        menu.popup(btn.mapToGlobal(QPoint(btn.width() - menu.sizeHint().width(), btn.height())))
+
+    # ---------- lejátszólista-fájlok (M3U, PLS) ----------
+    def _playlist_dir(self) -> str:
+        music = Path.home() / "Zenék"
+        last = self.settings.value("playlist/dir", "")
+        return last if last and os.path.isdir(last) else str(music if music.is_dir() else Path.home())
+
+    def _save_playlist(self) -> None:
+        """☰ → Lejátszólista mentése: a jelenlegi lista kiírása M3U vagy PLS fájlba."""
+        if not self.queue:
+            return
+        path, chosen = QFileDialog.getSaveFileName(
+            self, "Lejátszólista mentése", os.path.join(self._playlist_dir(), "Lejátszólista.m3u"),
+            "M3U lejátszólista (*.m3u *.m3u8);;PLS lejátszólista (*.pls)")
+        if not path:
+            return
+        if Path(path).suffix.lower() not in playlist_file.SUFFIXES:
+            path += ".pls" if "*.pls" in chosen else ".m3u"
+            # a kiegészített névre a fájlválasztó még nem kérdezett rá
+            if os.path.exists(path) and QMessageBox.question(
+                    self, "Lejátszólista mentése",
+                    f"Már van ilyen nevű fájl:\n{path}\n\nFelülírod?") != QMessageBox.Yes:
+                return
+        try:
+            playlist_file.save(path, self.queue)
+        except OSError as exc:
+            LOG.warning("A lejátszólista mentése nem sikerült: %s", exc)
+            QMessageBox.warning(self, "Lejátszólista mentése",
+                                f"A lejátszólistát nem sikerült menteni:\n{path}\n\n{exc.strerror or exc}")
+            return
+        self.settings.setValue("playlist/dir", os.path.dirname(path))
+        self.statusBar().showMessage(
+            f"Lejátszólista mentve: {os.path.basename(path)} ({len(self.queue)} szám)", 6000)
+
+    def _load_playlist(self) -> None:
+        """☰ → Lejátszólista betöltése: a fájl számai váltják a listát. A lejátszás nem indul el
+        magától, és ami épp szól, az szól tovább."""
+        path, _chosen = QFileDialog.getOpenFileName(
+            self, "Lejátszólista betöltése", self._playlist_dir(),
+            "Lejátszólisták (*.m3u *.m3u8 *.pls *.M3U *.M3U8 *.PLS);;Minden fájl (*)")
+        if not path:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            loaded = playlist_file.load(path, self.library.track_by_path)
+        except OSError as exc:
+            QApplication.restoreOverrideCursor()
+            LOG.warning("A lejátszólista betöltése nem sikerült: %s", exc)
+            QMessageBox.warning(self, "Lejátszólista betöltése",
+                                f"A lejátszólistát nem sikerült megnyitni:\n{path}\n\n{exc.strerror or exc}")
+            return
+        QApplication.restoreOverrideCursor()
+        self.settings.setValue("playlist/dir", os.path.dirname(path))
+        if loaded.tracks:
+            self._replace_queue(loaded.tracks)
+            self.statusBar().showMessage(
+                f"Lejátszólista betöltve: {os.path.basename(path)} ({len(loaded.tracks)} szám)", 6000)
+        notes = []
+        if loaded.missing:
+            more = f"\n…és még {len(loaded.missing) - 12}" if len(loaded.missing) > 12 else ""
+            notes.append(f"{len(loaded.missing)} szám fájlja nem található:\n"
+                         + "\n".join(f"•  {name}" for name in loaded.missing[:12]) + more)
+        if loaded.streams:
+            notes.append(f"{loaded.streams} internetes cím kimaradt; ezeket az Online rádió "
+                         "nézetben lehet felvenni.")
+        if not loaded.tracks:
+            notes.insert(0, "A fájlban nincs lejátszható szám, a jelenlegi lista megmaradt.")
+        if notes:
+            QMessageBox.information(self, "Lejátszólista betöltése", "\n\n".join(notes))
+
+    def _replace_queue(self, tracks: list[dict]) -> None:
+        """A lista cseréje lejátszás nélkül. Ha a most szóló szám az újban is benne van, onnan
+        folytatódik; ha nincs, utána az új lista első száma jön."""
+        current = None
+        if self.player and not self.player.is_idle and self.radio_playing is None \
+                and 0 <= self.queue_index < len(self.queue):
+            current = self.queue[self.queue_index]["path"]
+        self.queue = list(tracks)
+        self.queue_index = next((i for i, t in enumerate(tracks) if t["path"] == current), -1)
+        self._rebuild_order(max(self.queue_index, 0))
         self._refresh_playlist()
 
     def _playlist_menu(self, pos) -> None:
@@ -2762,6 +2875,8 @@ class MainWindow(QMainWindow):
         if not n:
             return False
         pos = self.order_pos + step
+        if step > 0 and self.queue_index < 0:  # ebből a listából még semmi sem szólt: az első jön
+            pos = self.order_pos
         if not 0 <= pos < n:
             if not self.repeat:
                 return False
