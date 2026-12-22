@@ -86,7 +86,7 @@ from ui.sound_check import SoundCheckWindow
 from ui.toast import Toast
 from ui.icons import app_icon
 from ui.info_panel import InfoPanel
-from ui.notifier import TrackNotifier
+from ui.notifier import Notifier, enabled as notify_enabled
 from ui.playlist_widget import PlaylistList
 from ui.radio_panel import RadioPanel, RadioSide, RadioTree, saved_layout, station_pixmap
 from ui.track_table import ROLE_TRACKS, TrackList, split_mka_name, tracks_from_label
@@ -285,7 +285,11 @@ class MainWindow(QMainWindow):
         self._migrate_settings()
         self.query = ""  # a szűrősáv aktuális szövege
         self._badge_paths: list[str] = []
-        self.notifier = TrackNotifier(self)
+        self.notifier = Notifier(self)
+        self._volume_note = QTimer(self)  # húzásnál, görgetésnél ne minden lépés küldjön értesítést
+        self._volume_note.setSingleShot(True)
+        self._volume_note.setInterval(120)
+        self._volume_note.timeout.connect(self._notify_volume)
         self.tray: QSystemTrayIcon | None = None
         self._quitting = False       # igaz, ha tényleg ki akarunk lépni (nem csak a tálcára zárni)
         self._close_to_tray = False
@@ -1177,6 +1181,7 @@ class MainWindow(QMainWindow):
             return
         if self._soundbar_off_warning(lambda: self._radio_activated(st)):
             return
+        resumed = st is self.radio_playing
         if self.radio_playing not in (None, st):
             self._set_radio_title("")
         self.radio_playing, self.radio_on = st, True
@@ -1188,6 +1193,10 @@ class MainWindow(QMainWindow):
         self._set_radio_title("")
         self._radio_state("connecting")
         self._refresh_track_links()
+        if resumed:
+            self._notify("resume", "Folytatás", st.name)
+        else:
+            self._notify("track", st.name, st.genre)
         # mint a zenénél: ha a soundbar hangereje elérhető, előbb biztonságos szintre áll
         self.soundbar.prepare(lambda: self._start_stream(st))
 
@@ -1205,6 +1214,8 @@ class MainWindow(QMainWindow):
         self.radio_panel.cards.viewport().update()
         if self.tray:
             self.tray.setToolTip(f"Vinyl\n{st.name}" + (f"\n{title}" if title else ""))
+        if title:
+            self._notify("track", title, st.name)
 
     def _radio_state(self, state: str) -> None:
         """connecting | playing | reconnecting (a lejátszótól), stopped"""
@@ -1616,12 +1627,13 @@ class MainWindow(QMainWindow):
         self.apply_general_settings()
 
     def apply_general_settings(self) -> None:
-        """Az Általános fül beállításainak életbe léptetése."""
+        """Az Általános és az Értesítések fül beállításainak életbe léptetése."""
         available = QSystemTrayIcon.isSystemTrayAvailable()
         show = available and self.settings.value("options/tray_icon", False, type=bool)
         self.tray.setVisible(show)
         # tálcaikon nélkül a bezárás a tálcára kizárná magát az ablakból: csak akkor él, ha látszik az ikon
         self._close_to_tray = show and self.settings.value("options/close_to_tray", False, type=bool)
+        self.notifier.configure(self.settings)
         self._apply_info_settings()
 
     def _apply_info_settings(self) -> None:
@@ -1950,7 +1962,8 @@ class MainWindow(QMainWindow):
                                 page=page if isinstance(page, str) else None,
                                 folders_panel=self.folders_panel,
                                 preview_cover=self.info_panel.set_watermark,
-                                preview_theme=self.change_theme)
+                                preview_theme=self.change_theme,
+                                preview_notify=self._preview_notification)
         self.settings_dialog = dialog
         if self.worker is None:
             self._scan_state = (False, "", 0, 0)  # a korábbi eredmény már nem érdekes
@@ -1969,6 +1982,8 @@ class MainWindow(QMainWindow):
             self.radio_panel.set_layout(saved_layout(self.settings))
             if self._list_covers() != covers_before:
                 self.reload_library()
+        else:
+            self.notifier.configure(self.settings)  # az előnézet folyamata ne maradjon feleslegesen
 
     # ---------- equalizer: a középső rész aljára dokkolva vagy külön ablakban ----------
     def _set_eq_docked(self, docked: bool) -> None:
@@ -2031,15 +2046,22 @@ class MainWindow(QMainWindow):
         self.info_panel.refresh_style()
         self.radio_side.refresh_style()
 
-    def _notification_cover(self, t: dict) -> str:
-        """Az értesítéshez a borító képfájlként (a gyorsítótár-mappában, a legutóbbi 20 marad)."""
+    # ---------- értesítések ----------
+    def _notification_cover(self) -> str:
+        """A lejátszósávon lévő szám borítója vagy állomás képe fájlként (a gyorsítótár-mappában,
+        a legutóbbi 20 marad)."""
+        st = self.radio_playing
+        t = self.queue[self.queue_index] if 0 <= self.queue_index < len(self.queue) else None
+        if st is None and t is None:
+            return ""
+        name = f"radio:{st.name}" if st else t["album"] + os.path.dirname(t["path"])
         cache = CACHE_DIR
         try:
             cache.mkdir(parents=True, exist_ok=True)
-            key = zlib.crc32((t["album"] + os.path.dirname(t["path"])).encode())
-            file = cache / f"cover-{key:08x}.png"
+            file = cache / f"cover-256-{zlib.crc32(name.encode()):08x}.png"
             if not file.exists():
-                cover_for(t["album"], 128, t["path"]).save(str(file), "PNG")
+                pixmap = station_pixmap(st.name, 256) if st else cover_for(t["album"], 256, t["path"])
+                pixmap.save(str(file), "PNG")
             old = sorted(cache.glob("cover-*.png"), key=lambda f: f.stat().st_mtime)[:-20]
             for f in old:
                 f.unlink(missing_ok=True)
@@ -2047,18 +2069,53 @@ class MainWindow(QMainWindow):
         except OSError:
             return ""
 
-    def _notify_track(self, t: dict) -> None:
-        """Új számnál értesítés, ha a program egyik ablaka sem az előtérben (pl. minimalizálva
-        van): ilyenkor a felhasználó nem látja a számváltást."""
-        if not self.settings.value("options/notify_track", True, type=bool):
+    def _now_playing(self) -> str:
+        if self.radio_playing is not None:
+            return self.radio_playing.name
+        if 0 <= self.queue_index < len(self.queue):
+            t = self.queue[self.queue_index]
+            return f"{t['title']} — {t['artist']}"
+        return ""
+
+    def _notify(self, event: str, title: str, body: str, progress: int | None = None) -> None:
+        """Értesítés, ha az eseménynél be van kapcsolva. A hangerő kivételével csak akkor, ha a
+        program egyik ablaka sincs az előtérben: különben a változás amúgy is látszik."""
+        if not notify_enabled(self.settings, event):
             return
-        if QApplication.activeWindow() is not None:
+        if event != "volume" and QApplication.activeWindow() is not None:
             return
-        title, body = t["title"], f"{t['artist']} — {t['album']}"
-        if self.notifier.notify(title, body, self._notification_cover(t)):
+        cover = self._notification_cover()
+        if self.notifier.notify(title, body, cover, progress, transient=event != "track"):
             return
         if self.tray is not None and self.tray.isVisible():  # nincs notify-send: a tálca üzenete
-            self.tray.showMessage(title, body, QIcon(cover_for(t["album"], 64, t["path"])), 4000)
+            self.tray.showMessage(title, body, QIcon(cover) if cover else app_icon(), 4000)
+
+    def _preview_notification(self, builtin: bool, style_name: str, position: str) -> None:
+        """Beállítások → Értesítések → Előnézet: a lejátszósávon lévő számmal, vagy mintaszöveggel."""
+        cover = self._notification_cover()
+        title, body = "A szám címe", "Előadó — Album"
+        if self.radio_playing is not None:
+            title, body = self.radio_playing.name, self.radio_playing.now or self.radio_playing.genre
+        elif cover:
+            t = self.queue[self.queue_index]
+            title, body = t["title"], f"{t['artist']} — {t['album']}"
+        else:
+            file = CACHE_DIR / "notify-sample.png"
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            app_icon().pixmap(256, 256).save(str(file), "PNG")
+            cover = str(file)
+        if not self.notifier.preview(builtin, style_name, position, title, body, cover):
+            QMessageBox.information(self.settings_dialog or self, "Előnézet",
+                                    "A rendszerértesítéshez hiányzik a notify-send (libnotify-bin csomag).")
+
+    def _volume_touched(self) -> None:
+        if not self._volume_note.isActive() and notify_enabled(self.settings, "volume"):
+            self._volume_note.start()
+
+    def _notify_volume(self) -> None:
+        muted, level = self._shown_muted(), self.vol_slider.value()
+        self._notify("volume", "Némítva" if muted else f"Hangerő: {level}%", self._now_playing(),
+                     0 if muted else level)
 
     def _toggle_window(self) -> None:
         if self.isVisible() and not self.isMinimized():
@@ -2100,6 +2157,7 @@ class MainWindow(QMainWindow):
             return
         self._cleaned = True
         self.tray.hide()  # ne maradjon szellemikon a tálcán
+        self._volume_note.stop()
         self.notifier.shutdown()
         if self.worker:
             self.worker.stop()
@@ -2281,12 +2339,14 @@ class MainWindow(QMainWindow):
         self.mute_btn = QPushButton()
         self.mute_btn.setObjectName("flat")
         self.mute_btn.clicked.connect(lambda: self.set_muted(not self._shown_muted()))
+        self.mute_btn.clicked.connect(lambda: self._volume_touched())
         vol.addWidget(self.mute_btn)
         self.vol_slider = VolumeSlider(Qt.Horizontal)
         self.vol_slider.setRange(0, 100)
         self.vol_slider.setValue(self.settings.value("volume", 65, type=int))
         self.vol_slider.setFixedWidth(90)
         self.vol_slider.valueChanged.connect(self._volume_changed)
+        self.vol_slider.valueChanged.connect(lambda _v: self._volume_touched())
         vol.addWidget(self.vol_slider)
         self.vol_label = QLabel(f"{self.vol_slider.value()}%")  # közvetlen módban a soundbar értéke
         self.vol_label.setObjectName("dim")
@@ -2682,7 +2742,7 @@ class MainWindow(QMainWindow):
         self.np_artist.setText(f"{t['artist']} — {t['album']}")
         if self.tray:
             self.tray.setToolTip(f"Vinyl\n{t['title']} — {t['artist']}")
-        self._notify_track(t)
+        self._notify("track", t["title"], f"{t['artist']} — {t['album']}")
         self.np_cover.setPixmap(cover_for(t["album"], 46, t["path"]))
         self.info_panel.show_track(t, self.library.track_by_path(t["path"]))
         self.time_left.setText("0:00")
@@ -2694,8 +2754,10 @@ class MainWindow(QMainWindow):
                 self._radio_activated(self.radio_playing)
             elif self.player.is_paused:  # biztonsági szünet (nyers bitstream) után folytatás
                 self.player.toggle_pause()
+                self._notify("resume", "Folytatás", self.radio_playing.name)
             else:
                 self._stop_radio()
+                self._notify("pause", "Leállítva", self.radio_playing.name)
             return
         if not self.player:
             return
@@ -2706,6 +2768,10 @@ class MainWindow(QMainWindow):
                 self._play_from_album(0)
         else:
             self.player.toggle_pause()
+            if self.player.is_paused:
+                self._notify("pause", "Szüneteltetve", self._now_playing())
+            else:
+                self._notify("resume", "Folytatás", self._now_playing())
 
     def next_track(self) -> None:
         if not self._radio_step(+1):

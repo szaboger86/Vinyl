@@ -87,7 +87,7 @@ Recommends: python3-numpy, libnotify-bin
 Description: $DISPLAY_NAME
  Saját fejlesztésű zenelejátszó és zenetár-kezelő Linuxra.
  Előadó, album és mappa szerinti nézet, szűrés, borítók, spektrum-vizualizáció,
- tálcaikon, értesítés új számnál.
+ tálcaikon, értesítések.
  .
  A zenetár és a beállítások felhasználónként, a saját könyvtárban vannak,
  a csomag nem tartalmaz adatot.

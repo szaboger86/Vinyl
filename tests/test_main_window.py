@@ -33,7 +33,8 @@ class MainWindowTest(AudioTestCase):
             self.addCleanup(patcher.stop)
         self.settings = app_settings()
         self.settings.clear()
-        for key in ("options/web_info", "options/notify_track", "audio/soundbar_ask"):
+        for key in ("options/web_info", "options/notify_track", "notify/pause", "notify/resume",
+                    "audio/soundbar_ask"):
             self.settings.setValue(key, False)
 
     def open_window(self):
