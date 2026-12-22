@@ -77,6 +77,7 @@ from ui.audio_popup import AudioOutputPopup
 from ui.equalizer_panel import EqualizerPanel, EqualizerWindow
 from ui.folder_tree import fill_tree
 from ui.osd import VolumeOsd
+from ui.self_test import SelfTestWindow, self_test_available
 from ui.sound_check import SoundCheckWindow
 from ui.toast import Toast
 from ui.icons import app_icon
@@ -276,6 +277,7 @@ class MainWindow(QMainWindow):
         self._output_fallback = False     # a mentett kimenet nem nyílt meg: ideiglenesen az automatikus szól
         self._failed_in_row = 0           # egymás után ennyi szám nem volt lejátszható
         self.sound_check: SoundCheckWindow | None = None  # „Miért nem szól?”, első megnyitáskor jön létre
+        self.self_test: SelfTestWindow | None = None  # Önellenőrzés, első megnyitáskor jön létre
         self._auto_next = False           # igaz, ha a szám magától ért véget (nem kérdezünk rá)
         self.shuffle = self.settings.value("shuffle", False, type=bool)
         self.repeat = self.settings.value("repeat", False, type=bool)
@@ -473,6 +475,10 @@ class MainWindow(QMainWindow):
         tag_action = QAction("Tag szerkesztő…", self)
         tag_action.triggered.connect(self._open_tag_dialog)
         tools_menu.addAction(tag_action)
+        if self_test_available():
+            test_action = QAction("Önellenőrzés…", self)
+            test_action.triggered.connect(self._open_self_test)
+            tools_menu.addAction(test_action)
         tools_menu.addSeparator()
         settings_action = QAction("Beállítások…", self)
         settings_action.setShortcut(QKeySequence("Ctrl+,"))
@@ -1477,6 +1483,13 @@ class MainWindow(QMainWindow):
         self.sound_check.raise_()
         self.sound_check.activateWindow()
 
+    def _open_self_test(self) -> None:
+        if self.self_test is None:
+            self.self_test = SelfTestWindow(self)
+        self.self_test.show()
+        self.self_test.raise_()
+        self.self_test.activateWindow()
+
     def _sound_facts(self) -> tuple[dict | None, dict, list[dict]]:
         """A „Miért nem szól?” panel adatai: (lejátszó, soundbar, az mpv eszközlistája)."""
         if not self.player:
@@ -1683,7 +1696,8 @@ class MainWindow(QMainWindow):
             # csak erre a futásra: a mentett kimenet marad, a következő indításkor újra azzal próbál
             self._output_fallback = True
             self._configure_soundbar()
-            self.player.set_audio_output("auto", "auto", *audio_output_args(self.settings)[2:])
+            self.player.set_audio_output("auto", "auto", *audio_output_args(self.settings)[2:],
+                                         reason="a beállított kimenet nem nyílt meg")
             self.player.resume_after_failure()  # ugyanarról a pontról, nem elölről
             self.statusBar().showMessage(
                 "Ideiglenesen a Linux hangrendszer szól; a beállított kimenet megmaradt.", 10000)

@@ -152,3 +152,16 @@ class AudioStateMachine:
    gain zárolva-e, fallback ok) és ennek naplózása minden váltáskor.
 3. A tesztmátrixból azokat az eseteket tesztelni pytest + mock-mpv segítségével, amelyek a valós kódra illenek.
 4. Teljes állapotgépet csak akkor bevezetni, ha a meglévő kód tényleg szétszórtan kezeli az állapotot.
+
+---
+
+## 5. Állapot (2026-12-22)
+
+- **Megfigyelhetőség – kész:** `Player.audio_state()`; minden változáskor egy „Hangállapot: …” sor a naplóban
+  (forrás, PCM / Dolby / nyers bitstream, kimenet, ki szabályozza a hangerőt, kiegyenlítés, és ha tartalék
+  kimenet szól, az oka). A „Miért nem szól?” panel ugyanezt mutatja, a halkítás részleteivel.
+- **Tesztek – kész:** T1–T6 és a foglalt kimenet esetei a `tests/` mappában, utánzott mpv-vel.
+  Futtatás: `.venv/bin/python -m unittest`. A programlogikát ellenőrzik; a kattanást, a recsegést és a
+  soundbar viselkedését nem, azt füllel kell.
+- **Teljes állapotgép – nincs:** a tesztek megvannak hozzá, ha a `player/engine.py` jelzői (`_resume`, `_hold`,
+  `_bitstream_off` …) újabb hibát okoznak, érdemes elővenni.

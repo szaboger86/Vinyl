@@ -1,116 +1,122 @@
 #!/usr/bin/env bash
-# Vinyl – .deb csomag készítése (a PyStudio Mini build_deb.sh mintájára).
-#
-# Futtatás: bash packaging/deb/build_deb.sh   (vagy a Build and Backup programból)
-# Kimenet:  build/vinyl.deb  és a "==> Built:" sor
-# Telepítés: sudo apt install ./build/vinyl.deb
-#
-# A csomag a RENDSZER Python-csomagjait használja (python3-pyside6.*, python3-mpv,
-# python3-mutagen, python3-numpy), nem a fejlesztői .venv pip-es csomagjait.
-#
-# A zenetár, a beállítások és a cache NEM kerülnek a csomagba: ezek a felhasználó
-# könyvtáraiban vannak, az ág APP_ID-je szerinti mappában (lásd app_paths.py).
+# Vinyl .deb csomag. Az ág identitását az app_version.py adja (APP_ID, APP_NAME, APP_VERSION),
+# így a main / preview / dev csomag egymás mellett telepíthető.
+# APP_ID = csomagnév, .desktop fájl és ikon neve; ez egyezik a main.py-ban a
+# setDesktopFileName-nek átadottal (Wayland: ebből találja meg a KDE az ikont).
+# Kimenet: packaging/deb/dist/<APP_ID>.deb
 set -euo pipefail
 
-APP_NAME="vinyl"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-BUILD_DIR="$ROOT_DIR/build"
+py_value() {
+    python3 -I -c "import sys; sys.path.insert(0, '$PROJECT_DIR'); import app_version as v; print(v.$1)"
+}
+APP_ID="$(py_value APP_ID)"
+DISPLAY_NAME="$(py_value APP_NAME)"
+VERSION="$(py_value APP_VERSION)"
+CHANNEL="$(py_value APP_CHANNEL)"
+PACKAGE_NAME="$APP_ID"
 
-CONTROL_TEMPLATE="$ROOT_DIR/packaging/deb/control.in"
-DESKTOP_FILE="$ROOT_DIR/packaging/deb/vinyl.desktop"
+BUILD_DIR="$SCRIPT_DIR/build"
+DIST_DIR="$SCRIPT_DIR/dist"
+PKG="$BUILD_DIR/package"
+APP_DIR="$PKG/usr/share/$PACKAGE_NAME"
 
-VERSION="$(
-  cd "$ROOT_DIR" && python3 - <<'PY'
-from app_version import APP_VERSION
-print(APP_VERSION)
-PY
-)"
+echo "Projekt könyvtár: $PROJECT_DIR/"
+echo "Csomag: $PACKAGE_NAME $VERSION ($CHANNEL)"
 
-ARCH="all"
-PKG_DIR="$BUILD_DIR/${APP_NAME}_${VERSION}_${ARCH}"
+rm -rf "$BUILD_DIR"
+mkdir -p "$PKG/DEBIAN" "$APP_DIR" "$PKG/usr/bin" "$PKG/usr/share/applications" "$DIST_DIR"
+rm -f "$DIST_DIR"/*.deb
 
-# A végleges kimeneti .deb fájl -- MINDIG fix nevű, verziószám nélkül,
-# hogy a telepítő parancs soha ne változzon.
-DEB_FILE="$BUILD_DIR/${APP_NAME}.deb"
+# --- program ---
+for f in main.py app_version.py app_paths.py app_log.py; do cp -a "$PROJECT_DIR/$f" "$APP_DIR/"; done
+# tests: az Eszközök → Önellenőrzés futtatja
+for d in library player ui tests; do cp -a "$PROJECT_DIR/$d" "$APP_DIR/"; done
 
-echo "==> Root: $ROOT_DIR"
-echo "==> Version: $VERSION"
-echo "==> Package dir: $PKG_DIR"
-echo "==> Output deb: $DEB_FILE"
-
-for required in "$CONTROL_TEMPLATE" "$DESKTOP_FILE"; do
-  if [ ! -f "$required" ]; then
-    echo "HIBA: hiányzik: $required" >&2
-    exit 1
-  fi
-done
-
-rm -rf "$PKG_DIR"
-
-mkdir -p "$PKG_DIR/DEBIAN"
-mkdir -p "$PKG_DIR/usr/share/$APP_NAME"
-mkdir -p "$PKG_DIR/usr/bin"
-mkdir -p "$PKG_DIR/usr/share/applications"
-mkdir -p "$PKG_DIR/usr/share/icons/hicolor/256x256/apps"
-
-sed -e "s/@VERSION@/$VERSION/g" -e "s/@ARCH@/$ARCH/g" "$CONTROL_TEMPLATE" > "$PKG_DIR/DEBIAN/control"
-
-# Csak a futáshoz szükséges fájlok kerülnek a csomagba (engedélyező lista).
-# Minden más - fejlesztői fájlok (.venv, .claude, requirements.txt, readme.md,
-# teszt.md, packaging/, build/ ...) - kimarad. Ha a program futás közben új
-# gyökérszintű fájlt/mappát kezd használni, IDE kell felvenni.
-PACKAGE_CONTENT=(
-  "main.py"
-  "app_version.py"
-  "app_paths.py"
-  "library"
-  "player"
-  "ui"
-)
-
-for item in "${PACKAGE_CONTENT[@]}"; do
-  if [ ! -e "$ROOT_DIR/$item" ]; then
-    echo "HIBA: hiányzik a csomagolandó elem: $ROOT_DIR/$item" >&2
-    exit 1
-  fi
-done
-
-rsync -a \
-  --exclude "__pycache__" \
-  --exclude "*.pyc" \
-  "${PACKAGE_CONTENT[@]/#/$ROOT_DIR/}" "$PKG_DIR/usr/share/$APP_NAME/"
-
-cp "$DESKTOP_FILE" "$PKG_DIR/usr/share/applications/$APP_NAME.desktop"
-
-# Ikon: a program kódból rajzolja (ui/icons.py), ezért nincs külön képfájl a
-# forrásban; a menübejegyzéshez innen mentjük ki PNG-be, hogy mindig egyezzen.
-(
-  cd "$ROOT_DIR" && QT_QPA_PLATFORM=offscreen python3 - "$PKG_DIR/usr/share/icons/hicolor/256x256/apps/$APP_NAME.png" <<'PY'
+# --- ikonok (hicolor): a program saját rajzából (ui/icons.py) ---
+ICON_TMP="$(mktemp -d)"
+QT_QPA_PLATFORM=offscreen python3 -I - "$PROJECT_DIR" "$ICON_TMP" <<'PYEOF'
 import sys
-from PySide6.QtGui import QGuiApplication
-app = QGuiApplication([])
+sys.path.insert(0, sys.argv[1])
+from PySide6.QtWidgets import QApplication
+app = QApplication([])
 from ui.icons import app_icon
-if not app_icon().pixmap(256, 256).save(sys.argv[1], "PNG"):
-    sys.exit("HIBA: az ikon mentése nem sikerült")
-PY
-)
+for s in (48, 64, 128, 256):
+    app_icon().pixmap(s, s).save(f"{sys.argv[2]}/{s}.png")
+PYEOF
+for s in 48 64 128 256; do
+    mkdir -p "$PKG/usr/share/icons/hicolor/${s}x${s}/apps"
+    cp "$ICON_TMP/$s.png" "$PKG/usr/share/icons/hicolor/${s}x${s}/apps/$APP_ID.png"
+done
+rm -rf "$ICON_TMP"
 
-# MEGJEGYZÉS: ez a csomag tudatosan NEM tartalmaz APT szoftverforrást.
-# A telepítés helyi .deb-ből történik (pl. a Build and Backup programmal):
-#   sudo apt install ./build/vinyl.deb
-
-cat > "$PKG_DIR/usr/bin/$APP_NAME" <<EOF_BIN
+# --- indító parancs ---
+cat > "$PKG/usr/bin/$PACKAGE_NAME" <<EOF_BIN
 #!/usr/bin/env bash
-exec python3 /usr/share/$APP_NAME/main.py "\$@"
+exec python3 /usr/share/$PACKAGE_NAME/main.py "\$@"
 EOF_BIN
 
-find "$PKG_DIR" -type d -exec chmod 755 {} \;
-find "$PKG_DIR" -type f -exec chmod 644 {} \;
-chmod 755 "$PKG_DIR/DEBIAN"
-chmod 644 "$PKG_DIR/DEBIAN/control"
-chmod +x "$PKG_DIR/usr/bin/$APP_NAME"
+# --- menübejegyzés (Hang és videó) ---
+cat > "$PKG/usr/share/applications/$APP_ID.desktop" <<EOF_DESK
+[Desktop Entry]
+Type=Application
+Name=$DISPLAY_NAME
+GenericName=Zenelejátszó
+Comment=Saját fejlesztésű zenelejátszó és zenetár-kezelő
+Exec=$PACKAGE_NAME
+Icon=$APP_ID
+Terminal=false
+StartupNotify=true
+StartupWMClass=$APP_ID
+Categories=AudioVideo;Audio;Player;
+Keywords=music;player;zene;lejátszó;mp3;flac;
+EOF_DESK
 
-dpkg-deb --root-owner-group -Zgzip --build "$PKG_DIR" "$DEB_FILE"
+# --- control + postinst/postrm ---
+cat > "$PKG/DEBIAN/control" <<EOF_CTRL
+Package: $PACKAGE_NAME
+Version: $VERSION
+Section: sound
+Priority: optional
+Architecture: all
+Maintainer: Gergely Szabó <szabogergely26@gmail.com>
+Depends: python3 (>= 3.11), python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets, python3-mutagen, python3-mpv, libmpv2
+Recommends: python3-numpy, libnotify-bin
+Description: $DISPLAY_NAME
+ Saját fejlesztésű zenelejátszó és zenetár-kezelő Linuxra.
+ Előadó, album és mappa szerinti nézet, szűrés, borítók, spektrum-vizualizáció,
+ tálcaikon, értesítés új számnál.
+ .
+ A zenetár és a beállítások felhasználónként, a saját könyvtárban vannak,
+ a csomag nem tartalmaz adatot.
+EOF_CTRL
 
-echo "==> Built: $DEB_FILE"
+# A menü és az ikongyorsítótár frissítése (háttérben, hibára sem áll le a telepítés)
+cat > "$PKG/DEBIAN/postinst" <<'EOF_POST'
+#!/bin/sh
+if [ "$1" = configure ]; then
+    (
+        command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q /usr/share/applications
+        command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -f -t /usr/share/icons/hicolor
+        for c in kbuildsycoca6 kbuildsycoca5; do
+            command -v "$c" >/dev/null 2>&1 && { nohup "$c" >/dev/null 2>&1 & break; }
+        done
+    ) >/dev/null 2>&1 || true
+fi
+exit 0
+EOF_POST
+chmod 755 "$PKG/DEBIAN/postinst"
+
+find "$PKG" -type d -name "__pycache__" -prune -exec rm -rf {} +
+find "$PKG" -type f -name "*.pyc" -delete
+find "$PKG" -type d -exec chmod 755 {} \;
+find "$PKG" -type f -exec chmod 644 {} \;
+chmod 755 "$PKG/usr/bin/$PACKAGE_NAME" "$PKG/DEBIAN/postinst"
+
+OUTPUT_FILE="$DIST_DIR/$PACKAGE_NAME.deb"
+dpkg-deb --root-owner-group -Zgzip --build "$PKG" "$OUTPUT_FILE"
+echo
+echo "Elkészült:"
+echo "$OUTPUT_FILE"
