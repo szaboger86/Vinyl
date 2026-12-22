@@ -55,6 +55,7 @@ from app_paths import CACHE_DIR, app_settings
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
+from library.radio import Station, demo_stations
 from library.scanner import rescan_files
 from library.storage import StorageRegistry
 from library.tags import is_writable
@@ -84,6 +85,7 @@ from ui.icons import app_icon
 from ui.info_panel import InfoPanel
 from ui.notifier import TrackNotifier
 from ui.playlist_widget import PlaylistList
+from ui.radio_panel import RadioPanel, RadioSide, RadioTree, saved_layout, station_pixmap
 from ui.track_table import ROLE_TRACKS, TrackList, split_mka_name, tracks_from_label
 from ui.settings_dialog import BACKENDS, SettingsDialog, audio_output_args
 from ui.cover_manager import CoverManagerWindow
@@ -93,9 +95,11 @@ from ui.library_folders import LibraryFoldersPanel
 from ui.visualizer import VisualizerBar, VizSource, WinampCanvas, WinampWindow
 from ui.wishlist_panel import WishlistPanel
 
-VIEWS = ("artist", "album", "folder")  # Előadó / Album / Mappa
+VIEWS = ("artist", "album", "folder", "radio")  # Előadó / Album / Mappa / Rádió
 ICON_KEY = Qt.UserRole + 1     # a lista elemének „honnan töltsük az ikont” adata
 ICON_LOADED = Qt.UserRole + 2  # igaz, ha az ikon már a végleges
+SEARCH_HINT = "Szűrés — előadó, album, szám, fájlnév…   (Ctrl+F)"
+RADIO_SEARCH_HINT = "Szűrés — állomás, műfaj…   (Ctrl+F)"
 LIST_ICON = 40                 # a bal oldali listák ikonmérete
 
 # Helykitöltő borítók színei
@@ -292,6 +296,18 @@ class MainWindow(QMainWindow):
 
         self._build_top_bar()
 
+        # az online rádió nézete (egyelőre próbaállomásokkal, hang nélkül)
+        self.radio_playing: Station | None = None  # a lejátszósávon mutatott próbaállomás
+        self.radio_panel = RadioPanel(demo_stations(), saved_layout(self.settings))
+        self.radio_side = RadioSide()
+        self.radio_tree = RadioTree(self.radio_panel)
+        self.radio_tree.category_changed.connect(self.radio_panel.set_category)
+        self.radio_panel.selected.connect(self.radio_side.show_station)
+        self.radio_panel.activated.connect(self._radio_activated)
+        self.radio_panel.favorites_changed.connect(self._radio_favorites_changed)
+        self.radio_panel.layout_changed.connect(lambda v: self.settings.setValue("radio/layout", v))
+        self.radio_side.station_activated.connect(self._radio_activated)
+
         # --- három oszlop ---
         self.right_panel = self._build_right_panel()
         splitter = QSplitter(Qt.Horizontal)
@@ -417,7 +433,8 @@ class MainWindow(QMainWindow):
         view_menu = menubar.addMenu("Nézet")
         self.view_actions = {}
         view_group = QActionGroup(self)
-        for key, label in zip(VIEWS, ("Előadó szerint", "Album szerint", "Mappa szerint")):
+        for key, label in zip(VIEWS, ("Előadó szerint", "Album szerint", "Mappa szerint",
+                                     "Online rádió")):
             act = QAction(label, self)
             act.setCheckable(True)
             act.setActionGroup(view_group)
@@ -492,7 +509,7 @@ class MainWindow(QMainWindow):
 
         search = QLineEdit()
         self.search_edit = search
-        search.setPlaceholderText("Szűrés — előadó, album, szám, fájlnév…   (Ctrl+F)")
+        search.setPlaceholderText(SEARCH_HINT)
         search.setMaximumWidth(420)
         search.setClearButtonEnabled(True)
         # gépelés közben kis késleltetéssel szűr, hogy ne minden betűre számoljon
@@ -522,7 +539,7 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self) -> QWidget:
         box = QFrame()
         box.setObjectName("sidebar")
-        box.setMinimumWidth(200)
+        box.setMinimumWidth(236)  # a négy nézetgomb felirata is kiférjen
         lay = QVBoxLayout(box)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -533,9 +550,10 @@ class MainWindow(QMainWindow):
         group = QButtonGroup(self)
         group.setExclusive(True)
         self.view_buttons = {}
-        for key, name in zip(VIEWS, ("Előadó", "Album", "Mappa")):
+        for key, name in zip(VIEWS, ("Előadó", "Album", "Mappa", "Rádió")):
             b = QPushButton(name)
             b.setCheckable(True)
+            b.setObjectName("viewSwitch")
             b.clicked.connect(lambda _c=False, k=key: self._set_view(k))
             group.addButton(b)
             switch.addWidget(b)
@@ -543,7 +561,7 @@ class MainWindow(QMainWindow):
         lay.addLayout(switch)
         lay.addWidget(separator())
 
-        # a három nézet három külön lista, ugyanazon a helyen
+        # a nézetek külön listák, ugyanazon a helyen
         self.artist_list = QListWidget()
         self.artist_list.currentItemChanged.connect(self._artist_selected)
         self.album_list = QListWidget()
@@ -560,10 +578,10 @@ class MainWindow(QMainWindow):
         self.folder_tree.header().setSectionResizeMode(1, self.folder_tree.header().ResizeMode.ResizeToContents)
         self.folder_tree.currentItemChanged.connect(self._folder_selected)
         # a bal oldali listában kattintva a beszerzési listáról visszatérünk a zenetárhoz
-        for w in (self.artist_list, self.album_list, self.folder_tree):
+        for w in (self.artist_list, self.album_list, self.folder_tree, self.radio_tree):
             w.itemClicked.connect(lambda *_a: self._show_wishlist(False))
         self.side_stack = QStackedWidget()
-        for w in (self.artist_list, self.album_list, self.folder_tree):
+        for w in (self.artist_list, self.album_list, self.folder_tree, self.radio_tree):
             self.side_stack.addWidget(w)
 
         # a lista alatt dokkolható vizualizáció-panel, húzható elválasztóval
@@ -611,8 +629,8 @@ class MainWindow(QMainWindow):
 
     # ---------- közép ----------
     def _build_center(self) -> QWidget:
-        box = QWidget()
-        lay = QVBoxLayout(box)
+        library_page = QWidget()
+        lay = QVBoxLayout(library_page)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
@@ -697,6 +715,11 @@ class MainWindow(QMainWindow):
         self.center_splitter.addWidget(opened)
         self.center_splitter.setSizes([300, 200])
         self.center_splitter.setStretchFactor(0, 1)
+        lay.addWidget(self.center_splitter, 1)
+        # a zenetár helyén jelenik meg a rádió; az equalizer mindkettő alatt ott marad
+        self.center_pages = QStackedWidget()
+        self.center_pages.addWidget(library_page)
+        self.center_pages.addWidget(self.radio_panel)
         # az equalizer a középső rész aljára dokkolható (vagy külön ablakban van)
         self.eq_panel = EqualizerPanel(self.settings)
         self.eq_window = EqualizerWindow(self.eq_panel, self.settings, self)
@@ -732,12 +755,11 @@ class MainWindow(QMainWindow):
         # a dokk magassága az osztóvonallal húzható
         self.center_outer = QSplitter(Qt.Vertical)
         self.center_outer.setChildrenCollapsible(False)
-        self.center_outer.addWidget(self.center_splitter)
+        self.center_outer.addWidget(self.center_pages)
         self.center_outer.addWidget(self.eq_dock)
         self.center_outer.setStretchFactor(0, 1)
         self.center_outer.setStretchFactor(1, 0)
-        lay.addWidget(self.center_outer, 1)
-        return box
+        return self.center_outer
 
     # ---------- zenetár ----------
     def add_folder(self) -> None:
@@ -1022,9 +1044,71 @@ class MainWindow(QMainWindow):
         self.side_stack.setCurrentIndex(VIEWS.index(view))
         # albumrács csak az Előadó nézetben van; a másik kettőben a megnyitott album tölti ki a közepet
         self._show_grid(view == "artist")
+        radio = view == "radio"
+        self.center_pages.setCurrentIndex(1 if radio else 0)
+        self.right_pages.setCurrentIndex(1 if radio else 0)
+        self.search_edit.setPlaceholderText(RADIO_SEARCH_HINT if radio else SEARCH_HINT)
         self.artist_pic.setVisible(False)
         if reload:
             self.reload_library()
+
+    # ---------- online rádió (csak a felület: nincs mögötte lejátszás) ----------
+    def _radio_footer(self) -> None:
+        stations = self.radio_panel.stations
+        self.sidebar_footer.setText(
+            f"  {len(stations)} állomás  ·  {sum(st.favorite for st in stations)} kedvenc")
+
+    def _radio_favorites_changed(self) -> None:
+        self.radio_tree.refresh_counts()
+        self._radio_footer()
+
+    def _radio_activated(self, st: Station) -> None:
+        """Próbaállomás „indítása”: a lejátszósáv élő adásként mutatja. A szóló zenét nem zavarja."""
+        if self.player and not self.player.is_idle:
+            self.statusBar().showMessage(
+                "Próbaállomás: még nem szól. A rádiós lejátszósáv akkor látszik, ha nincs betöltve zene.", 6000)
+            return
+        if st is self.radio_playing:
+            self._end_radio()
+            return
+        if self.radio_playing is None:
+            self._np_before_radio = (self.np_title.text(), self.np_artist.text(), self.np_cover.pixmap())
+        self.radio_playing = st
+        self.radio_panel.set_active(st)
+        self.radio_side.show_station(st)
+        self.radio_side.add_history(st)
+        self.np_title.setText(st.name)
+        self.np_artist.setText(st.now or st.program or st.genre)
+        self.np_cover.setPixmap(station_pixmap(st.name, 46))
+        self.play_btn.setText("⏸")
+        self._show_live_bar(True)
+
+    def _end_radio(self) -> None:
+        if self.radio_playing is None:
+            return
+        self.radio_playing = None
+        self.radio_panel.set_active(None)
+        title, artist, cover = self._np_before_radio
+        self.np_title.setText(title)
+        self.np_artist.setText(artist)
+        self.np_cover.setPixmap(cover)
+        self.play_btn.setText("▶")
+        self._show_live_bar(False)
+
+    def _show_live_bar(self, live: bool) -> None:
+        """Élő adásnál nincs mit tekerni: a haladássáv helyén az „élő adás” felirat."""
+        for w in (self.time_left, self.seek_slider, self.time_right):
+            w.setVisible(not live)
+        self.live_label.setVisible(live)
+
+    def _radio_step(self, step: int) -> bool:
+        """Előző/Következő rádiónál: a szomszédos állomás. Hamis, ha nem rádió van a sávon."""
+        if self.radio_playing is None:
+            return False
+        st = self.radio_panel.neighbour(step)
+        if st and st is not self.radio_playing:
+            self._radio_activated(st)
+        return True
 
     def _show_wishlist(self, show: bool) -> None:
         """A középső részen a beszerzési lista (igaz) vagy a zenetár (hamis)."""
@@ -1110,6 +1194,10 @@ class MainWindow(QMainWindow):
 
     def reload_library(self) -> None:
         """A bal lista és a számlálók újratöltése az adatbázisból (az aktuális nézetben)."""
+        if self.view == "radio":
+            self.radio_panel.set_query(self.query)
+            self._radio_footer()
+            return
         artists, albums, tracks = self.library.totals(self.query)
         all_tracks = self.library.totals()[2] if self.query else tracks
         note = "  (szűrve)" if self.query else ""
@@ -1726,6 +1814,7 @@ class MainWindow(QMainWindow):
             theme = self.settings.value("appearance/theme", "dark")
             if theme != style.THEME:
                 self.change_theme(theme)
+            self.radio_panel.set_layout(saved_layout(self.settings))
             if self._list_covers() != covers_before:
                 self.reload_library()
 
@@ -1788,6 +1877,7 @@ class MainWindow(QMainWindow):
         self.reload_library()                  # a listák ikonjai újra készülnek
         self.visualizer.update()
         self.info_panel.refresh_style()
+        self.radio_side.refresh_style()
 
     def _notification_cover(self, t: dict) -> str:
         """Az értesítéshez a borító képfájlként (a gyorsítótár-mappában, a legutóbbi 20 marad)."""
@@ -1944,7 +2034,10 @@ class MainWindow(QMainWindow):
         self.right_splitter.addWidget(self.top_stack)
         self.right_splitter.addWidget(bottom)
         self.right_splitter.setSizes([300, 200])
-        lay.addWidget(self.right_splitter, 1)
+        self.right_pages = QStackedWidget()  # zenetár / online rádió
+        self.right_pages.addWidget(self.right_splitter)
+        self.right_pages.addWidget(self.radio_side)
+        lay.addWidget(self.right_pages, 1)
         return box
 
     # ---------- lejátszósáv ----------
@@ -2022,6 +2115,11 @@ class MainWindow(QMainWindow):
         scrub.addWidget(self.time_left)
         scrub.addWidget(self.seek_slider, 1)
         scrub.addWidget(self.time_right)
+        self.live_label = QLabel("●  ÉLŐ ADÁS")
+        self.live_label.setObjectName("live")
+        self.live_label.setAlignment(Qt.AlignCenter)
+        self.live_label.hide()
+        scrub.addWidget(self.live_label)
         mid.addLayout(scrub)
         row.addLayout(mid, 1)
 
@@ -2418,6 +2516,7 @@ class MainWindow(QMainWindow):
             return
         if rebuild:  # kézi választásnál (dupla kattintás stb.) innen számoljuk a sorrendet
             self._rebuild_order(i)
+        self._end_radio()
         self.queue_index = i
         t = self.queue[i]
         # ha a soundbar hangereje elérhető, előbb biztonságos szintre áll, és csak utána indul
@@ -2437,6 +2536,9 @@ class MainWindow(QMainWindow):
         self.seek_slider.setValue(0)
 
     def toggle_play(self) -> None:
+        if self.radio_playing is not None:
+            self._end_radio()
+            return
         if not self.player:
             return
         if self.player.is_idle:
@@ -2448,10 +2550,11 @@ class MainWindow(QMainWindow):
             self.player.toggle_pause()
 
     def next_track(self) -> None:
-        self._step(+1)
+        if not self._radio_step(+1):
+            self._step(+1)
 
     def previous_track(self) -> None:
-        if not self.player:
+        if self._radio_step(-1) or not self.player:
             return
         # a szám elején az előzőre ugrik, később a szám elejére
         if self.seek_slider.value() > 0 and self._duration and \
