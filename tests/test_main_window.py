@@ -2,9 +2,12 @@
 
 from unittest import mock
 
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QWheelEvent
+
 from app_paths import app_settings
 from player import engine
-from tests.base import AudioTestCase, spin, wait_until
+from tests.base import APP, AudioTestCase, spin, wait_until
 from tests.fake_mpv import HDMI
 from ui import main_window
 from ui.radio_panel import saved_layout
@@ -160,3 +163,22 @@ class MainWindowTest(AudioTestCase):
             spin(60)
         self.assertEqual({path for path, _start in m.loads}, {"http://halott"})
         self.assertEqual(w.live_label.text(), "LEÁLLÍTVA")
+
+    def test_volume_wheel_is_fine_for_the_soundbar(self) -> None:
+        """Hangerő: a görgő soundbar módban 1%-ot lép"""
+        slider = main_window.VolumeSlider(Qt.Horizontal)
+        slider.setRange(0, 50)
+        slider.setValue(8)
+        slider.fine = True
+
+        def wheel(delta: int) -> None:
+            pos = QPointF(5, 5)
+            APP.sendEvent(slider, QWheelEvent(pos, pos, QPoint(), QPoint(0, delta), Qt.NoButton,
+                                              Qt.NoModifier, Qt.NoScrollPhase, False))
+        wheel(120)
+        self.assertEqual(slider.value(), 9)
+        wheel(-240)
+        self.assertEqual(slider.value(), 7)
+        wheel(60)
+        wheel(60)
+        self.assertEqual(slider.value(), 8)

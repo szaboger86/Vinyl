@@ -1,9 +1,7 @@
-"""A soundbar saját hangereje Google Caston át: kiolvasás, követés (távirányító) és állítás.
+"""A soundbar saját hangereje Google Caston át: kiolvasás és követés (távirányító).
 
-„Közvetlenül a soundbarra” módban a nyers bitstreamre (pl. AC3) a program hangereje nem hat, a többi
-hangra viszont igen, ezért a kettő szintje nagyon eltérne. Ha a soundbar a hálózaton is elérhető,
-a csúszka magát a soundbart állítja, a program pedig nem halkít külön. Csak a Python alapkönyvtára
-kell hozzá: a készüléket mDNS-sel keressük meg, az üzenetek kis protobuf-keretbe csomagolt JSON-ok.
+„Közvetlenül a soundbarra” módban a csúszka a soundbar hangerejéhez igazodik: annál feljebb nem megy,
+lefelé pedig a program halkít (lásd SoundbarVolume). Csak a Python alapkönyvtára kell hozzá: a készüléket mDNS-sel keressük meg, az üzenetek kis protobuf-keretbe csomagolt JSON-ok.
 """
 
 import json
@@ -23,14 +21,10 @@ LOG = logging.getLogger("vinyl.soundbar")
 
 SERVICE = "_googlecast._tcp.local"
 NS = "urn:x-cast:com.google.cast."
-SEND_INTERVAL = 0.1     # mp: csúszkahúzáskor legfeljebb ilyen sűrűn küldünk
 PING_INTERVAL = 5.0
 SILENCE_LIMIT = 15.0    # ennyi mp némaság után a kapcsolat halottnak számít
 RETRY_WAIT, RETRY_MAX = 10.0, 120.0  # sikertelen keresés után ennyit vár, egyre ritkábban próbálja
 LOST_LIMIT = 30_000     # ms: ennyi kiesés után veszi vissza a program a hangerőt
-CONFIRM_LIMIT = 1500    # ms: ennyit várunk, hogy a soundbar visszaigazolja a halkítást
-PCM_SETTLE = 2000       # ms: Dolby után ennyi folyamatos PCM kell, hogy a soundbar újra állítható legyen
-ECHO_TIME = 0.8         # mp: saját állítás után eddig nem írja felül a csúszkát a visszajelzés
 
 
 # ---------- mDNS: a készülék megkeresése ----------
@@ -180,7 +174,7 @@ def decode(body: bytes) -> dict:
 
 
 class CastLink(QThread):
-    """Háttérszál: megkeresi a soundbart, tartja a kapcsolatot, és továbbítja a hangerőt."""
+    """Háttérszál: megkeresi a soundbart, tartja a kapcsolatot, és jelzi a hangerejét."""
 
     status = Signal(int, bool)  # hangerő %, némítva
     lost = Signal()
@@ -189,19 +183,11 @@ class CastLink(QThread):
         super().__init__()
         self._name = name
         self._stop = threading.Event()
-        self._lock = threading.Lock()
-        self._wanted: dict = {}
         self._wake_r, self._wake_w = socket.socketpair()
         self._wake_w.setblocking(False)
 
     def stop(self) -> None:
         self._stop.set()
-        self._wake()
-
-    def request(self, **volume) -> None:
-        """level (0..1) és/vagy muted; csak a legutolsó érték megy ki."""
-        with self._lock:
-            self._wanted.update(volume)
         self._wake()
 
     def _wake(self) -> None:
@@ -238,15 +224,12 @@ class CastLink(QThread):
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        with self._lock:
-            self._wanted.clear()  # régi kérés ne menjen ki újracsatlakozáskor
         with socket.create_connection((device["host"], device["port"]), 4) as raw, \
                 ctx.wrap_socket(raw) as sock:
             sock.sendall(encode("tp.connection", {"type": "CONNECT"}))
             sock.sendall(encode("receiver", {"type": "GET_STATUS", "requestId": 1}))
-            rid, buf = 1, b""
+            buf = b""
             heard = pinged = time.monotonic()
-            sent = 0.0
             while not self._stop.is_set():
                 now = time.monotonic()
                 if now - heard > SILENCE_LIMIT:
@@ -254,22 +237,8 @@ class CastLink(QThread):
                 if now - pinged > PING_INTERVAL:
                     sock.sendall(encode("tp.heartbeat", {"type": "PING"}))
                     pinged = now
-                wait = 1.0
-                with self._lock:
-                    if self._wanted:
-                        wait = SEND_INTERVAL - (now - sent)
-                    wanted = dict(self._wanted) if wait <= 0 else {}
-                    if wanted:
-                        self._wanted.clear()
-                for key, value in wanted.items():  # külön üzenet: a szint és a némítás nem keverhető
-                    rid += 1
-                    sock.sendall(encode("receiver", {"type": "SET_VOLUME", "requestId": rid,
-                                                     "volume": {key: value}}))
-                    sent = now
-                if wanted:
-                    continue
                 if not sock.pending():
-                    ready = select.select([sock, self._wake_r], [], [], max(wait, 0.01))[0]
+                    ready = select.select([sock, self._wake_r], [], [], 1.0)[0]
                     if self._wake_r in ready:
                         self._wake_r.recv(4096)
                     if sock not in ready:
@@ -290,23 +259,21 @@ class CastLink(QThread):
 
 
 class SoundbarVolume(QObject):
-    """A csúszka és a soundbar összekötése, és az átállás a program saját hangerejéről.
+    """A csúszka és a soundbar összekötése „közvetlenül a soundbarra” módban.
 
-    `connected`: van kapcsolat, a hangerő ismert. `linked`: a csúszka a soundbart is állítja; ez csak
-    közvetlen módban van így, PipeWire-kimenetnél csak figyelünk. `player.external_volume`: a program már
-    nem halkít. Ez utóbbi csak akkor kapcsol be, ha a soundbar előbb visszaigazolta a biztonságos
-    szintet, különben a halkítás megszűnése hirtelen hangos hangot adna.
+    A soundbar (HK Citation MultiBeam 1100) a hálózati hangerő-parancsot visszaigazolja, de HDMI-hang
+    közben nem hajtja végre. Ezért nem küldünk neki semmit, csak figyeljük: a hangerejét a
+    távirányító állítja, a program pedig ehhez képest halkít (`trim`), még a kiküldés előtt.
+    A csúszka értéke = a soundbar hangereje × trim, vagyis legfeljebb a soundbar hangerejéig ér.
+    A fájl nyers bitstreamjére (pl. Atmos) a trim sem hat: ott a csúszka csak visszajelez.
 
-    Bitstream (AC3) lejátszása közben a soundbar (HK Citation MultiBeam 1100) a hálózati parancsot
-    visszaigazolja, de a valódi hangerejét nem változtatja meg; a távirányító a régi értékről lép
-    tovább. Ilyenkor ezért nem küldünk neki semmit, hanem a program halkít a kódolás előtt (`trim`):
-    a csúszka értéke = a soundbar hangereje × trim, így legfeljebb a soundbar hangerejéig ér. Ha
-    utána tartósan PCM szól, a soundbar veszi át a szintet, és a trim megszűnik. A fájl nyers
-    bitstreamje (pl. Atmos) sehogy sem halkítható."""
+    `connected`: van kapcsolat, a hangerő ismert. `linked`: a csúszka a soundbar szintjéhez igazodik; ez
+    csak közvetlen módban van így, PipeWire-kimenetnél csak figyelünk. `player.external_volume`: a
+    program saját hangereje helyett a trim érvényes."""
 
     changed = Signal()
     message = Signal(str)
-    remote_changed = Signal(int, bool)  # nem a program állította (távirányító, telefon): %, némítva
+    remote_changed = Signal(int, bool)  # távirányító, telefon: a soundbar hangereje %, némítva
 
     def __init__(self, player, settings, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -316,25 +283,15 @@ class SoundbarVolume(QObject):
         self._name = ""
         self.connected = False
         self._control = False
-        self.level, self.muted, self.limit = 0, False, 100
+        self.level, self.muted = 0, False
         self._real = (0, False)      # a soundbar legutóbbi visszajelzése
-        self._echo_until = 0.0
-        self._soft = False           # Dolby-kódolás: a program halkít, a soundbar nem állítható
         self._trim, self._trim_muted = 1.0, False
-        self._handing: tuple[int, bool] | None = None  # a trim átadása a soundbarnak: (szint, némítva)
-        self._pending: tuple[int, bool, Callable[[], None]] | None = None  # (cél, némítva, utána)
-        self._confirm = self._timer(CONFIRM_LIMIT, self._not_confirmed)
-        self._lost_timer = self._timer(LOST_LIMIT, self._give_up)
-        self._echo_timer = self._timer(int(ECHO_TIME * 1000) + 100, self._show_real)
-        self._pcm_timer = self._timer(PCM_SETTLE, self._leave_soft)
+        self._raw = False
+        self._lost_timer = QTimer(self)
+        self._lost_timer.setSingleShot(True)
+        self._lost_timer.setInterval(LOST_LIMIT)
+        self._lost_timer.timeout.connect(self._give_up)
         player.output_changed.connect(self._on_output)
-
-    def _timer(self, ms: int, slot) -> QTimer:
-        t = QTimer(self)
-        t.setSingleShot(True)
-        t.setInterval(ms)
-        t.timeout.connect(slot)
-        return t
 
     # ---------- be- és kikapcsolás ----------
     @property
@@ -350,16 +307,13 @@ class SoundbarVolume(QObject):
     def controllable(self) -> bool:
         return self.linked and self._player.output_kind != "raw"
 
-    def configure(self, name: str, limit: int, control: bool = True) -> None:
-        """name: a soundbar HDMI-neve, vagy üres, ha nem kell követni. control: a csúszka állítja-e."""
-        self.limit = max(5, min(int(limit), 100))
+    def configure(self, name: str, control: bool = True) -> None:
+        """name: a soundbar HDMI-neve, vagy üres, ha nem kell követni. control: a csúszka igazodik-e hozzá."""
         turned_on = control and not self._control
         self._control = control
-        if not control:  # a program veszi vissza a hangerőt
-            self._confirm.stop()
+        if not control:  # a program saját hangereje érvényes
             self._player.set_external_volume(False)
             self._set_trim(1.0)
-            self._run_pending()
         if name != self._name:
             self.shutdown()
             self._name = name
@@ -375,9 +329,7 @@ class SoundbarVolume(QObject):
     def shutdown(self, wait: bool = False) -> None:
         link, self._link = self._link, None
         self._name = ""
-        self._confirm.stop()
         self._lost_timer.stop()
-        self._echo_timer.stop()
         if link:
             link.status.disconnect(self._on_status)
             link.lost.disconnect(self._on_lost)
@@ -390,111 +342,58 @@ class SoundbarVolume(QObject):
         self.connected = False
         self._player.set_external_volume(False)
         self._set_trim(1.0)
-        self._pcm_timer.stop()
-        self._soft = False
-        self._run_pending()
-
-    # ---------- Dolby-kódolás: a program halkít a soundbar helyett ----------
-    def _set_trim(self, trim: float, muted: bool = False) -> None:
-        self._trim, self._trim_muted, self._handing = trim, muted, None
-        self._player.set_trim(trim, muted)
-
-    def _on_output(self) -> None:
-        kind = self._player.output_kind
-        if kind == "encoded":
-            self._soft = True
-            self._pcm_timer.stop()
-            if self._handing:  # az átadás közben megint Dolby: marad a program halkítása
-                self._handing = None
-        elif kind != "pcm":
-            self._pcm_timer.stop()  # számok közötti szünet: még nem tudni, mi jön
-        elif self._soft and not self._pcm_timer.isActive():
-            self._pcm_timer.start()
-
-    def _leave_soft(self) -> None:
-        """Tartósan PCM szól: a soundbar beáll a csúszka szintjére, és csak utána szűnik meg a trim."""
-        self._soft = False
-        if self._trim >= 1 and not self._trim_muted:
-            return
-        if not self.linked or not self._link:
-            self._soft = True  # most nem adható át: marad a program halkítása
-            return
-        self._hand_over(self.level, self.muted)
-
-    def _hand_over(self, level: int, muted: bool) -> None:
-        self._handing = (level, muted)
-        LOG.info("PCM szól: a soundbar beállítása %d%%-ra", level)
-        self._echo_until = time.monotonic() + ECHO_TIME
-        self._echo_timer.start()
-        self._link.request(level=level / 100, muted=muted)
 
     # ---------- a csúszka és a némítás ----------
+    def _set_trim(self, trim: float, muted: bool = False) -> None:
+        self._trim, self._trim_muted = trim, muted
+        self._player.set_trim(trim, muted)
+
     def set_level(self, percent: int) -> None:
-        if not self.controllable or not self._link:
+        if not self.controllable:
             return
-        percent = max(0, min(percent, self.limit))
-        if self._soft and self._player.external_volume:
-            real = self._real[0]
-            if percent > real:
-                self.message.emit(f"Dolby hangnál a csúszka a soundbar hangerejéig ({real}%) ér: feljebb a "
-                                  "távirányítóval hangosíthatsz.")
-            self.level = min(percent, real)
-            self._set_trim(self.level / real if real else 1.0, self._trim_muted)
-            self._echo_timer.start()  # a csúszka visszaáll a tényleges értékre
-            self._remember()
-            return
-        self.level = percent
-        if self._handing:
-            self._hand_over(percent, self.muted)
-        else:
-            self._echo_until = time.monotonic() + ECHO_TIME
-            self._echo_timer.start()
-            self._link.request(level=self.level / 100)
-        self._remember()
+        real = self._real[0]
+        self._set_trim(max(0, min(percent, real)) / real if real else 1.0, self._trim_muted)
+        self._show()
 
     def set_muted(self, muted: bool) -> None:
-        if self.controllable and self._link:
-            self.muted = muted
-            if self._soft and self._player.external_volume:
-                self._set_trim(self._trim, muted)
-                return
-            if self._handing:
-                self._hand_over(self.level, muted)
-                return
-            self._echo_until = time.monotonic() + ECHO_TIME
-            self._echo_timer.start()
-            self._link.request(muted=muted)
+        if not self.controllable:
+            return
+        self._set_trim(self._trim, muted)
+        if self._real[1] and not muted:
+            self.message.emit("A soundbar maga van némítva: a távirányítóval oldd fel.")
+        self._show()
 
-    def _remember(self) -> None:
-        if self._player.external_volume:
-            self._settings.setValue("audio/soundbar_level", self.level)
+    def _show(self) -> None:
+        """A csúszkán látszó érték; nyers bitstreamnél a trim nem hat, ott a soundbar valódi szintje."""
+        if not self.connected:
+            return
+        real, muted = self._real
+        if self._raw:
+            self.level, self.muted = real, muted
+        else:
+            self.level, self.muted = round(real * self._trim), muted or self._trim_muted
+            if self._player.external_volume:
+                self._settings.setValue("audio/soundbar_level", self.level)
+        self.changed.emit()
+
+    def _on_output(self) -> None:
+        raw = self._player.output_kind == "raw"
+        if raw != self._raw:
+            self._raw = raw
+            self._show()
 
     # ---------- visszajelzés a soundbartól ----------
     def _on_status(self, level: int, muted: bool) -> None:
         first = not self.connected
-        remote = (not first and not self._pending and (level, muted) != self._real
-                  and time.monotonic() >= self._echo_until)
+        remote = not first and (level, muted) != self._real
         self._real = (level, muted)
         self.connected = True
         self._lost_timer.stop()
-        if self._handing and level <= self._handing[0] + 1 and muted >= self._handing[1]:
-            self._set_trim(1.0)
-        if first or time.monotonic() >= self._echo_until:
-            self._show_real()
-        if self._pending and level <= self._pending[0] + 1 and muted >= self._pending[1]:
-            self._activate()
-        elif first and self._control and not self._player.is_idle:
+        if first and self._control and not self._player.is_idle:
             self.prepare(lambda: None)  # menet közben lett elérhető
+        self._show()
         if remote:
-            self.remote_changed.emit(self.level, self.muted)  # a trimmel együtt, mint a csúszka
-
-    def _show_real(self) -> None:
-        if not self.connected:
-            return
-        real, muted = self._real
-        self.level, self.muted = round(real * self._trim), muted or self._trim_muted
-        self._remember()
-        self.changed.emit()
+            self.remote_changed.emit(level, muted)
 
     def _on_lost(self) -> None:
         LOG.info("A soundbar hálózati kapcsolata megszakadt")
@@ -509,54 +408,20 @@ class SoundbarVolume(QObject):
 
     # ---------- átállás ----------
     def prepare(self, then: Callable[[], None]) -> None:
-        """Lejátszás előtt: ha a soundbar elérhető, biztonságos szintre veszi, és csak utána hívja `then`-t."""
-        if not self.linked or not self._link or self._player.external_volume:
-            then()
-            return
-        target, muted = self._safe_level(), self._player.muted
-        self._pending = (target, muted, then)
-        if self._real[0] <= target and self._real[1] >= muted:
-            self._activate()
-            return
-        if self._player.output_kind == "encoded":  # a soundbar most nem halkítható: a program teszi
-            self._soft = True
-            self._set_trim(min(1.0, target / self._real[0]) if self._real[0] else 1.0, muted)
-            self._activate()
-            return
-        if self._player.output_kind == "raw":
-            LOG.info("Nyers bitstream közben nem állítható a soundbar, a program hangereje marad")
-            self._run_pending()
-            return
-        LOG.info("Átállás a soundbar hangerejére: %d%% → %d%%", self._real[0], target)
-        if self._real[0] > target:
-            self._link.request(level=target / 100)
-            self.message.emit(f"A soundbar hangereje {self._real[0]}%-ról {target}%-ra állítva, "
-                              "mert a program már nem halkít külön.")
-        if muted:
-            self._link.request(muted=True)
-        self._confirm.start()
+        """Lejátszás előtt: ha a soundbar elérhető, a csúszka hozzá igazodik, biztonságos szintről indulva."""
+        if self.linked and not self._player.external_volume:
+            real, target = self._real[0], self._safe_level()
+            # előbb a halkítás, csak utána szűnik meg a program saját hangereje: ne legyen hangugrás
+            self._set_trim(min(1.0, target / real) if real else 1.0, self._player.muted)
+            LOG.info("A csúszka a soundbar hangerejéhez igazodik (soundbar: %d%%, csúszka: %d%%)", real, target)
+            self._player.set_external_volume(True)
+            self._show()
+        then()
 
     def _safe_level(self) -> int:
         """A legutóbb ebben a módban használt szint; először a program eddigi halkítása átszámolva."""
-        level = min(self._real[0], self.limit)
+        level = self._real[0]
         known = self._settings.value("audio/soundbar_level", -1, type=int)
         if known >= 0:
             return level if level <= known + 2 else known
         return round(level * self._player.software_level())
-
-    def _activate(self) -> None:
-        self._confirm.stop()
-        LOG.info("A hangerőt mostantól a soundbar szabályozza (%d%%)", self._real[0])
-        self._player.set_external_volume(True)
-        self._echo_until = 0.0
-        self._show_real()
-        self._run_pending()
-
-    def _not_confirmed(self) -> None:
-        LOG.warning("A soundbar nem igazolta vissza a hangerőt, a program hangereje marad")
-        self._run_pending()
-
-    def _run_pending(self) -> None:
-        pending, self._pending = self._pending, None
-        if pending:
-            pending[2]()

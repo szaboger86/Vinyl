@@ -360,22 +360,12 @@ class SettingsDialog(QDialog):
                            "ennek arányában működik). Véd attól, hogy egy véletlen mozdulat "
                            "túl hangos hangot adjon.", 0))
         pl.addSpacing(6)
-        self.bar_vol_cb = _switch(pl, "A hangerőcsúszka a soundbar hangerejét állítja",
+        self.bar_vol_cb = _switch(pl, "A hangerőcsúszka a soundbar hangerejéhez igazodik",
                                   "„Közvetlenül a soundbarra” módban, ha a soundbar a hálózaton is "
-                                  "elérhető (Google Cast). A csúszka a távirányítót is követi, és "
-                                  "nyers AC3-nál is működik; a program ilyenkor nem halkít külön.")
+                                  "elérhető (Google Cast). A legnagyobb hangerőt a távirányítóval "
+                                  "állítod be a soundbaron; a csúszka eddig ér, és ehhez képest "
+                                  "halkít. Nyers bitstreamnél (pl. Atmos) csak visszajelez.")
         self.bar_vol_cb.setChecked(settings.value("audio/soundbar_volume", True, type=bool))
-        row = QHBoxLayout()
-        row.addWidget(QLabel("A soundbar legfeljebb ennyire hangosítható a csúszkával:"))
-        self.bar_max_sp = QSpinBox()
-        self.bar_max_sp.setRange(5, 100)
-        self.bar_max_sp.setSuffix(" %")
-        self.bar_max_sp.setValue(settings.value("volume/soundbar_max", 50, type=int))
-        self.bar_max_sp.setEnabled(self.bar_vol_cb.isChecked())
-        self.bar_vol_cb.toggled.connect(self.bar_max_sp.setEnabled)
-        row.addWidget(self.bar_max_sp)
-        row.addStretch(1)
-        pl.addLayout(row)
         pl.addSpacing(6)
         self.bar_osd_cb = _switch(pl, "A soundbar hangereje megjelenik a képernyőn",
                                   "Amikor a távirányítóval állítod vagy némítod. A Linux "
@@ -765,7 +755,6 @@ class SettingsDialog(QDialog):
         s.setValue("normalize/rg_preamp", self.preamp_sp.value())
         s.setValue("volume/max", self.max_vol_sp.value())
         s.setValue("audio/soundbar_volume", self.bar_vol_cb.isChecked())
-        s.setValue("volume/soundbar_max", self.bar_max_sp.value())
         s.setValue("options/soundbar_osd", self.bar_osd_cb.isChecked())
         s.setValue("options/skip_failed", self.skip_cb.isChecked())
         s.setValue("audio/safe_switch", self.safe_cb.isChecked())

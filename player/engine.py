@@ -124,8 +124,8 @@ class Player(QObject):
         self._path = ""              # az utoljára indított fájl
         self._last_error = ("", "")  # az utolsó indítás hibája: (üzenet, fájl)
         self._muted = False
-        self.external_volume = False  # a hangerőt a soundbar szabályozza: a program nem halkít
-        self._trim, self._trim_muted = 1.0, False  # … kivéve a kiegészítő halkítást (set_trim)
+        self.external_volume = False  # a soundbar szintje a felső határ (közvetlen mód)
+        self._trim, self._trim_muted = 1.0, False  # … és ehhez képest ennyit halkít a program (set_trim)
         self._chain_stale = False    # menet közben átírt érték (hangerő, EQ): az `af` még a régit tartalmazza
         self._eq_in_chain = False    # az EQ szűrői benne vannak az mpv aktuális láncában
         self._eq_state: tuple[list[float], float] | None = None  # (sávok dB, előerősítő dB)
@@ -466,11 +466,11 @@ class Player(QObject):
         return self._muted
 
     def set_external_volume(self, on: bool) -> None:
-        """A hangerőt a soundbar szabályozza: a csúszka, a korlát, a némítás és a követett
-        rendszerhangerő itt nem hat (a kiegyenlítés és az EQ igen)."""
+        """A soundbar szintje a felső határ: a program saját hangereje, korlátja, némítása és a
+        követett rendszerhangerő helyett a `set_trim` halkítása hat (a kiegyenlítés és az EQ marad)."""
         if on == self.external_volume or self._closed:
             return
-        LOG.info("Hangerő: %s", "a soundbar szabályozza" if on else "a program szabályozza")
+        LOG.info("Hangerő: %s", "a soundbar szintjéhez igazodik" if on else "a program szabályozza")
         self.external_volume = on
         self._update_system_follow()
         self.set_muted(self._muted)
@@ -478,8 +478,8 @@ class Player(QObject):
         self.output_changed.emit()
 
     def set_trim(self, level: float, muted: bool = False) -> None:
-        """Halkítás a soundbar hangerején felül (csúszkaállásként, 0..1): Dolby-kódolásnál kell, mert
-        olyankor a soundbar a hálózatról nem állítható. Csak `external_volume` mellett hat."""
+        """Halkítás a soundbar hangerejéhez képest (csúszkaállásként, 0..1), mert a soundbar a
+        hálózatról nem állítható. Csak `external_volume` mellett hat."""
         level = max(0.0, min(level, 1.0))
         if (level, muted) != (self._trim, self._trim_muted):
             self._trim, self._trim_muted = level, muted
@@ -865,7 +865,7 @@ class Player(QObject):
                 self._raw_announced = False  # másik kimenet: a nyers bitstream előtt újra szünet kell
                 self._load_resume()
                 self._watch_output()
-                if (self._safe_switch and not self.external_volume and spdif and not ac3
+                if (self._safe_switch and not (self.external_volume and self._trim >= 1) and spdif and not ac3
                         and backend == "alsa"):
                     # nyers bitstream (passthrough): a hangerőt csak a soundbar szabályozza, ezért
                     # szünet, hogy előbb le lehessen venni a hangerőt

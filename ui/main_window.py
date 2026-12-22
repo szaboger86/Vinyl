@@ -226,6 +226,28 @@ class ClickSlider(QSlider):
         super().mousePressEvent(event)  # innen indulhat a húzás is
 
 
+class VolumeSlider(ClickSlider):
+    """Hangerőcsúszka: `fine` módban a görgő kattanásonként 1%-ot lép (a Qt alapból 3-at)."""
+
+    fine = False
+
+    def __init__(self, *args) -> None:
+        super().__init__(*args)
+        self._wheel = 0
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if not self.fine:
+            super().wheelEvent(event)
+            return
+        # egy kattanás 120 egység; a finom görgők és érintőpadok kisebb adagokban küldik
+        self._wheel += event.angleDelta().y()
+        steps = int(self._wheel / 120)
+        self._wheel -= steps * 120
+        if steps:
+            self.setValue(self.value() + steps)
+        event.accept()
+
+
 def separator() -> QFrame:
     line = QFrame()
     line.setObjectName("sep")
@@ -1694,17 +1716,17 @@ class MainWindow(QMainWindow):
     def _update_volume_controls(self, usable: bool, system_pct: int | None = None) -> None:
         """Közvetlen bitstream (passthrough) kimenetnél a hangerő és a némítás nem működik: inaktív."""
         bar = self.soundbar
-        if bar and (bar.linked or self.player.external_volume):  # a csúszka magát a soundbart állítja
+        if bar and (bar.linked or self.player.external_volume):  # a csúszka a soundbar szintjéhez igazodik
             for w in (self.vol_slider, self.mute_btn, self.vol_label):
                 w.setEnabled(bar.controllable)
             self._update_mute_button()
             if not bar.linked:
                 tip = "A soundbar most nem érhető el a hálózaton: használd a távirányítót."
             elif not bar.controllable:
-                tip = (f"A soundbar hangereje: {bar.level}%. Nyers Dolby hang közben csak a "
-                       "távirányítóval állítható.")
+                tip = (f"A soundbar hangereje: {bar.level}%. ALSA módban, nyers Dolby hangnál a csúszka "
+                       "csak visszajelez: a távirányítóval állítsd.")
             else:
-                tip = f"A soundbar hangereje: {bar.level}%"
+                tip = self._soundbar_tip()
             self.vol_slider.setToolTip(tip)
             return
         for w in (self.vol_slider, self.mute_btn, self.vol_label):
@@ -1719,17 +1741,21 @@ class MainWindow(QMainWindow):
             self.vol_slider.setToolTip(tip)
             self.mute_btn.setToolTip(tip)
 
+    def _soundbar_tip(self) -> str:
+        real = self.soundbar.real[0]
+        return f"Legfeljebb a soundbar hangerejéig ({real}%) ér; feljebb a távirányítóval hangosíthatsz."
+
     def _soundbar_changed(self) -> None:
         """A soundbar hangereje, némítása vagy elérhetősége változott: a csúszka követi."""
         bar = self.soundbar
         external = bar.linked or self.player.external_volume
         s = self.vol_slider
         s.blockSignals(True)
-        s.setRange(0, bar.limit if external else 100)
+        s.setRange(0, max(bar.real[0], 1) if external else 100)
+        s.fine = external  # a soundbar szűk tartományban használható: finomabb lépés kell
         if not s.isSliderDown():
             s.setValue(bar.level if external else self.settings.value("volume", 65, type=int))
         s.blockSignals(False)
-        # a korlát fölé a távirányítóval lehet menni: a felirat ilyenkor is a valódi értéket írja
         self.vol_label.setText(f"{bar.level if external and not s.isSliderDown() else s.value()}%")
         self._update_audio_status()
         self._refresh_gain_display()
@@ -1739,7 +1765,7 @@ class MainWindow(QMainWindow):
             self.osd.show_volume(percent, muted)
 
     def _configure_soundbar(self) -> None:
-        """„Közvetlenül a soundbarra” módban a csúszka a soundbart állítja (ha nincs kikapcsolva).
+        """„Közvetlenül a soundbarra” módban a csúszka a soundbar szintjéhez igazodik (ha nincs kikapcsolva).
         Linux hangrendszernél, ha az a soundbarra szól, csak a visszajelzés él: ott más programok is
         szólnak, ezért a csúszka a Vinyl saját hangereje marad."""
         st = self.settings
@@ -1750,8 +1776,7 @@ class MainWindow(QMainWindow):
             device = "auto" if self._output_fallback else st.value("audio/device", "auto") or "auto"
             name = pipewire_hdmi_name(self.player.audio_devices(), device.partition("/")[2])
         self.sink_watcher.set_active(backend != "alsa")
-        self.soundbar.configure(name or "", st.value("volume/soundbar_max", 50, type=int),
-                                self._slider_controls_bar())
+        self.soundbar.configure(name or "", self._slider_controls_bar())
 
     def _slider_controls_bar(self) -> bool:
         st = self.settings
@@ -2180,7 +2205,7 @@ class MainWindow(QMainWindow):
         self.mute_btn.setObjectName("flat")
         self.mute_btn.clicked.connect(lambda: self.set_muted(not self._shown_muted()))
         vol.addWidget(self.mute_btn)
-        self.vol_slider = ClickSlider(Qt.Horizontal)
+        self.vol_slider = VolumeSlider(Qt.Horizontal)
         self.vol_slider.setRange(0, 100)
         self.vol_slider.setValue(self.settings.value("volume", 65, type=int))
         self.vol_slider.setFixedWidth(90)
@@ -2212,7 +2237,7 @@ class MainWindow(QMainWindow):
             self.soundbar.set_level(value)
             if self.soundbar.muted:
                 self.set_muted(False)
-            self.vol_slider.setToolTip(f"A soundbar hangereje: {value}%")
+            self.vol_slider.setToolTip(self._soundbar_tip())
             return
         self.settings.setValue("volume", value)
         if self.player:
