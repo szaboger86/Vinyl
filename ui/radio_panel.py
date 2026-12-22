@@ -4,7 +4,7 @@ import zlib
 from html import escape
 
 from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
     QStackedWidget,
     QStyle,
@@ -298,7 +299,10 @@ class RadioPanel(QWidget):
     activated = Signal(object)      # Station: ezt indítsa el a főablak
     toggled = Signal(object)        # Station: a kártya ▶/⏸ gombja
     layout_changed = Signal(str)
-    favorites_changed = Signal()
+    favorite_changed = Signal(object)  # Station
+    add_requested = Signal()        # saját stream felvétele
+    edit_requested = Signal(object)
+    delete_requested = Signal(object)
 
     def __init__(self, stations: list[Station], layout: str, parent=None) -> None:
         super().__init__(parent)
@@ -323,6 +327,10 @@ class RadioPanel(QWidget):
         head.addWidget(title)
         head.addWidget(self.sub, 0, Qt.AlignBottom)
         head.addStretch(1)
+        self.add_btn = QPushButton("＋  Saját stream")
+        self.add_btn.setToolTip("Saját rádióstream felvétele a címével")
+        self.add_btn.clicked.connect(self.add_requested.emit)
+        head.addWidget(self.add_btn)
         self.layout_buttons = {}
         layout_group = QButtonGroup(self)
         for key, text, tip in (("list", "☰  Lista", "Állomások táblázatban"),
@@ -388,11 +396,14 @@ class RadioPanel(QWidget):
         self.cards.currentItemChanged.connect(
             lambda it, _old: self.selected.emit(it.data(ROLE)) if it else None)
 
-        empty = QLabel("Nincs ilyen állomás")
-        empty.setObjectName("dim")
-        empty.setAlignment(Qt.AlignCenter)
+        for view in (self.table, self.cards):
+            view.setContextMenuPolicy(Qt.CustomContextMenu)
+            view.customContextMenuRequested.connect(lambda pos, v=view: self._menu(v, pos))
+        self.empty = QLabel()
+        self.empty.setObjectName("dim")
+        self.empty.setAlignment(Qt.AlignCenter)
         self.stack = QStackedWidget()
-        for w in (self.table, self.cards, empty):
+        for w in (self.table, self.cards, self.empty):
             self.stack.addWidget(w)
         body = QVBoxLayout()
         body.setContentsMargins(18, 0, 18, 10)
@@ -410,6 +421,24 @@ class RadioPanel(QWidget):
                 self.activated.emit(item.data(ROLE))
             return True
         return super().eventFilter(obj, event)
+
+    def _menu(self, view, pos) -> None:
+        item = view.itemAt(pos)
+        if not item:
+            return
+        st: Station = item.data(0, ROLE) if view is self.table else item.data(ROLE)
+        menu = QMenu(self)
+        playing = st is self.active and self.running
+        menu.addAction("Leállítás" if playing else "Lejátszás").triggered.connect(lambda: self.toggled.emit(st))
+        menu.addAction("Törlés a kedvencekből" if st.favorite else "Hozzáadás a kedvencekhez") \
+            .triggered.connect(lambda: self.toggle_favorite(st))
+        menu.addAction("Stream címének másolása").triggered.connect(
+            lambda: QGuiApplication.clipboard().setText(st.url))
+        if st.own:
+            menu.addSeparator()
+            menu.addAction("Szerkesztés…").triggered.connect(lambda: self.edit_requested.emit(st))
+            menu.addAction("Törlés…").triggered.connect(lambda: self.delete_requested.emit(st))
+        menu.exec(view.viewport().mapToGlobal(pos))
 
     # ---------- elrendezés ----------
     def _pick_layout(self, layout: str) -> None:
@@ -473,6 +502,11 @@ class RadioPanel(QWidget):
         shown, total = len(self._shown), len(self.stations)
         count = f"{total}" if shown == total else f"{shown} / {total}"
         self.sub.setText(f"{count} állomás")
+        no_own = self.category == "own" and not any(st.own for st in self.stations)
+        no_fav = "fav" in (self.category, self.chip) and not any(st.favorite for st in self.stations)
+        self.empty.setText("Még nincs saját streamed. A „Saját stream” gombbal vehetsz fel egyet." if no_own
+                           else "Még nincs kedvenced. A csillagra kattintva jelölhetsz meg állomást." if no_fav
+                           else "Nincs ilyen állomás")
         self._show_page()
 
     def current(self) -> Station | None:
@@ -487,7 +521,7 @@ class RadioPanel(QWidget):
     def toggle_favorite(self, st: Station) -> None:
         st.favorite = not st.favorite
         self.refresh()
-        self.favorites_changed.emit()
+        self.favorite_changed.emit(st)
 
     def set_active(self, st: Station | None, running: bool = False) -> None:
         self.active, self.running = st, running
@@ -544,6 +578,7 @@ class RadioSide(QWidget):
     """A jobb panel rádiónézetben: fent az előzmények, alul a kijelölt állomás adatai."""
 
     station_activated = Signal(object)
+    history_cleared = Signal()
     HISTORY = 20
 
     def __init__(self, parent=None) -> None:
@@ -556,6 +591,8 @@ class RadioSide(QWidget):
         self.history = QListWidget()
         self.history.setIconSize(QSize(34, 34))
         self.history.itemDoubleClicked.connect(lambda it: self.station_activated.emit(it.data(ROLE)))
+        self.history.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.history.customContextMenuRequested.connect(self._history_menu)
         lay.addWidget(self.history, 1)
         self._sep(lay)
         self._section(lay, "ÁLLOMÁS")
@@ -613,11 +650,37 @@ class RadioSide(QWidget):
         if st is self._station:
             self.show_station(st)
 
-    def add_history(self, st: Station) -> None:
+    def _history_menu(self, pos) -> None:
+        if self.history.count():
+            menu = QMenu(self)
+            menu.addAction("Előzmények törlése").triggered.connect(self._clear_history)
+            menu.exec(self.history.viewport().mapToGlobal(pos))
+
+    def _clear_history(self) -> None:
+        self.history.clear()
+        self.history_cleared.emit()
+
+    def forget(self, st: Station) -> None:
+        """A törölt állomás eltűnik az előzményekből és az adatok közül."""
+        self._drop_history(st)
+        if st is self._station:
+            self.show_station(None)
+
+    def rename_history(self, st: Station) -> None:
+        for i in range(self.history.count()):
+            item = self.history.item(i)
+            if item.data(ROLE) is st:
+                item.setIcon(QIcon(station_pixmap(st.name, 34)))
+                item.setText(f"{st.name}\n{st.genre}")
+
+    def _drop_history(self, st: Station) -> None:
         for i in range(self.history.count()):
             if self.history.item(i).data(ROLE) is st:
                 self.history.takeItem(i)
                 break
+
+    def add_history(self, st: Station) -> None:
+        self._drop_history(st)
         item = QListWidgetItem(QIcon(station_pixmap(st.name, 34)), f"{st.name}\n{st.genre}")
         item.setData(ROLE, st)
         self.history.insertItem(0, item)

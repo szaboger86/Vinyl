@@ -6,6 +6,7 @@ from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
 
 from app_paths import app_settings
+from library.radio import Station
 from player import engine
 from tests.base import APP, AudioTestCase, spin, wait_until
 from tests.fake_mpv import HDMI
@@ -163,6 +164,29 @@ class MainWindowTest(AudioTestCase):
             spin(60)
         self.assertEqual({path for path, _start in m.loads}, {"http://halott"})
         self.assertEqual(w.live_label.text(), "LEÁLLÍTVA")
+
+    def test_own_stream_edit_and_delete_while_playing(self) -> None:
+        """Rádió: a szóló saját stream szerkesztése és törlése"""
+        w, m = self.radio_with_fake_urls()
+        st = Station("Saját", "pop", "Pop", "", "MP3", 192, "http://adas", own=True)
+        w.radio_store.save_own(st)
+        self.addCleanup(lambda: w.radio_store.delete_own(st))
+        w.radio_panel.stations.append(st)
+        w._radio_activated(st)
+        self.assertTrue(wait_until(lambda: m.current_ao))
+        values = {"name": "Új név", "url": "http://masik", "genre": "jazz", "group": "Jazz",
+                  "country": "HU", "talk": False, "codec": "MP3", "bitrate": 128}
+        with mock.patch.object(main_window, "StreamDialog") as dialog:
+            dialog.return_value.exec.return_value = dialog.Accepted
+            dialog.return_value.values.return_value = values
+            w._edit_stream(st)
+        self.assertTrue(wait_until(lambda: m.path == "http://masik" and m.current_ao))
+        self.assertEqual((w.np_title.text(), w.radio_store.stations()[-1].name), ("Új név", "Új név"))
+        w._remove_stream(st)
+        self.assertTrue(m.idle_active)
+        self.assertIsNone(w.radio_playing)
+        self.assertNotIn(st, w.radio_panel.stations)
+        self.assertEqual(w.radio_side.history.count(), len(w.radio_store.history(w.radio_panel.stations)))
 
     def test_volume_wheel_is_fine_for_the_soundbar(self) -> None:
         """Hangerő: a görgő soundbar módban 1%-ot lép"""

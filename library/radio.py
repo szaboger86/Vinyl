@@ -15,11 +15,18 @@ class Station:
     talk: bool = False    # hírek, beszélgetés
     favorite: bool = False
     own: bool = False     # a felhasználó által felvett stream
+    id: int = 0           # saját streamnél az adatbázisbeli szám
     now: str = ""         # „előadó – cím”; csak hallgatás közben ismert
 
     @property
+    def key(self) -> str:
+        """Állandó azonosító a mentett adatokhoz (a beépített állomás címe később változhat)."""
+        return f"own:{self.id}" if self.own else f"builtin:{self.name}"
+
+    @property
     def quality(self) -> str:
-        return f"{self.bitrate} kbit/s {self.codec}"
+        rate = f"{self.bitrate} kbit/s" if self.bitrate else ""
+        return f"{rate} {self.codec}".strip() or "ismeretlen"
 
     @property
     def hd(self) -> bool:
@@ -65,14 +72,19 @@ def builtin_stations() -> list[Station]:
     ]
 
 
+def text_of(raw: str | bytes | None) -> str:
+    """Az adás szövegmezője; ami nem UTF-8, azt a régebbi magyar kiszolgálók Latin-2-ben küldik."""
+    if isinstance(raw, bytes):
+        raw = raw.decode("iso8859_2", "replace")
+    return " ".join((raw or "").split())
+
+
 def clean_title(raw: str | bytes | None) -> str:
     """Az adás `icy-title` mezőjéből „előadó – cím”, vagy üres, ha nem számcím van benne.
 
     Több állomás csak a saját nevét vagy szlogenjét küldi (pl. a közmédia), más a szolgáltatója
     reklámját: számcímnek azt tekintjük, amiben van „előadó - cím” elválasztás."""
-    if isinstance(raw, bytes):  # nem UTF-8: a régebbi magyar kiszolgálók Latin-2-t küldenek
-        raw = raw.decode("iso8859_2", "replace")
-    text = " ".join((raw or "").split())
+    text = text_of(raw)
     artist, dash, title = text.partition(" - ")
     if (not dash or not artist.strip() or not title.strip() or "azuracast" in text.lower()
             or title.strip().lower().startswith(("www.", "http"))):

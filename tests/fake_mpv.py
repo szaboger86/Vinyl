@@ -42,7 +42,7 @@ class FakeMPV:
             mpv_version="utánzat", ffmpeg_version="utánzat", idle_active=True, pause=False,
             path=None, file_format=None, time_pos=None, duration=None, metadata=None, track_list=[], aid=1,
             current_ao=None, ao="", audio_device="auto", audio_spdif="", audio_channels="auto-safe",
-            audio_out_params=None, audio_params=None, audio_codec_name=None, af="", volume=100,
+            audio_out_params=None, audio_params=None, audio_codec_name=None, audio_bitrate=None, af="", volume=100,
             mute=False, replaygain="no", audio_device_list=DEVICES)
 
     # ---------- a python-mpv felülete ----------
@@ -123,6 +123,7 @@ class FakeMPV:
                 self._finish(b"error", b"audio output initialization failed")
             return
         codec, channels = self.files[self.path]
+        self.audio_codec_name, self.audio_bitrate = codec, 191_500
         source = out = "floatp"
         if codec in self.audio_spdif.split(","):
             source = out = f"spdif-{codec}"

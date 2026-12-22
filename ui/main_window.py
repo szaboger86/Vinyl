@@ -6,6 +6,7 @@ import os
 import random
 import zlib
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QByteArray, QFile, QIODevice, QPoint, QSize, Qt, QTimer
@@ -56,7 +57,8 @@ from app_paths import CACHE_DIR, app_settings
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
-from library.radio import Station, builtin_stations
+from library.radio import Station
+from library.radio_store import RadioStore
 from library.scanner import rescan_files
 from library.storage import StorageRegistry
 from library.tags import is_writable
@@ -91,6 +93,7 @@ from ui.track_table import ROLE_TRACKS, TrackList, split_mka_name, tracks_from_l
 from ui.settings_dialog import BACKENDS, SettingsDialog, audio_output_args
 from ui.cover_manager import CoverManagerWindow
 from ui.storage_window import StorageWindow
+from ui.stream_dialog import StreamDialog
 from ui.tag_editor import TagEditor, TagEditorDialog
 from ui.library_folders import LibraryFoldersPanel
 from ui.visualizer import VisualizerBar, VizSource, WinampCanvas, WinampWindow
@@ -322,14 +325,21 @@ class MainWindow(QMainWindow):
         # az online rádió nézete
         self.radio_playing: Station | None = None  # a lejátszósávon lévő állomás (leállítva is)
         self.radio_on = False  # szól, vagy szólnia kellene (csatlakozik)
-        self.radio_panel = RadioPanel(builtin_stations(), saved_layout(self.settings))
+        self.radio_store = RadioStore()
+        self.radio_panel = RadioPanel(self.radio_store.stations(), saved_layout(self.settings))
         self.radio_side = RadioSide()
+        for st in reversed(self.radio_store.history(self.radio_panel.stations)):
+            self.radio_side.add_history(st)
+        self.radio_side.history_cleared.connect(self.radio_store.clear_history)
         self.radio_tree = RadioTree(self.radio_panel)
         self.radio_tree.category_changed.connect(self.radio_panel.set_category)
         self.radio_panel.selected.connect(self.radio_side.show_station)
         self.radio_panel.activated.connect(self._radio_activated)
         self.radio_panel.toggled.connect(self._radio_toggled)
-        self.radio_panel.favorites_changed.connect(self._radio_favorites_changed)
+        self.radio_panel.favorite_changed.connect(self._radio_favorite_changed)
+        self.radio_panel.add_requested.connect(self._add_stream)
+        self.radio_panel.edit_requested.connect(self._edit_stream)
+        self.radio_panel.delete_requested.connect(self._delete_stream)
         self.radio_panel.layout_changed.connect(lambda v: self.settings.setValue("radio/layout", v))
         self.radio_side.station_activated.connect(self._radio_activated)
 
@@ -1087,9 +1097,73 @@ class MainWindow(QMainWindow):
         self.sidebar_footer.setText(
             f"  {len(stations)} állomás  ·  {sum(st.favorite for st in stations)} kedvenc")
 
-    def _radio_favorites_changed(self) -> None:
+    def _radio_favorite_changed(self, st: Station) -> None:
+        self.radio_store.save_favorite(st)
+        self._radio_list_changed()
+
+    def _radio_list_changed(self) -> None:
         self.radio_tree.refresh_counts()
         self._radio_footer()
+
+    def _add_stream(self) -> None:
+        stations = self.radio_panel.stations
+        dialog = StreamDialog(stations, parent=self)
+        if dialog.exec() != StreamDialog.Accepted:
+            return
+        st = Station(**dialog.values(), own=True)
+        if not self.radio_store.save_own(st):
+            self.statusBar().showMessage("A saját stream nem menthető (a részletek a naplóban).", 10000)
+            return
+        stations.append(st)
+        self.radio_panel.refresh()
+        self._radio_list_changed()
+        self.statusBar().showMessage(f"Felvéve a saját streamek közé: {st.name}", 6000)
+
+    def _edit_stream(self, st: Station) -> None:
+        dialog = StreamDialog(self.radio_panel.stations, st, self)
+        if dialog.exec() != StreamDialog.Accepted:
+            return
+        values, old_url = dialog.values(), st.url
+        if not self.radio_store.save_own(replace(st, **values)):
+            self.statusBar().showMessage("A módosítás nem menthető (a részletek a naplóban).", 10000)
+            return
+        for name, value in values.items():
+            setattr(st, name, value)
+        self.radio_panel.refresh()
+        self._radio_list_changed()
+        self.radio_side.station_changed(st)
+        self.radio_side.rename_history(st)
+        if st is self.radio_playing:
+            self.np_title.setText(st.name)
+            self.np_artist.setText(st.now or st.genre)
+            if st.url != old_url and self.radio_on:  # a régi címről az újra vált
+                self._stop_radio()
+                self._radio_activated(st)
+
+    def _delete_stream(self, st: Station) -> None:
+        box = QMessageBox(QMessageBox.Question, "Saját stream törlése",
+                          f"Törlöd a saját streamek közül?\n\n{st.name}", QMessageBox.NoButton, self)
+        delete = box.addButton("Törlés", QMessageBox.DestructiveRole)
+        box.setDefaultButton(box.addButton("Mégse", QMessageBox.RejectRole))
+        box.exec()
+        if box.clickedButton() is delete:
+            self._remove_stream(st)
+
+    def _remove_stream(self, st: Station) -> None:
+        if not self.radio_store.delete_own(st):
+            self.statusBar().showMessage("A stream nem törölhető (a részletek a naplóban).", 10000)
+            return
+        if st is self.radio_playing:
+            self._stop_radio()
+            self._end_radio()
+            self.np_title.setText("Nincs lejátszás")
+            self.np_artist.clear()
+            self.np_cover.clear()
+            self._update_play_button()
+        self.radio_panel.stations.remove(st)
+        self.radio_panel.refresh()
+        self.radio_side.forget(st)
+        self._radio_list_changed()
 
     def _radio_toggled(self, st: Station) -> None:
         if st is self.radio_playing:
@@ -1108,6 +1182,7 @@ class MainWindow(QMainWindow):
         self.radio_playing, self.radio_on = st, True
         self.radio_side.show_station(st)
         self.radio_side.add_history(st)
+        self.radio_store.add_history(st)
         self.np_title.setText(st.name)
         self.np_cover.setPixmap(station_pixmap(st.name, 46))
         self._set_radio_title("")
@@ -2051,6 +2126,7 @@ class MainWindow(QMainWindow):
             self.osd.shutdown()
             self.player.shutdown()
         self.library.close()
+        self.radio_store.close()
         super().closeEvent(event)
 
     # ---------- jobb panel ----------
