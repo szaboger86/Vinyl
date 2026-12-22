@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 import app_log
+from player.hdmi import hdmi_sinks
 from ui import style
 from ui.toggle_switch import ToggleSwitch
 from ui.library_folders import ScanIndicator
@@ -48,14 +49,36 @@ _ALSA_NOISE = re.compile(r"^alsa/(lavrate|samplerate|speexrate|jack|oss|speex|up
                          r"usbstream|dmix|surround)")
 
 
-def audio_output_args(settings) -> tuple[str, str, str, bool]:
-    """A mentett kimenet-beállítás: (backend, eszköz, passthrough-kodekek, AC3-kódolás) az mpv-nek."""
+ATMOS_CODECS = ("eac3", "truehd")  # ezekben lehet Dolby Atmos, ami PCM-ként elveszne
+
+
+def multichannel_pcm(settings) -> bool:
+    """Tömörítetlen 5.1 / 7.1 PCM a közvetlen (ALSA) kimeneten, ha a készülék fogad ilyet. Alapból ki:
+    USB-C–HDMI átalakítón át néma maradhat akkor is, ha a soundbar jelzi, hogy ismeri."""
+    if settings.value("audio/backend", "auto") != "alsa":
+        return False
+    name = settings.value("audio/direct_name", "")
+    if not settings.value("audio/multichannel_pcm", False, type=bool):
+        return False
+    sink = next((s for s in hdmi_sinks() if s["name"] == name), None)
+    return sink is None or sink["pcm_channels"] >= 6
+
+
+def audio_output_args(settings) -> tuple[str, str, str, bool, bool]:
+    """A mentett kimenet-beállítás az mpv-nek: (backend, eszköz, passthrough-kodekek, AC3-kódolás,
+    többcsatornás PCM)."""
     backend = settings.value("audio/backend", "auto")
     device = settings.value("audio/device", "auto") if backend != "auto" else "auto"
     spdif = ""
     if settings.value("audio/passthrough", False, type=bool):
         spdif = settings.value("audio/spdif_codecs", ",".join(c for c, _n in SPDIF_CODECS))
-    return backend, device, spdif, settings.value("audio/ac3_encode", False, type=bool)
+    ac3, multi = settings.value("audio/ac3_encode", False, type=bool), multichannel_pcm(settings)
+    slider = (ac3 and backend == "alsa" and settings.value("audio/direct_name", "")
+              and settings.value("audio/soundbar_volume", True, type=bool))
+    if multi or slider:  # hogy a csúszka mindenre hasson, legfeljebb az Atmos mehet nyersen
+        keep = ATMOS_CODECS if settings.value("audio/atmos_passthrough", False, type=bool) else ()
+        spdif = ",".join(c for c in spdif.split(",") if c in keep)
+    return backend, device, spdif, ac3 and not multi, multi
 
 
 def _hint(text: str, indent: int = 0) -> QLabel:
@@ -355,10 +378,9 @@ class SettingsDialog(QDialog):
         pl.addLayout(row)
         pl.addSpacing(6)
         self.bar_osd_cb = _switch(pl, "A soundbar hangereje megjelenik a képernyőn",
-                                  "Amikor a távirányítóval állítod vagy némítod.")
+                                  "Amikor a távirányítóval állítod vagy némítod. A Linux "
+                                  "hangrendszerén át is működik, ha az a soundbarra szól.")
         self.bar_osd_cb.setChecked(settings.value("options/soundbar_osd", True, type=bool))
-        self.bar_osd_cb.setEnabled(self.bar_vol_cb.isChecked())
-        self.bar_vol_cb.toggled.connect(self.bar_osd_cb.setEnabled)
         pl.addSpacing(6)
         self.safe_cb = _switch(pl, "Passthrough (nyers bitstream) előtt a lejátszás szünetel",
                                "Nyers bitstream (passthrough) kimenetnél a hangerőt csak a soundbar "
@@ -393,6 +415,17 @@ class SettingsDialog(QDialog):
                            "Ha az új kimenet nem nyitható meg, a program visszaáll az "
                            "automatikusra.", 0))
         au.addSpacing(14)
+        self.multi_cb = _switch(au, "Többcsatornás hang tömörítetlenül (5.1 / 7.1 PCM)",
+                                "Közvetlen (ALSA) HDMI-kimenetnél a DTS, AC3 és többcsatornás FLAC "
+                                "kibontva, minőségromlás nélkül megy a soundbarra. Így a "
+                                "hangerőcsúszka, az Equalizer és a kiegyenlítés is minden számra "
+                                "hat. Ha ilyenkor néma a többcsatornás hang, kapcsold ki: sok "
+                                "USB-C–HDMI átalakító nem engedi át.", sep=False)
+        self.atmos_cb = _switch(au, "Dolby Atmos hang átengedése (E-AC3, TrueHD)",
+                                "„Közvetlenül a soundbarra” módban a program minden hangot kibont, hogy "
+                                "a hangerőcsúszka működjön; az Atmos viszont így elvész. Bekapcsolva ezek "
+                                "a formátumok nyersen mennek, ha a passthrough-nál is ki vannak jelölve. "
+                                "Közben a hangerő csak a távirányítóval állítható.")
         self.spdif_cb = _switch(au, "Passthrough (bitstream) engedélyezése",
                                 "A tömörített hangsávot (AC3, DTS…) feldolgozás nélkül küldi az "
                                 "erősítőnek, például HDMI-n. Zenefájloknál (MP3, FLAC) nincs hatása. "
@@ -431,13 +464,14 @@ class SettingsDialog(QDialog):
                            "hangsáv-gombjával átválthatsz. A beállítás a következő számtól érvényes.", 0))
         au.addSpacing(6)
         au.addWidget(_sep())
-        self.follow_cb = _switch(au, "Rendszerhangerő követése Dolby Digital (AC3) módban",
-                                 "A bitstream megkerüli a Linux hangrendszerét, ezért a soundbar "
+        self.follow_cb = _switch(au, "Rendszerhangerő követése közvetlen kimenetnél",
+                                 "A közvetlen kimenet megkerüli a Linux hangrendszerét, ezért a soundbar "
                                  "PipeWire-hangereje (és az Easy Effects) rá nem hat. Bekapcsolva a "
-                                 "program a kódolás előtt maga alkalmazza a soundbar "
+                                 "program maga alkalmazza a soundbar "
                                  "rendszerhangerejét, és követi, ha a rendszer hangerőszabályzóján "
                                  "változtatod. Így ugyanaz a soundbar-hangerő ugyanolyan hangos, "
-                                 "mint PCM-nél. Csak közvetlen (ALSA) kimenetnél működik.")
+                                 "mint a Linux hangrendszerén át. Ha a csúszka magát a soundbart "
+                                 "állítja, nincs rá szükség, és nem hat.")
         self.spdif_warn = _hint("⚠ Automatikus vagy PipeWire kimenetnél a bitstream (passthrough, "
                                 "Dolby Digital) csak akkor megy át, ha a HDMI-kimeneten a "
                                 "rendszerben engedélyezve van (pavucontrol → Kimeneti eszközök → "
@@ -463,6 +497,8 @@ class SettingsDialog(QDialog):
         self.backend_cb.currentIndexChanged.connect(lambda _i: self._fill_devices())
         self.spdif_cb.setChecked(settings.value("audio/passthrough", False, type=bool))
         self.ac3_cb.setChecked(settings.value("audio/ac3_encode", False, type=bool))
+        self.multi_cb.setChecked(settings.value("audio/multichannel_pcm", False, type=bool))
+        self.atmos_cb.setChecked(settings.value("audio/atmos_passthrough", False, type=bool))
         self.follow_cb.setChecked(settings.value("audio/follow_system_volume", True, type=bool))
         self.soundbar_ask_cb.setChecked(settings.value("audio/soundbar_ask", True, type=bool))
         enabled = settings.value("audio/spdif_codecs", ",".join(c for c, _n in SPDIF_CODECS))
@@ -693,6 +729,8 @@ class SettingsDialog(QDialog):
         s.setValue("audio/device", self.device_cb.currentData() or "auto")
         s.setValue("audio/passthrough", self.spdif_cb.isChecked())
         s.setValue("audio/ac3_encode", self.ac3_cb.isChecked())
+        s.setValue("audio/multichannel_pcm", self.multi_cb.isChecked())
+        s.setValue("audio/atmos_passthrough", self.atmos_cb.isChecked())
         s.setValue("audio/follow_system_volume", self.follow_cb.isChecked())
         s.setValue("audio/soundbar_ask", self.soundbar_ask_cb.isChecked())
         s.setValue("audio/track_pref", self.track_cb.currentData())

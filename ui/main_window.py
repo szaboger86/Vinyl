@@ -61,7 +61,7 @@ from library.tags import is_writable
 from library.wishlist import Wishlist
 from library.worker import CoverSearchWorker, ScanWorker
 from player.engine import MPV_ERROR, Player
-from player.hdmi import alsa_device_for
+from player.hdmi import SinkWatcher, alsa_device_for, pipewire_hdmi_name
 from player.soundbar import SoundbarVolume
 
 try:
@@ -351,6 +351,8 @@ class MainWindow(QMainWindow):
             p.safety_pause.connect(lambda msg: self.statusBar().showMessage(msg, 20000))
             self.soundbar = SoundbarVolume(p, self.settings, self)
             self.soundbar.changed.connect(self._soundbar_changed)
+            self.sink_watcher = SinkWatcher(self)
+            self.sink_watcher.changed.connect(self._configure_soundbar)
             self.osd_toast = Toast(self)
             self.osd = VolumeOsd(lambda text: self.osd_toast.show_message(text, "info", 1500), self)
             self.soundbar.remote_changed.connect(self._soundbar_remote)
@@ -1476,7 +1478,7 @@ class MainWindow(QMainWindow):
         """„Audio kimenet: PipeWire – Eszköz · 44,1 kHz · 2 csat.” (az aktuális, tényleges kimenet)."""
         if not hasattr(self, "audio_status"):
             return
-        backend, device, _spdif, _ac3 = audio_output_args(self.settings)
+        backend, device, *_rest = audio_output_args(self.settings)
         if getattr(self, "_output_fallback", False):
             backend = device = "auto"
         info = self.player.output_info() if self.player else {}
@@ -1505,6 +1507,8 @@ class MainWindow(QMainWindow):
             parts.append("PCM (a bitstream nem ment át)")
         if getattr(self, "_output_fallback", False):
             parts[0] += " (tartalék)"
+        if self.soundbar and self.soundbar.connected and not self.soundbar.linked:
+            parts.append("Soundbar: némítva" if self.soundbar.muted else f"Soundbar: {self.soundbar.level}%")
         self.audio_status.setText("Audio kimenet: " + " · ".join(parts))
         self._update_volume_controls(info.get("volume_control", True), info.get("system_volume"))
 
@@ -1513,10 +1517,16 @@ class MainWindow(QMainWindow):
         bar = self.soundbar
         if bar and (bar.linked or self.player.external_volume):  # a csúszka magát a soundbart állítja
             for w in (self.vol_slider, self.mute_btn, self.vol_label):
-                w.setEnabled(bar.linked)
+                w.setEnabled(bar.controllable)
             self._update_mute_button()
-            self.vol_slider.setToolTip(f"A soundbar hangereje: {bar.level}%" if bar.linked else
-                                       "A soundbar most nem érhető el a hálózaton: használd a távirányítót.")
+            if not bar.linked:
+                tip = "A soundbar most nem érhető el a hálózaton: használd a távirányítót."
+            elif not bar.controllable:
+                tip = (f"A soundbar hangereje: {bar.level}%. Nyers Dolby hang közben csak a "
+                       "távirányítóval állítható.")
+            else:
+                tip = f"A soundbar hangereje: {bar.level}%"
+            self.vol_slider.setToolTip(tip)
             return
         for w in (self.vol_slider, self.mute_btn, self.vol_label):
             w.setEnabled(usable)
@@ -1550,12 +1560,25 @@ class MainWindow(QMainWindow):
             self.osd.show_volume(percent, muted)
 
     def _configure_soundbar(self) -> None:
-        """Csak „Közvetlenül a soundbarra” módban, ha a Beállításokban nincs kikapcsolva."""
+        """„Közvetlenül a soundbarra” módban a csúszka a soundbart állítja (ha nincs kikapcsolva).
+        Linux hangrendszernél, ha az a soundbarra szól, csak a visszajelzés él: ott más programok is
+        szólnak, ezért a csúszka a Vinyl saját hangereje marad."""
         st = self.settings
-        on = (st.value("audio/backend") == "alsa" and not self._output_fallback
-              and st.value("audio/soundbar_volume", True, type=bool))
-        self.soundbar.configure(st.value("audio/direct_name", "") if on else "",
-                                st.value("volume/soundbar_max", 50, type=int))
+        backend = "auto" if self._output_fallback else st.value("audio/backend", "auto")
+        if backend == "alsa":
+            name = st.value("audio/direct_name", "")
+        else:
+            device = "auto" if self._output_fallback else st.value("audio/device", "auto") or "auto"
+            name = pipewire_hdmi_name(self.player.audio_devices(), device.partition("/")[2])
+        self.sink_watcher.set_active(backend != "alsa")
+        self.soundbar.configure(name or "", st.value("volume/soundbar_max", 50, type=int),
+                                self._slider_controls_bar())
+
+    def _slider_controls_bar(self) -> bool:
+        st = self.settings
+        return bool(st.value("audio/backend", "auto") == "alsa" and not self._output_fallback
+                    and st.value("audio/direct_name", "")
+                    and st.value("audio/soundbar_volume", True, type=bool))
 
     def _apply_volume_settings(self) -> None:
         """Rendszerhangerő-követés, hangerő-kiegyenlítés, hangerőkorlát, biztonsági szünet."""
@@ -1577,6 +1600,8 @@ class MainWindow(QMainWindow):
         self._resolve_direct_device()
         self._apply_volume_settings()
         self._output_fallback = False
+        if not self._slider_controls_bar():
+            self._configure_soundbar()  # a program előbb vegye vissza a hangerőt, mint hogy megszólal
         self.player.set_audio_output(*audio_output_args(self.settings))
         self._configure_soundbar()
         self._update_audio_status()
@@ -1787,6 +1812,7 @@ class MainWindow(QMainWindow):
         if self.analyzer:
             self.analyzer.shutdown()
         if self.player:
+            self.sink_watcher.set_active(False)
             self.soundbar.shutdown(wait=True)
             self.osd.shutdown()
             self.player.shutdown()

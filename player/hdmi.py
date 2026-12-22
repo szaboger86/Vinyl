@@ -4,8 +4,13 @@ A Linux a HDMI-n kapott ELD-adatokat (a készülék „névjegyét”) a /proc/a
 fájlokban teszi közzé. Ebből tudjuk, hogy például a soundbar fogad-e AC3-at vagy DTS-t.
 """
 
+import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
+
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
 # ELD kódolásnév → mpv passthrough-kodeknév (a hosszabb név előbb: az „E-AC-3”-ban az „AC-3” is benne van)
 _ELD_CODECS = {"E-AC-3": "eac3", "AC-3": "ac3", "MLP": "truehd", "DTS-HD": "dts-hd", "DTS": "dts"}
@@ -52,3 +57,64 @@ def alsa_device_for(name: str, devices: list[dict]) -> str | None:
                 f", {name}/" in (dev.get("description") or ""):
             return dev["name"]
     return None
+
+
+def pipewire_hdmi_name(devices: list[dict], node: str = "") -> str | None:
+    """Melyik HDMI-készülékre szól a PipeWire (vagy PulseAudio): az ELD szerinti név, különben None.
+
+    devices: az mpv eszközlistája. node: a kimenet neve; üresen az alapértelmezett. A kimenet felirata átnevezhető, ezért nem azt
+    nézzük, hanem az ALSA-eszközét („hw:Generic,8”): az mpv listájában ennek a leírásában
+    („HD-Audio Generic, Citation MB/…”) a készülék saját neve áll."""
+    pactl = shutil.which("pactl")
+    if not pactl:
+        return None
+
+    def run(*args: str) -> str:
+        return subprocess.run([pactl, *args], capture_output=True, text=True, errors="replace",
+                              timeout=2, check=False).stdout
+    try:
+        node = node or run("get-default-sink").strip()
+        sinks = json.loads(run("--format=json", "list", "sinks"))
+        path = next((s["properties"].get("api.alsa.path", "") for s in sinks if s["name"] == node), "")
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return None
+    m = re.fullmatch(r"hw:([^,/]+),(\d+)", path)
+    if not m:
+        return None
+    hw = f"alsa/plughw:CARD={m[1]},DEV={m[2]}"
+    desc = next((d.get("description") or "" for d in devices if d.get("name") == hw), "")
+    return next((s["name"] for s in hdmi_sinks() if f", {s['name']}/" in desc), None)
+
+
+class SinkWatcher(QObject):
+    """Jelez, ha a rendszerben másik hangkimenet lett az alapértelmezett, vagy HDMI-t dugtak be / ki."""
+
+    changed = Signal()
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._proc: QProcess | None = None
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(400)
+        self._timer.timeout.connect(self.changed)
+
+    def set_active(self, on: bool) -> None:
+        if on and self._proc is None and shutil.which("pactl"):
+            env = QProcessEnvironment.systemEnvironment()
+            env.insert("LC_ALL", "C")  # az események szövege ne legyen lefordítva
+            self._proc = QProcess(self)
+            self._proc.setProcessEnvironment(env)
+            self._proc.readyReadStandardOutput.connect(self._read)
+            self._proc.start("pactl", ["subscribe"])
+        elif not on and self._proc is not None:
+            proc, self._proc = self._proc, None
+            self._timer.stop()
+            proc.readyReadStandardOutput.disconnect(self._read)
+            proc.kill()
+            proc.waitForFinished(500)
+            proc.deleteLater()
+
+    def _read(self) -> None:
+        if self._proc and re.search(rb"on (server|card)\b", bytes(self._proc.readAllStandardOutput())):
+            self._timer.start()

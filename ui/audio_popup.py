@@ -29,7 +29,11 @@ TEXTS = {
     "direct_title": "Közvetlenül a {name} felé",
     "direct_text": "A hang megkerüli a hangrendszert, és egyenesen a HDMI-re megy ({name}); "
                    "a dekódolást a soundbar végzi. Változatlanul átmegy: {codecs}",
-    # a fenti mondat folytatása: ha a készülék fogad AC3-at / ha nem
+    "direct_text_slider": "A hang megkerüli a hangrendszert, és egyenesen a HDMI-re megy ({name}). "
+                          "Az 5.1-es hang (DTS, AC3) Dolby Digitalként szól.",
+    "direct_text_pcm": "A hang megkerüli a hangrendszert, és egyenesen a HDMI-re megy ({name}). "
+                       "Az 5.1-es hang (DTS, AC3) kibontva, tömörítetlenül szól.",
+    # a „direct_text” folytatása: ha a készülék fogad AC3-at / ha nem
     "direct_text_ac3": "; a többi többcsatornás hang (pl. DTS) Dolby Digitalként.",
     "direct_text_no_ac3": ".",
     "direct_text_volume": " A hangerőt a soundbaron állítsd.",
@@ -144,6 +148,10 @@ class AudioOutputPopup(QFrame):
             text = TEXTS["direct_text"].format(name=name, codecs=passed or TEXTS["direct_no_codecs"])
             text += TEXTS["direct_text_ac3" if "ac3" in self._sink["codecs"] else "direct_text_no_ac3"]
             text += TEXTS["direct_text_volume"]
+            if settings.value("audio/soundbar_volume", True, type=bool) and "ac3" in self._sink["codecs"]:
+                text = TEXTS["direct_text_slider"].format(name=name)
+            if self._sink["pcm_channels"] >= 6 and settings.value("audio/multichannel_pcm", False, type=bool):
+                text = TEXTS["direct_text_pcm"].format(name=name)
             head = TEXTS["direct_title"].format(name=name)
         else:
             head, text = TEXTS["direct_missing_title"], TEXTS["direct_missing_text"]
