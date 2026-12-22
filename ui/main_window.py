@@ -5,6 +5,7 @@ import logging
 import os
 import random
 import zlib
+from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import QBuffer, QByteArray, QFile, QIODevice, QPoint, QSize, Qt, QTimer
@@ -55,7 +56,7 @@ from app_paths import CACHE_DIR, app_settings
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
-from library.radio import Station, demo_stations
+from library.radio import Station, builtin_stations
 from library.scanner import rescan_files
 from library.storage import StorageRegistry
 from library.tags import is_writable
@@ -296,14 +297,16 @@ class MainWindow(QMainWindow):
 
         self._build_top_bar()
 
-        # az online rádió nézete (egyelőre próbaállomásokkal, hang nélkül)
-        self.radio_playing: Station | None = None  # a lejátszósávon mutatott próbaállomás
-        self.radio_panel = RadioPanel(demo_stations(), saved_layout(self.settings))
+        # az online rádió nézete
+        self.radio_playing: Station | None = None  # a lejátszósávon lévő állomás (leállítva is)
+        self.radio_on = False  # szól, vagy szólnia kellene (csatlakozik)
+        self.radio_panel = RadioPanel(builtin_stations(), saved_layout(self.settings))
         self.radio_side = RadioSide()
         self.radio_tree = RadioTree(self.radio_panel)
         self.radio_tree.category_changed.connect(self.radio_panel.set_category)
         self.radio_panel.selected.connect(self.radio_side.show_station)
         self.radio_panel.activated.connect(self._radio_activated)
+        self.radio_panel.toggled.connect(self._radio_toggled)
         self.radio_panel.favorites_changed.connect(self._radio_favorites_changed)
         self.radio_panel.layout_changed.connect(lambda v: self.settings.setValue("radio/layout", v))
         self.radio_side.station_activated.connect(self._radio_activated)
@@ -369,6 +372,9 @@ class MainWindow(QMainWindow):
             p.playing_changed.connect(self._on_playing_changed)
             p.track_ended.connect(self._on_track_ended)
             p.failed.connect(self._on_play_failed)
+            p.stream_state.connect(self._radio_state)
+            p.stream_title.connect(self._set_radio_title)
+            p.stream_failed.connect(self._radio_failed)
             p.bitstream_failed.connect(lambda msg: self.statusBar().showMessage(msg, 15000))
             p.output_status.connect(self._output_status)
             p.output_failed.connect(self._audio_output_failed)
@@ -998,7 +1004,8 @@ class MainWindow(QMainWindow):
                     t.update(title=row["title"], album=row["album"],
                              artist=row["artist"] or row["group_artist"])
         self._refresh_playlist()
-        if 0 <= self.queue_index < len(self.queue) and self.queue[self.queue_index]["path"] in changed:
+        if (self.radio_playing is None and 0 <= self.queue_index < len(self.queue)
+                and self.queue[self.queue_index]["path"] in changed):
             t = self.queue[self.queue_index]
             self.np_title.setText(t["title"])
             self.np_artist.setText(f"{t['artist']} — {t['album']}")
@@ -1052,7 +1059,7 @@ class MainWindow(QMainWindow):
         if reload:
             self.reload_library()
 
-    # ---------- online rádió (csak a felület: nincs mögötte lejátszás) ----------
+    # ---------- online rádió ----------
     def _radio_footer(self) -> None:
         stations = self.radio_panel.stations
         self.sidebar_footer.setText(
@@ -1062,41 +1069,82 @@ class MainWindow(QMainWindow):
         self.radio_tree.refresh_counts()
         self._radio_footer()
 
-    def _radio_activated(self, st: Station) -> None:
-        """Próbaállomás „indítása”: a lejátszósáv élő adásként mutatja. A szóló zenét nem zavarja."""
-        if self.player and not self.player.is_idle:
-            self.statusBar().showMessage(
-                "Próbaállomás: még nem szól. A rádiós lejátszósáv akkor látszik, ha nincs betöltve zene.", 6000)
-            return
+    def _radio_toggled(self, st: Station) -> None:
         if st is self.radio_playing:
-            self._end_radio()
+            self.toggle_play()
+        else:
+            self._radio_activated(st)
+
+    def _radio_activated(self, st: Station) -> None:
+        """Állomás indítása; a szóló zenét leváltja, a lejátszási lista megmarad."""
+        if not self.player or (st is self.radio_playing and self.radio_on):
             return
-        if self.radio_playing is None:
-            self._np_before_radio = (self.np_title.text(), self.np_artist.text(), self.np_cover.pixmap())
-        self.radio_playing = st
-        self.radio_panel.set_active(st)
+        if self._soundbar_off_warning(lambda: self._radio_activated(st)):
+            return
+        if self.radio_playing not in (None, st):
+            self._set_radio_title("")
+        self.radio_playing, self.radio_on = st, True
         self.radio_side.show_station(st)
         self.radio_side.add_history(st)
         self.np_title.setText(st.name)
-        self.np_artist.setText(st.now or st.program or st.genre)
         self.np_cover.setPixmap(station_pixmap(st.name, 46))
-        self.play_btn.setText("⏸")
-        self._show_live_bar(True)
+        self._set_radio_title("")
+        self._radio_state("connecting")
+        self._refresh_track_links()
+        # mint a zenénél: ha a soundbar hangereje elérhető, előbb biztonságos szintre áll
+        self.soundbar.prepare(lambda: self._start_stream(st))
 
-    def _end_radio(self) -> None:
+    def _start_stream(self, st: Station) -> None:
+        if st is self.radio_playing and self.radio_on:  # közben leállíthatták vagy mást indíthattak
+            self.player.play_stream(st.url)
+
+    def _set_radio_title(self, title: str) -> None:
+        st = self.radio_playing
+        if st is None:
+            return
+        st.now = title
+        self.np_artist.setText(title or st.genre)
+        self.radio_side.station_changed(st)
+        self.radio_panel.cards.viewport().update()
+        if self.tray:
+            self.tray.setToolTip(f"Vinyl\n{st.name}" + (f"\n{title}" if title else ""))
+
+    def _radio_state(self, state: str) -> None:
+        """connecting | playing | reconnecting (a lejátszótól), stopped"""
         if self.radio_playing is None:
             return
-        self.radio_playing = None
+        self.live_label.setText({"playing": "●  ÉLŐ ADÁS", "connecting": "KAPCSOLÓDÁS…",
+                                 "reconnecting": "ÚJRACSATLAKOZÁS…", "stopped": "LEÁLLÍTVA"}[state])
+        self._show_live_bar(True)
+        self.radio_panel.set_active(self.radio_playing, self.radio_on)
+        self._update_play_button()
+
+    def _stop_radio(self) -> None:
+        """Élő adásnál a szünet leállítás: a kapcsolat bontva, a ▶ az élő adásnál folytatja."""
+        self.radio_on = False
+        self.player.stop()
+        self._set_radio_title("")
+        self._radio_state("stopped")
+
+    def _radio_failed(self, message: str) -> None:
+        if self.radio_playing is None:
+            return
+        self.statusBar().showMessage(f"{self.radio_playing.name}: {message}", 15000)
+        self.radio_on = False
+        self._set_radio_title("")
+        self._radio_state("stopped")
+
+    def _end_radio(self) -> None:
+        """Zene indul a rádió helyett: a lejátszósáv visszaáll."""
+        if self.radio_playing is None:
+            return
+        self._set_radio_title("")
+        self.radio_playing, self.radio_on = None, False
         self.radio_panel.set_active(None)
-        title, artist, cover = self._np_before_radio
-        self.np_title.setText(title)
-        self.np_artist.setText(artist)
-        self.np_cover.setPixmap(cover)
-        self.play_btn.setText("▶")
         self._show_live_bar(False)
 
     def _show_live_bar(self, live: bool) -> None:
-        """Élő adásnál nincs mit tekerni: a haladássáv helyén az „élő adás” felirat."""
+        """Élő adásnál nincs mit tekerni: a haladássáv helyén az adás állapota."""
         for w in (self.time_left, self.seek_slider, self.time_right):
             w.setVisible(not live)
         self.live_label.setVisible(live)
@@ -1106,7 +1154,7 @@ class MainWindow(QMainWindow):
         if self.radio_playing is None:
             return False
         st = self.radio_panel.neighbour(step)
-        if st and st is not self.radio_playing:
+        if st:
             self._radio_activated(st)
         return True
 
@@ -1514,7 +1562,8 @@ class MainWindow(QMainWindow):
     def _refresh_track_links(self) -> None:
         """A számlistában a most szóló fájl sorának aktív hangsávja világít."""
         row, tid = None, None
-        if self.player and not self.player.is_idle and 0 <= self.queue_index < len(self.queue):
+        if (self.player and self.radio_playing is None and not self.player.is_idle
+                and 0 <= self.queue_index < len(self.queue)):
             path = self.queue[self.queue_index]["path"]
             for i in range(self.track_list.count()):
                 data = self.track_list.item(i).data(Qt.UserRole)
@@ -1531,7 +1580,7 @@ class MainWindow(QMainWindow):
         data = item.data(Qt.UserRole) if item else None
         if not data or not self.player:
             return
-        playing = (not self.player.is_idle and 0 <= self.queue_index < len(self.queue)
+        playing = (self.radio_playing is None and not self.player.is_idle and 0 <= self.queue_index < len(self.queue)
                    and self.queue[self.queue_index]["path"] == data["path"])
         menu = QMenu(self)
         live = self.player.audio_tracks() if playing else []
@@ -1778,6 +1827,8 @@ class MainWindow(QMainWindow):
         box.addButton("Mégse", QMessageBox.RejectRole)
         box.setDefaultButton(retry)
         box.exec()
+        if self.radio_playing is not None and box.clickedButton() not in (retry, fallback):
+            self._stop_radio()
         if box.clickedButton() is retry:
             self.player.retry_failed_output()
         elif box.clickedButton() is fallback:
@@ -2476,7 +2527,7 @@ class MainWindow(QMainWindow):
             order[0], order[k] = order[k], order[0]
         self.order = order
 
-    def _soundbar_off_warning(self, i: int, rebuild: bool) -> bool:
+    def _soundbar_off_warning(self, start: Callable[[], None]) -> bool:
         """Indítás után az első lejátszás előtt egyszer rákérdez, be van-e kapcsolva a soundbar –
         csak „közvetlenül a soundbarra” (ALSA) módban; a Linux hangrendszerén át nem.
         Kikapcsolható: Beállítások → Audió („audio/soundbar_ask”).
@@ -2501,18 +2552,18 @@ class MainWindow(QMainWindow):
             return True  # nem indul; a következő lejátszásnál újra kérdez
         self._soundbar_confirmed = True
         self._soundbar_waiting = True
-        QTimer.singleShot(3000, lambda: self._start_after_soundbar(i, rebuild))
+        QTimer.singleShot(3000, lambda: self._start_after_soundbar(start))
         return True
 
-    def _start_after_soundbar(self, i: int, rebuild: bool) -> None:
+    def _start_after_soundbar(self, start: Callable[[], None]) -> None:
         self._soundbar_waiting = False
         self._apply_audio_output()  # a HDMI-eszköz sorszáma bekapcsoláskor elcsúszhat
-        self._play_index(i, rebuild)
+        start()
 
     def _play_index(self, i: int, rebuild: bool = True) -> None:
         if not self.player or not (0 <= i < len(self.queue)):
             return
-        if self._soundbar_off_warning(i, rebuild):
+        if self._soundbar_off_warning(lambda: self._play_index(i, rebuild)):
             return
         if rebuild:  # kézi választásnál (dupla kattintás stb.) innen számoljuk a sorrendet
             self._rebuild_order(i)
@@ -2537,7 +2588,12 @@ class MainWindow(QMainWindow):
 
     def toggle_play(self) -> None:
         if self.radio_playing is not None:
-            self._end_radio()
+            if not self.radio_on:
+                self._radio_activated(self.radio_playing)
+            elif self.player.is_paused:  # biztonsági szünet (nyers bitstream) után folytatás
+                self.player.toggle_pause()
+            else:
+                self._stop_radio()
             return
         if not self.player:
             return
@@ -2658,14 +2714,23 @@ class MainWindow(QMainWindow):
     def _viz_dock_toggled(self, on: bool) -> None:
         self._dock_viz() if on else self._close_viz_dock()
 
-    def _on_playing_changed(self, playing: bool) -> None:
+    def _update_play_button(self) -> None:
+        # rádiónál csatlakozás közben is ⏸: ilyenkor is le lehet állítani
+        playing = self.player.is_playing if self.radio_playing is None \
+            else self.radio_on and not self.player.is_paused
         self.play_btn.setText("⏸" if playing else "▶")
-        if playing:
+
+    def _on_playing_changed(self, playing: bool) -> None:
+        self._update_play_button()
+        if playing and not self.player.is_live:
             self.visualizer.start()
 
     def _on_play_failed(self, message: str, bad_file: bool) -> None:
         """Nem szólalt meg a szám. Hibás fájlnál (ha be van kapcsolva) rövid várakozás után a
         következő jön; ha a kimenettel van baj, nem, mert az sem szólalna meg."""
+        if self.radio_playing is not None:  # itt csak kimeneti hiba lehet; az adás hibája: _radio_failed
+            self._radio_failed(message)
+            return
         name = ""
         if 0 <= self.queue_index < len(self.queue):
             name = self.queue[self.queue_index]["title"]
@@ -2683,10 +2748,13 @@ class MainWindow(QMainWindow):
 
     def _skip_failed(self, index: int) -> None:
         # ha közben a felhasználó mást indított, nem szólunk bele
-        if self.player and self.player.is_idle and self.queue_index == index:
+        if (self.player and self.player.is_idle and self.queue_index == index
+                and self.radio_playing is None):
             self._on_track_ended()
 
     def _on_track_ended(self) -> None:
+        if self.radio_playing is not None:
+            return  # a szám vége az átváltás közben ért ide
         self._auto_next = True
         try:
             if not self._step(+1):

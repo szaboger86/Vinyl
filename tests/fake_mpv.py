@@ -27,7 +27,8 @@ class _Event:
 class FakeMPV:
     # fájlnév → (kodek, csatornák); ami nincs benne, az hibás fájl
     files = {"stereo.flac": ("flac", 2), "masik.mp3": ("mp3", 2), "film.ac3": ("ac3", 6),
-             "koncert.dts": ("dts", 6), "atmos.thd": ("truehd", 8)}
+             "koncert.dts": ("dts", 6), "atmos.thd": ("truehd", 8),
+             "http://adas": ("mp3", 2), "http://masik": ("mp3", 2)}
 
     def __init__(self, **_options) -> None:
         self.__dict__.update(
@@ -39,7 +40,7 @@ class FakeMPV:
             opened=[],         # minden megnyitott kimenet: (ao, eszköz, hangerő, af)
             vol_gain=None,     # a futó lánc @vol szűrőjének értéke
             mpv_version="utánzat", ffmpeg_version="utánzat", idle_active=True, pause=False,
-            path=None, file_format=None, time_pos=None, duration=None, track_list=[], aid=1,
+            path=None, file_format=None, time_pos=None, duration=None, metadata=None, track_list=[], aid=1,
             current_ao=None, ao="", audio_device="auto", audio_spdif="", audio_channels="auto-safe",
             audio_out_params=None, audio_params=None, audio_codec_name=None, af="", volume=100,
             mute=False, replaygain="no", audio_device_list=DEVICES)

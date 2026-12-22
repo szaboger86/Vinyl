@@ -1,7 +1,4 @@
-"""Online Rádió: állomások listában vagy kártyákon, a bal oldali csoportok és a jobb oldali infó.
-
-Egyelőre csak a felület: próbaállomásokkal dolgozik (library/radio.py), hang nincs mögötte.
-"""
+"""Online Rádió: állomások listában vagy kártyákon, a bal oldali csoportok és a jobb oldali infó."""
 
 import zlib
 from html import escape
@@ -220,7 +217,7 @@ class _CardDelegate(QStyledItemDelegate):
         font.setBold(False)
         p.setFont(font)
         # a „most szól” szöveget csak a hallgatott állomás adja: a többinél a műfaj látszik
-        line = (st.now or st.program or st.genre) if active else st.genre
+        line = (st.now or st.genre) if active else st.genre
         p.setPen(QColor(style.TEXT0 if active else style.TEXT1))
         p.drawText(QRect(x, y + 47, w, 18), Qt.AlignVCenter,
                    p.fontMetrics().elidedText(line, Qt.ElideRight, w))
@@ -232,7 +229,7 @@ class _CardDelegate(QStyledItemDelegate):
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(style.BG0 if active else style.TEXT0))
         cx, cy = play.center().x() + 1, play.center().y() + 1
-        if active:
+        if active and self.panel.running:
             p.drawRect(cx - 5, cy - 6, 4, 12)
             p.drawRect(cx + 1, cy - 6, 4, 12)
         else:
@@ -298,7 +295,8 @@ class RadioPanel(QWidget):
     """A középső rész rádiónézete. A két elrendezés ugyanazt a szűrt állomáslistát mutatja."""
 
     selected = Signal(object)       # Station: erről szól a jobb oldali infó
-    activated = Signal(object)      # Station: ezt „indítsa el” a főablak
+    activated = Signal(object)      # Station: ezt indítsa el a főablak
+    toggled = Signal(object)        # Station: a kártya ▶/⏸ gombja
     layout_changed = Signal(str)
     favorites_changed = Signal()
 
@@ -306,6 +304,7 @@ class RadioPanel(QWidget):
         super().__init__(parent)
         self.stations = stations
         self.active: Station | None = None
+        self.running = False        # az aktív állomás szól (vagy csatlakozik), nincs leállítva
         self.category = "all"
         self.chip = "all"
         self.query = ""
@@ -383,7 +382,7 @@ class RadioPanel(QWidget):
 
         self.cards = _CardGrid()
         self.cards.setItemDelegate(_CardDelegate(self))
-        self.cards.play_clicked.connect(self.activated.emit)
+        self.cards.play_clicked.connect(self.toggled.emit)
         self.cards.star_clicked.connect(self.toggle_favorite)
         self.cards.viewport().installEventFilter(self)
         self.cards.currentItemChanged.connect(
@@ -473,7 +472,7 @@ class RadioPanel(QWidget):
             view.blockSignals(False)
         shown, total = len(self._shown), len(self.stations)
         count = f"{total}" if shown == total else f"{shown} / {total}"
-        self.sub.setText(f"{count} állomás  ·  próbaadatok, hang nélkül")
+        self.sub.setText(f"{count} állomás")
         self._show_page()
 
     def current(self) -> Station | None:
@@ -490,8 +489,8 @@ class RadioPanel(QWidget):
         self.refresh()
         self.favorites_changed.emit()
 
-    def set_active(self, st: Station | None) -> None:
-        self.active = st
+    def set_active(self, st: Station | None, running: bool = False) -> None:
+        self.active, self.running = st, running
         self.table.viewport().update()
         self.cards.viewport().update()
 
@@ -603,11 +602,16 @@ class RadioSide(QWidget):
             return
         self.logo.setPixmap(station_pixmap(st.name, 52))
         self.name.setText(st.name)
-        rows = (("Műsor", st.program), ("Most szól", st.now), ("Műfaj", st.genre),
-                ("Minőség", st.quality), ("Stream", "próbaállomás, nincs címe"))
+        rows = (("Most szól", st.now), ("Műfaj", st.genre), ("Minőség", st.quality), ("Stream", st.url))
         self.details.setText("".join(
             f'<p style="margin:0 0 7px 0"><span style="color:{style.TEXT2}; font-size:11px">{label}</span>'
-            f"<br>{escape(value)}</p>" for label, value in rows if value))
+            # nulla széles törési pontok: a hosszú cím szóköz nélkül is tördelhető legyen
+            f"<br>{escape(value).replace('/', '/&#8203;')}</p>" for label, value in rows if value))
+
+    def station_changed(self, st: Station) -> None:
+        """Az állomás adata („most szól”) megváltozott: frissít, ha épp ez látszik."""
+        if st is self._station:
+            self.show_station(st)
 
     def add_history(self, st: Station) -> None:
         for i in range(self.history.count()):

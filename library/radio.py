@@ -1,12 +1,9 @@
-"""Rádióállomások. Egyelőre csak próbaadatok a felület kialakításához: egyik sem szól.
-
-A nevek ismerős állomások, de a bitráta, a műsor és a „most szól” kitalált mintaszöveg.
-"""
+"""Rádióállomások: a beépített lista, és az adás által küldött „most szól” szöveg tisztítása."""
 
 from dataclasses import dataclass
 
 
-@dataclass
+@dataclass(eq=False)
 class Station:
     name: str
     genre: str
@@ -14,11 +11,11 @@ class Station:
     country: str          # „HU” vagy más országkód
     codec: str
     bitrate: int          # kbit/s
-    program: str = ""
-    now: str = ""         # „előadó – cím”, ahogy az adás küldi (nem minden állomás küld ilyet)
+    url: str
     talk: bool = False    # hírek, beszélgetés
     favorite: bool = False
     own: bool = False     # a felhasználó által felvett stream
+    now: str = ""         # „előadó – cím”; csak hallgatás közben ismert
 
     @property
     def quality(self) -> str:
@@ -29,27 +26,55 @@ class Station:
         return self.codec == "FLAC" or self.bitrate >= 256
 
 
-GROUPS = ("Pop", "Rock", "Jazz", "Klasszikus", "Elektronikus", "Chillout", "Népzene", "Hírek")
+GROUPS = ("Pop", "Rock", "Jazz", "Klasszikus", "Elektronikus", "Chillout", "Népzene", "Vegyes", "Hírek")
 
 
-def demo_stations() -> list[Station]:
+def builtin_stations() -> list[Station]:
+    """A címeket, a kodeket és a bitrátát valódi csatlakozással ellenőriztük (2026. december)."""
     return [
-        Station("Kossuth Rádió", "hírek / beszélgetős", "Hírek", "HU", "AAC", 128,
-                "Déli Krónika", "", talk=True, favorite=True),
+        Station("Kossuth Rádió", "hírek / beszélgetős", "Hírek", "HU", "MP3", 192,
+                "https://icast.connectmedia.hu/4736/mr1.mp3", talk=True),
         Station("Petőfi Rádió", "pop", "Pop", "HU", "MP3", 192,
-                "Kívánságműsor", "Halott Pénz – Amikor feladnád", favorite=True),
-        Station("Bartók Rádió", "klasszikus", "Klasszikus", "HU", "FLAC", 900,
-                "Hangversenyek közvetítése", "Mozart – g-moll szimfónia", favorite=True),
-        Station("Dankó Rádió", "népzene / nóta", "Népzene", "HU", "MP3", 128, "Nótacsokor"),
-        Station("Rádió 1", "dance / pop", "Elektronikus", "HU", "MP3", 192, "Reggeli show"),
-        Station("Retro Rádió", "retro / pop", "Pop", "HU", "MP3", 192, "", "ABBA – Dancing Queen"),
-        Station("Jazzy Rádió", "jazz", "Jazz", "HU", "AAC", 192,
-                "Jazz délután", "Miles Davis – So What", favorite=True),
+                "https://mr-stream.connectmedia.hu/4738/mr2.mp3"),
+        Station("Bartók Rádió", "klasszikus", "Klasszikus", "HU", "MP3", 320,
+                "https://mr-stream.connectmedia.hu/4742/mr3hq.mp3"),
+        Station("Dankó Rádió", "népzene / nóta", "Népzene", "HU", "AAC", 96,
+                "https://mr-stream.connectmedia.hu/4747/mr7.aac"),
+        Station("Rádió 1", "dance / pop", "Pop", "HU", "MP3", 128,
+                "https://icast.connectmedia.hu/5201/live.mp3"),
+        Station("Retro Rádió", "retro / pop", "Pop", "HU", "MP3", 128,
+                "https://icast.connectmedia.hu/5001/live.mp3"),
+        Station("Rock FM 103.9", "rock", "Rock", "HU", "MP3", 320,
+                "https://icast.connectmedia.hu/5301/live.mp3"),
+        Station("Jazzy Rádió", "jazz", "Jazz", "HU", "MP3", 128,
+                "https://radio.musorok.org/listen/jazzy/jazzy.mp3"),
         Station("Klasszik Rádió 92.1", "klasszikus", "Klasszikus", "HU", "MP3", 192,
-                "", "Liszt Ferenc – II. magyar rapszódia"),
-        Station("Rock FM", "rock", "Rock", "HU", "MP3", 320, "", "Deep Purple – Highway Star"),
-        Station("BBC Radio 3", "klasszikus", "Klasszikus", "GB", "AAC", 320, "Afternoon Concert"),
+                "https://www.klasszikradio.hu/klasszik.mp3"),
+        Station("Tilos Rádió", "közösségi rádió", "Vegyes", "HU", "MP3", 256,
+                "https://stream.tilos.hu/tilos"),
+        Station("Klubrádió", "közélet / beszélgetős", "Hírek", "HU", "MP3", 192,
+                "https://a7.asurahosting.com:8160/radio.mp3", talk=True),
+        Station("InfoRádió", "hírek", "Hírek", "HU", "MP3", 96,
+                "https://stream.infostart.hu/stream", talk=True),
+        Station("Radio Swiss Jazz", "jazz", "Jazz", "CH", "MP3", 128,
+                "http://stream.srg-ssr.ch/m/rsj/mp3_128"),
         Station("SomaFM: Groove Salad", "ambient / chillout", "Chillout", "US", "MP3", 256,
-                "", "Zero 7 – In the Waiting Line"),
-        Station("Saját próba stream", "vegyes", "", "", "OGG", 160, own=True),
+                "https://ice2.somafm.com/groovesalad-256-mp3"),
+        Station("Radio Paradise", "vegyes / rock", "Vegyes", "US", "FLAC", 900,
+                "https://stream.radioparadise.com/flac"),
     ]
+
+
+def clean_title(raw: str | bytes | None) -> str:
+    """Az adás `icy-title` mezőjéből „előadó – cím”, vagy üres, ha nem számcím van benne.
+
+    Több állomás csak a saját nevét vagy szlogenjét küldi (pl. a közmédia), más a szolgáltatója
+    reklámját: számcímnek azt tekintjük, amiben van „előadó - cím” elválasztás."""
+    if isinstance(raw, bytes):  # nem UTF-8: a régebbi magyar kiszolgálók Latin-2-t küldenek
+        raw = raw.decode("iso8859_2", "replace")
+    text = " ".join((raw or "").split())
+    artist, dash, title = text.partition(" - ")
+    if (not dash or not artist.strip() or not title.strip() or "azuracast" in text.lower()
+            or title.strip().lower().startswith(("www.", "http"))):
+        return ""
+    return f"{artist.strip()} – {title.strip()}"

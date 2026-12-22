@@ -3,6 +3,7 @@
 from unittest import mock
 
 from app_paths import app_settings
+from player import engine
 from tests.base import AudioTestCase, spin, wait_until
 from tests.fake_mpv import HDMI
 from ui import main_window
@@ -98,24 +99,64 @@ class MainWindowTest(AudioTestCase):
         w, _m = self.open_radio()
         panel = w.radio_panel
         panel.set_category("genre:Klasszikus")
-        self.assertEqual(panel.table.topLevelItemCount(), 3)
-        self.assertEqual(panel.cards.count(), 3)
-        self.assertTrue(panel.sub.text().startswith("3 / 12 állomás"))
+        self.assertEqual(panel.table.topLevelItemCount(), 2)
+        self.assertEqual(panel.cards.count(), 2)
+        self.assertTrue(panel.sub.text().startswith("2 / 15 állomás"))
         w.search_edit.setText("bartók")
         w._apply_filter()
         self.assertEqual([st.name for st in panel._shown], ["Bartók Rádió"])
 
-    def test_preview_gives_way_to_music(self) -> None:
-        """Rádió: a próbaállomás nem indít hangot, és zene indításakor eltűnik a sávról"""
+    def radio_with_fake_urls(self):
         w, m = self.open_radio()
-        w._radio_activated(w.radio_panel.stations[0])
-        self.assertEqual(w.np_title.text(), "Kossuth Rádió")
-        self.assertTrue(w.seek_slider.isHidden())
-        w.next_track()
-        self.assertEqual(w.np_title.text(), "Petőfi Rádió")
-        self.assertEqual(m.loads, [])
-        w.play_tracks([track("stereo.flac")], 0)
+        for st in w.radio_panel.stations:
+            st.url = "http://masik"
+        w.radio_panel.stations[0].url = "http://adas"
+        return w, m
+
+    def test_radio_plays_stops_and_steps(self) -> None:
+        """Rádió: indítás, „most szól”, leállítás, folytatás, léptetés"""
+        w, m = self.radio_with_fake_urls()
+        kossuth, petofi = w.radio_panel.stations[:2]
+        w._radio_activated(kossuth)
+        self.assertEqual(w.live_label.text(), "KAPCSOLÓDÁS…")
         self.assertTrue(wait_until(lambda: m.current_ao))
+        self.assertIn("ÉLŐ ADÁS", w.live_label.text())
+        self.assertTrue(w.seek_slider.isHidden())
+        m.metadata = {"icy-title": "EDDA - Elhagyom a várost"}
+        self.assertEqual(w.np_artist.text(), "EDDA – Elhagyom a várost")
+        w.toggle_play()
+        self.assertTrue(m.idle_active)
+        self.assertEqual((w.play_btn.text(), kossuth.now), ("▶", ""))
+        w.toggle_play()
+        self.assertTrue(wait_until(lambda: m.current_ao))
+        self.assertEqual(w.play_btn.text(), "⏸")
+        w.next_track()
+        self.assertIs(w.radio_playing, petofi)
+        self.assertEqual([url for url, _start in m.loads], ["http://adas", "http://adas", "http://masik"])
+
+    def test_radio_and_music_replace_each_other(self) -> None:
+        """Rádió: a zene és az adás leváltja egymást, a lejátszási lista megmarad"""
+        w, m = self.radio_with_fake_urls()
+        w.play_tracks([track("stereo.flac"), track("masik.mp3")], 0)
+        self.assertTrue(wait_until(lambda: m.current_ao))
+        w._radio_activated(w.radio_panel.stations[0])
+        self.assertTrue(wait_until(lambda: m.path == "http://adas" and m.current_ao))
+        self.assertEqual((len(w.queue), w.queue_index), (2, 0))
+        w._play_index(1)
+        self.assertTrue(wait_until(lambda: m.path == "masik.mp3" and m.current_ao))
         self.assertIsNone(w.radio_playing)
+        self.assertFalse(w.player.is_live)
         self.assertFalse(w.seek_slider.isHidden())
-        self.assertEqual(w.np_title.text(), "stereo.flac")
+        self.assertEqual(w.np_title.text(), "masik.mp3")
+
+    def test_dead_station_does_not_start_the_queue(self) -> None:
+        """Rádió: elérhetetlen állomásnál megáll, és nem lép a lejátszási listára"""
+        w, m = self.radio_with_fake_urls()
+        w.queue, w.queue_index = [track("stereo.flac"), track("masik.mp3")], 0
+        w.radio_panel.stations[0].url = "http://halott"
+        with mock.patch.object(engine, "LIVE_DELAYS", (0.01,) * 8):
+            w._radio_activated(w.radio_panel.stations[0])
+            self.assertTrue(wait_until(lambda: not w.radio_on))
+            spin(60)
+        self.assertEqual({path for path, _start in m.loads}, {"http://halott"})
+        self.assertEqual(w.live_label.text(), "LEÁLLÍTVA")

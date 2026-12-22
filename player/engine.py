@@ -14,6 +14,7 @@ import time
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
 import app_log
+from library.radio import clean_title
 from player.hdmi import hw_paths
 
 LOG = logging.getLogger("vinyl.player")
@@ -42,6 +43,12 @@ SWITCH_RETRY_DELAY = 1000  # ms
 STATE_LOG_DELAY = 300  # ms: ennyi nyugalom után kerül a naplóba az új hangállapot (váltáskor több lépésben változik)
 SWITCH_WATCH = 2000  # ms: ennyi idő után kell megnyílnia az új kimenetnek, különben újrapróbáljuk
 
+# élő adás: megszakadás után ennyi mp múlva próbál újra csatlakozni, összesen kb. 2 percig
+LIVE_DELAYS = (1, 2, 5, 10, 20, 30, 30, 30)
+LIVE_FIRST_TRIES = 2     # ha még egyszer sem szólt, ennyi ismétlés után feladja (rossz cím)
+LIVE_STABLE = 20.0       # mp: ennyi zavartalan adás után a próbák száma elölről indul
+NETWORK_TIMEOUT = 15     # mp: ennyi néma csend után számít megszakadtnak a kapcsolat
+
 
 class Player(QObject):
     position_changed = Signal(float)   # mp
@@ -57,6 +64,10 @@ class Player(QObject):
     output_failed = Signal()           # az új kimenet a próbák után sem nyílt meg
     tracks_changed = Signal()          # a betöltött fájl hangsávjai (vagy a kiválasztott) változtak
     safety_pause = Signal(str)         # biztonsági szünet (bitstream módba váltás): üzenet
+    stream_state = Signal(str)         # élő adás: connecting | playing | reconnecting
+    stream_title = Signal(str)         # élő adás: „előadó – cím”, vagy üres, ha nem ismert
+    stream_failed = Signal(str)        # az élő adás nem érhető el, a próbálkozás véget ért: üzenet
+    _stream_lost = Signal(int)         # belső: megszakadt az adás (mpv szál → főszál), az indítás sorszáma
     _rg_loaded = Signal(float)         # belső: az új szám ReplayGain-erősítése (mpv szál → főszál)
 
     def __init__(self) -> None:
@@ -66,6 +77,15 @@ class Player(QObject):
         # ezeknek az mpv létrehozása előtt kell létezniük: az mpv szála azonnal hívja a figyelőket
         self._closed = False  # leállítás után minden lekérdezés biztonságos alapértéket ad
         self.volume = 100
+        self._live = False         # élő adás (internetes rádió) megy, vagy épp újracsatlakozik
+        self._live_gen = 0         # minden indításnál nő: a régi adás késve érkező hibája ne számítson
+        self._live_attempts = 0
+        self._live_loaded_at = 0.0  # mikor kapcsolódott utoljára (0: még egyszer sem)
+        self._live_title = ""
+        self._live_timer = QTimer(self)
+        self._live_timer.setSingleShot(True)
+        self._live_timer.timeout.connect(self._reconnect)
+        self._stream_lost.connect(self._on_stream_lost)
         self._out_args: tuple[str, str, str, bool, bool] | None = None  # a legutóbb beállított kimenet
         self._ac3 = False         # Dolby Digital (AC3) kódolás bekapcsolva
         self._multi_wanted = False  # a többcsatornás hang tömörítetlen PCM-ként menjen (csak ALSA)
@@ -77,7 +97,7 @@ class Player(QObject):
         locale.setlocale(locale.LC_NUMERIC, "C")
         self._mpv = mpv.MPV(
             vid="no", input_default_bindings=False, input_vo_keyboard=False,
-            osc=False, ytdl=False,
+            osc=False, ytdl=False, network_timeout=NETWORK_TIMEOUT,
             log_handler=self._mpv_log, loglevel=app_log.mpv_level(),
         )
         app_log.set_mpv_level_hook(self._set_mpv_loglevel)
@@ -132,6 +152,7 @@ class Player(QObject):
             LOG.info("mpv elindult")
         self._mpv.observe_property("time-pos", self._on_pos)
         self._mpv.observe_property("duration", self._on_duration)
+        self._mpv.observe_property("metadata", self._on_metadata)
         self._mpv.observe_property("pause", self._on_pause)
         self._mpv.observe_property("idle-active", self._on_pause)
         self._mpv.observe_property("current-ao", self._on_output)
@@ -142,12 +163,20 @@ class Player(QObject):
 
     # ---------- visszahívások (az mpv szálából) ----------
     def _on_pos(self, _name, value) -> None:
-        if value is not None:
+        if value is not None and not self._live:
             self.position_changed.emit(float(value))
 
     def _on_duration(self, _name, value) -> None:
-        if value is not None:
+        if value is not None and not self._live:  # élő adásnál ez csak a puffer hossza
             self.duration_changed.emit(float(value))
+
+    def _on_metadata(self, _name, value) -> None:
+        if self._closed or not self._live:
+            return
+        title = clean_title((value or {}).get("icy-title"))
+        if title != self._live_title:
+            self._live_title = title
+            self.stream_title.emit(title)
 
     def _on_pause(self, _name, _value) -> None:
         if not self._closed and not self._hold:  # a betöltés alatti átmeneti szünet nem számít
@@ -204,6 +233,9 @@ class Player(QObject):
         if self._closed:
             return
         self._file_loaded = True
+        if self._live:
+            self._live_loaded_at = time.monotonic()
+            self.stream_state.emit("playing")
         self._pick_preferred_track()
         self._raw_check()
         self._rg_loaded.emit(self._compute_rg())
@@ -229,6 +261,16 @@ class Player(QObject):
     def _on_end(self, event) -> None:
         info = event.as_dict()
         reason = info.get("reason", b"")
+        if self._live and (reason == b"eof" or (
+                reason == b"error" and b"audio output" not in (info.get("file_error") or b""))):
+            # az élő adásnak nincs vége: ha mégis véget ér, megszakadt a kapcsolat
+            LOG.warning("Megszakadt az adás: %s", info)
+            self._resume = None
+            if self._hold:
+                self._hold = False
+                self._mpv.pause = False
+            self._stream_lost.emit(self._live_gen)
+            return
         if reason == b"eof":
             LOG.info("A szám végigért")
             self.track_ended.emit()
@@ -269,8 +311,8 @@ class Player(QObject):
         return float(value) if value is not None else None
 
     def duration(self) -> float:
-        """A szám hossza másodpercben (0, ha még nem ismert)."""
-        if self._closed:
+        """A szám hossza másodpercben (0, ha még nem ismert, vagy élő adás szól)."""
+        if self._closed or self._live:
             return 0.0
         try:
             value = self._mpv.duration
@@ -282,9 +324,59 @@ class Player(QObject):
     def is_idle(self) -> bool:
         return self._closed or bool(self._mpv.idle_active)
 
+    @property
+    def is_live(self) -> bool:
+        """Élő adás szól, vagy épp (újra)csatlakozik."""
+        return self._live
+
+    @property
+    def is_paused(self) -> bool:
+        return not self._closed and not self._mpv.idle_active and bool(self._mpv.pause)
+
     def play(self, path: str) -> None:
         if self._closed:
             return
+        self._end_live()
+        self._load(path)
+
+    def play_stream(self, url: str) -> None:
+        """Élő adás indítása. Ha megszakad, magától újracsatlakozik (LIVE_DELAYS)."""
+        if self._closed:
+            return
+        self._end_live()
+        self._live, self._live_attempts, self._live_loaded_at = True, 0, 0.0
+        self.stream_state.emit("connecting")
+        self._load(url)
+
+    def _end_live(self) -> None:
+        self._live_gen += 1
+        self._live, self._live_title = False, ""
+        self._live_timer.stop()
+
+    def _on_stream_lost(self, gen: int) -> None:
+        if self._closed or not self._live or gen != self._live_gen or self._live_timer.isActive():
+            return
+        if self._live_loaded_at and time.monotonic() - self._live_loaded_at > LIVE_STABLE:
+            self._live_attempts = 0
+        limit = len(LIVE_DELAYS) if self._live_loaded_at else LIVE_FIRST_TRIES
+        if self._live_attempts >= limit:
+            text = "Az adás nem érhető el."
+            LOG.error("%s (%s)", text, self._path)
+            self._last_error = (text, self._path)
+            self._end_live()
+            self.stream_failed.emit(text)
+            return
+        delay = LIVE_DELAYS[self._live_attempts]
+        self._live_attempts += 1
+        LOG.info("Újracsatlakozás %s mp múlva (%d/%d)", delay, self._live_attempts, limit)
+        self.stream_state.emit("reconnecting")
+        self._live_timer.start(int(delay * 1000))
+
+    def _reconnect(self) -> None:
+        if not self._closed and self._live:
+            self._load(self._path)
+
+    def _load(self, path: str) -> None:
         LOG.info("Lejátszás: %s", path)
         self._path, self._last_error = path, ("", "")
         # új szám: a függőben lévő újrapróbálás érvénytelen. Az indítást ugyanúgy felügyeljük, mint a
@@ -304,6 +396,7 @@ class Player(QObject):
 
     def stop(self) -> None:
         if not self._closed:
+            self._end_live()
             self._resume = None
             self._mpv.stop()
 
@@ -798,6 +891,8 @@ class Player(QObject):
             return False
         if not path:
             return False
+        if self._live:  # élő adásban nincs hová visszatekerni
+            pos = 0.0
         LOG.info("Kimenetváltás: a szám újratöltése a(z) %.1f. másodpercnél", pos or 0.0)
         self._resume, self._resume_sent = (path, pos or 0.0), False
         self._retries_left = SWITCH_RETRIES.get(backend, SWITCH_RETRIES["default"])
@@ -1018,6 +1113,7 @@ class Player(QObject):
         LOG.info("A lejátszó leáll")
         self._stop_follow()
         self._watch_timer.stop()
+        self._live_timer.stop()
         self._state_timer.stop()
         self._closed = True  # innentől semmi sem nyúl az mpv-hez
         self._mpv.terminate()
