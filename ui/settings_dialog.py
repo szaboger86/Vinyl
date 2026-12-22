@@ -1,9 +1,9 @@
-"""A Beállítások ablak: Általános, Zenetár, Lejátszás, Audió, Naplózás és Megjelenés fül."""
+"""A Beállítások ablak: Általános, Zenetár, Lejátszás, Audió, Értesítések, Naplózás és Megjelenés fül."""
 
 import re
 
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QPainter
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -25,8 +25,11 @@ from PySide6.QtWidgets import (
 )
 
 import app_log
+from app_version import APP_NAME
 from player.hdmi import hdmi_sinks
-from ui import style
+from ui import notifier, style
+from ui.icons import app_icon
+from ui.notify_popup import POSITIONS, STYLES, paint as paint_notification
 from ui.toggle_switch import ToggleSwitch
 from ui.library_folders import ScanIndicator
 
@@ -157,18 +160,48 @@ def _page() -> tuple[QWidget, QVBoxLayout]:
     return page, lay
 
 
+class NotifyPreview(QWidget):
+    """Egy beépített értesítés kicsinyített képe, ugyanazzal a rajzolóval. Kattintásra kiválasztja."""
+
+    def __init__(self, key: str, button: QRadioButton) -> None:
+        super().__init__()
+        self._style, self._button = key, button
+        self._cover = app_icon().pixmap(256, 256)
+        self.setFixedHeight(130)
+        self.setMinimumWidth(130)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self._button.setChecked(True)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        st = STYLES[self._style]
+        scale = min(self.width() / st.width, self.height() / st.height, 1.0)
+        p = QPainter(self)
+        if not self.isEnabled():
+            p.setOpacity(0.4)
+        p.translate((self.width() - st.width * scale) / 2, (self.height() - st.height * scale) / 2)
+        p.scale(scale, scale)
+        paint_notification(p, {"style": self._style, "app": APP_NAME, "title": "A szám címe", "body": "Előadó — Album",
+                               "colors": notifier.popup_colors()}, self._cover)
+        p.end()
+
+
 class SettingsDialog(QDialog):
     """Az értékeket csak az OK menti el; a Mégse eldobja a módosításokat."""
 
     def __init__(self, settings, tray_available: bool, parent=None,
                  audio_devices: list[dict] | None = None, page: str | None = None,
                  folders_panel: QWidget | None = None, preview_cover=None,
-                 preview_theme=None) -> None:
+                 preview_theme=None, preview_notify=None) -> None:
         """folders_panel: a Zenetár oldal tartalma (a főablak adja, mert ő végzi a beolvasást).
 
         preview_cover(látszik, átlátszatlanság): az infópanel háttérborítójának azonnali
         előnézete – a kapcsoló és a csúszka nem az OK-ra, hanem rögtön hat; Mégse visszaállítja.
         preview_theme(téma): a téma-csúszka ugyanígy azonnal hat („dark” / „light”).
+
+        preview_notify(beépített-e, stílus, hely): próbaértesítést küld a mentés előtti választással.
 
         A gombsor mellett a zenetár beolvasásának állapota bármelyik oldalon látszik
         (scan_indicator – a főablak frissíti)."""
@@ -180,7 +213,7 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("Beállítások")
         self.setModal(True)
         self.setMinimumSize(620, 480)
-        self.resize(760, 680)
+        self.resize(860, 700)
 
         pages = QStackedWidget()
         names = []  # a bal oldali lista elemei, az oldalakkal egy sorrendben
@@ -194,11 +227,6 @@ class SettingsDialog(QDialog):
                                 "Az ablak bezárásakor a program nem lép ki, hanem a tálcán fut "
                                 "tovább, és a zene szól. Kilépés: a tálcaikon menüjéből vagy a "
                                 "Fájl → Kilépés (Ctrl+Q) menüpontból.", indent=24)
-        self.notify_cb = _switch(g, "Értesítés új számnál",
-                                 "Ha a program ablaka nincs az előtérben (minimalizálva van, a "
-                                 "tálcán fut, vagy másik program van elöl), a következő szám "
-                                 "indulásakor értesítést kapsz a számról: címmel, előadóval és "
-                                 "borítóval.")
         if not tray_available:
             g.addWidget(_hint("Ezen a rendszeren nem érhető el a tálca, ezért a tálcás beállítások "
                               "most nem használhatók."))
@@ -234,7 +262,6 @@ class SettingsDialog(QDialog):
 
         self.tray_cb.setChecked(settings.value("options/tray_icon", False, type=bool))
         self.close_cb.setChecked(settings.value("options/close_to_tray", False, type=bool))
-        self.notify_cb.setChecked(settings.value("options/notify_track", True, type=bool))
         self.web_info_cb.setChecked(settings.value("options/web_info", True, type=bool))
         self._cover_orig = (settings.value("options/info_cover", True, type=bool),
                             settings.value("options/info_cover_opacity", 10, type=int))
@@ -360,22 +387,12 @@ class SettingsDialog(QDialog):
                            "ennek arányában működik). Véd attól, hogy egy véletlen mozdulat "
                            "túl hangos hangot adjon.", 0))
         pl.addSpacing(6)
-        self.bar_vol_cb = _switch(pl, "A hangerőcsúszka a soundbar hangerejét állítja",
+        self.bar_vol_cb = _switch(pl, "A hangerőcsúszka a soundbar hangerejéhez igazodik",
                                   "„Közvetlenül a soundbarra” módban, ha a soundbar a hálózaton is "
-                                  "elérhető (Google Cast). A csúszka a távirányítót is követi, és "
-                                  "nyers AC3-nál is működik; a program ilyenkor nem halkít külön.")
+                                  "elérhető (Google Cast). A legnagyobb hangerőt a távirányítóval "
+                                  "állítod be a soundbaron; a csúszka eddig ér, és ehhez képest "
+                                  "halkít. Nyers bitstreamnél (pl. Atmos) csak visszajelez.")
         self.bar_vol_cb.setChecked(settings.value("audio/soundbar_volume", True, type=bool))
-        row = QHBoxLayout()
-        row.addWidget(QLabel("A soundbar legfeljebb ennyire hangosítható a csúszkával:"))
-        self.bar_max_sp = QSpinBox()
-        self.bar_max_sp.setRange(5, 100)
-        self.bar_max_sp.setSuffix(" %")
-        self.bar_max_sp.setValue(settings.value("volume/soundbar_max", 50, type=int))
-        self.bar_max_sp.setEnabled(self.bar_vol_cb.isChecked())
-        self.bar_vol_cb.toggled.connect(self.bar_max_sp.setEnabled)
-        row.addWidget(self.bar_max_sp)
-        row.addStretch(1)
-        pl.addLayout(row)
         pl.addSpacing(6)
         self.bar_osd_cb = _switch(pl, "A soundbar hangereje megjelenik a képernyőn",
                                   "Amikor a távirányítóval állítod vagy némítod. A Linux "
@@ -525,6 +542,84 @@ class SettingsDialog(QDialog):
                 w.setEnabled(False)
             au.insertWidget(1, _hint("A lejátszó nem érhető el, ezért a kimenet nem állítható."))
 
+        # ---------- Értesítések ----------
+        note, nt = _page()
+        self.builtin_rb = QRadioButton("Beépített / Saját OSD")
+        self.native_rb = QRadioButton("Natív (Rendszerértesítés)")
+        type_group = QButtonGroup(self)
+        type_group.addButton(self.builtin_rb)
+        type_group.addButton(self.native_rb)
+        nt.addWidget(self.builtin_rb)
+        nt.addWidget(_hint("A Vinyl saját kis ablaka, a program színeivel; kattintásra eltűnik. "
+                           "Válaszd ki, melyik legyen az aktív:", 24))
+        styles_row = QWidget()
+        cards = QHBoxLayout(styles_row)
+        cards.setContentsMargins(24, 4, 0, 4)
+        cards.setSpacing(12)
+        self.style_rbs = {}
+        style_group = QButtonGroup(self)
+        for key, st in STYLES.items():
+            self.style_rbs[key] = rb = QRadioButton("Aktív")
+            style_group.addButton(rb)
+            col = QVBoxLayout()
+            col.setSpacing(6)
+            name = QLabel(st.name)
+            col.addWidget(name, 0, Qt.AlignHCenter)
+            col.addWidget(NotifyPreview(key, rb))
+            col.addWidget(rb, 0, Qt.AlignHCenter)
+            cards.addLayout(col, 1)
+        nt.addWidget(styles_row)
+        position_row = QWidget()
+        row = QHBoxLayout(position_row)
+        row.setContentsMargins(24, 4, 0, 4)
+        row.addWidget(QLabel("Helye a képernyőn:"))
+        self.position_cb = QComboBox()
+        for key, name in POSITIONS.items():
+            self.position_cb.addItem(name, key)
+        self.position_cb.setCurrentIndex(self.position_cb.findData(notifier.saved_position(settings)))
+        row.addWidget(self.position_cb)
+        row.addStretch(1)
+        nt.addWidget(position_row)
+        nt.addSpacing(6)
+        nt.addWidget(self.native_rb)
+        nt.addWidget(_hint("A rendszer (KDE) értesítése, a rendszerbeállításokban megadott helyen.", 24))
+        self.notify_preview_btn = QPushButton("Előnézet")
+        self.notify_preview_btn.setToolTip("Próbaértesítés a kiválasztott megjelenéssel és hellyel")
+        self.notify_preview_btn.setEnabled(preview_notify is not None)
+        self.notify_preview_btn.clicked.connect(lambda: preview_notify(*self._notify_choice()))
+        nt.addSpacing(6)
+        nt.addWidget(self.notify_preview_btn, 0, Qt.AlignLeft)
+        for w in (styles_row, position_row):
+            self.builtin_rb.toggled.connect(w.setEnabled)
+        builtin = settings.value("notify/type", "native") == "builtin"
+        self.builtin_rb.setChecked(builtin)
+        self.native_rb.setChecked(not builtin)
+        styles_row.setEnabled(builtin)
+        position_row.setEnabled(builtin)
+        self.style_rbs[notifier.saved_style(settings)].setChecked(True)
+        nt.addSpacing(18)
+        title = QLabel("Miről jöjjön értesítés")
+        title.setStyleSheet("font-weight: 600;")
+        nt.addWidget(title)
+        self.notify_cbs = {
+            "track": _switch(nt, "Számváltás", "Új szám indulásakor, rádiónál új állomásnál és új számcímnél."),
+            "pause": _switch(nt, "Szüneteltetés"),
+            "resume": _switch(nt, "Folytatás"),
+            "volume": _switch(nt, "Hangerőváltás",
+                              "Hangerő-állításkor és némításkor, akkor is, ha a Vinyl van elöl. "
+                              "Görgetésnél zavaró lehet, ezért alapból ki van kapcsolva."),
+        }
+        for event, cb in self.notify_cbs.items():
+            cb.setChecked(notifier.enabled(settings, event))
+        self.notify_front_cb = _switch(
+            nt, "Akkor is, ha a Vinyl az előtérben van",
+            "Kikapcsolva a számváltás, a szüneteltetés és a folytatás csak akkor jelez, ha a Vinyl "
+            "ablaka nincs az előtérben.", sep=False)
+        self.notify_front_cb.setChecked(settings.value("notify/foreground", False, type=bool))
+        nt.addStretch(1)
+        _add_page(pages, note)
+        names.append("Értesítések")
+
         # ---------- Naplózás ----------
         logp, lg = _page()
         title = QLabel("Napló")
@@ -591,6 +686,22 @@ class SettingsDialog(QDialog):
         theme_row.addStretch(1)
         a.addLayout(theme_row)
         a.addWidget(_hint("A téma azonnal életbe lép, újraindítás nélkül; a Mégse visszaállítja."))
+        a.addSpacing(18)
+        title = QLabel("Online rádió")
+        title.setStyleSheet("font-weight: 600;")
+        a.addWidget(title)
+        a.addWidget(_sep())
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Állomások megjelenítése:"))
+        self.radio_layout_cb = QComboBox()
+        self.radio_layout_cb.addItem("Lista", "list")
+        self.radio_layout_cb.addItem("Kártyák", "cards")
+        self.radio_layout_cb.setCurrentIndex(
+            max(0, self.radio_layout_cb.findData(settings.value("radio/layout", "list"))))
+        row.addWidget(self.radio_layout_cb)
+        row.addStretch(1)
+        a.addLayout(row)
+        a.addWidget(_hint("A rádiónézet fejlécében is bármikor átváltható."))
         a.addSpacing(18)
         vt = QLabel("Vizualizáció")
         vt.setStyleSheet("font-weight: 600;")
@@ -723,11 +834,22 @@ class SettingsDialog(QDialog):
             i = self.device_cb.count() - 1
         self.device_cb.setCurrentIndex(max(0, i))
 
+    def _notify_choice(self) -> tuple[bool, str, str]:
+        """(beépített-e, stílus, hely) a jelenlegi, még nem mentett választás szerint."""
+        style_name = next(k for k, rb in self.style_rbs.items() if rb.isChecked())
+        return self.builtin_rb.isChecked(), style_name, self.position_cb.currentData()
+
     def accept(self) -> None:
         s = self._settings
         s.setValue("options/tray_icon", self.tray_cb.isChecked())
         s.setValue("options/close_to_tray", self.close_cb.isChecked())
-        s.setValue("options/notify_track", self.notify_cb.isChecked())
+        builtin, style_name, position = self._notify_choice()
+        s.setValue("notify/type", "builtin" if builtin else "native")
+        s.setValue("notify/style", style_name)
+        s.setValue("notify/position", position)
+        for event, cb in self.notify_cbs.items():
+            s.setValue(notifier.EVENTS[event][0], cb.isChecked())
+        s.setValue("notify/foreground", self.notify_front_cb.isChecked())
         s.setValue("options/web_info", self.web_info_cb.isChecked())
         s.setValue("options/info_cover", self.info_cover_cb.isChecked())
         s.setValue("options/info_cover_opacity", self.opacity_sl.value())
@@ -749,7 +871,6 @@ class SettingsDialog(QDialog):
         s.setValue("normalize/rg_preamp", self.preamp_sp.value())
         s.setValue("volume/max", self.max_vol_sp.value())
         s.setValue("audio/soundbar_volume", self.bar_vol_cb.isChecked())
-        s.setValue("volume/soundbar_max", self.bar_max_sp.value())
         s.setValue("options/soundbar_osd", self.bar_osd_cb.isChecked())
         s.setValue("options/skip_failed", self.skip_cb.isChecked())
         s.setValue("audio/safe_switch", self.safe_cb.isChecked())
@@ -761,6 +882,7 @@ class SettingsDialog(QDialog):
         s.setValue("log/console", self.log_console_cb.isChecked())
         s.setValue("options/dblclick_whole_album", self.whole_rb.isChecked())
         s.setValue("appearance/theme", "light" if self.theme_sw.isChecked() else "dark")
+        s.setValue("radio/layout", self.radio_layout_cb.currentData())
         if self.scan_start_cb is not None:
             s.setValue("library/scan_on_start", self.scan_start_cb.isChecked())
             s.setValue("library/list_covers", self.list_covers_cb.isChecked())

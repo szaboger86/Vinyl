@@ -128,10 +128,10 @@ QTreeWidget {{ background: transparent; border: none; outline: none; }}
 QTreeWidget::item {{ padding: 5px 2px; color: {TEXT1}; }}
 QTreeWidget::item:hover {{ background: {BG2}; color: {TEXT0}; }}
 QTreeWidget::item:selected {{ background: {BG2}; color: {TEXT0}; }}
-QTreeWidget#wishlist::indicator {{
+QTreeWidget[checks="true"]::indicator, QTreeWidget#wishlist::indicator {{
     width: 14px; height: 14px; border: 1px solid {BORDER}; border-radius: 4px; background: {BG0};
 }}
-QTreeWidget#wishlist::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
+QTreeWidget[checks="true"]::indicator:checked, QTreeWidget#wishlist::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
 QTreeWidget#wishlist QHeaderView::section {{
     background: transparent; color: {TEXT2}; border: none; padding: 2px 4px;
 }}
@@ -218,6 +218,7 @@ QStatusBar QPushButton#flat {{ color: {STATUS_FG}; font-size: 11px; padding: 2px
 QStatusBar QPushButton#flat:hover {{ color: {ACCENT}; }}
 QStatusBar QPushButton#flat:disabled {{ color: {TEXT1}; }}
 QLabel#dim {{ color: {TEXT2}; font-size: 11px; }}
+QLabel#live {{ color: {ACCENT}; font-size: 11px; font-weight: 600; letter-spacing: 1px; }}
 QLabel#title {{ font-size: 19px; font-weight: 600; }}
 QLabel#sectionTitle {{ color: {TEXT2}; font-size: 10px; letter-spacing: 1px; }}
 
@@ -232,6 +233,7 @@ QFrame#playerBar QPushButton#flat:checked {{
 }}
 QFrame#playerBar QPushButton#play {{ background: {ACCENT}; color: {BG0}; }}
 QFrame#sidebar QFrame#sep, QFrame#rightPanel QFrame#sep {{ background: {LINE}; }}
+QPushButton#viewSwitch {{ padding: 6px 2px; }}
 QFrame#sidebar QPushButton:checked {{ background: {ACCENT_DIM}; }}
 QFrame#visualizer {{ background: {BG1}; border-top: 1px solid {LINE}; }}
 QFrame#playerBar {{ border-top: 1px solid {LINE}; }}

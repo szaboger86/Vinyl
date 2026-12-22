@@ -68,7 +68,8 @@ class VizSource:
 
     @property
     def playing(self) -> bool:
-        return bool(self.analyzer and self.player and self.player.is_playing)
+        # élő adást az elemző nem tud külön dekódolni: ne a korábbi szám sávjait mutassa
+        return bool(self.analyzer and self.player and self.player.is_playing and not self.player.is_live)
 
     def gain_readout(self) -> tuple[str, str]:
         """(rövid felirat, részletes tooltip) az aktuális erősítésről; negyedmásodpercenként frissül."""
@@ -426,7 +427,8 @@ class VisualizerBar(QFrame):
         self._base_tip = ("Bal kattintás: váltás a típusok között\n"
                           "Jobb kattintás: Winamp-szerű vizualizáció külön ablakban")
         self._gain_tip = ""
-        self.setToolTip(self._base_tip)
+        self._live = False  # rádió van a lejátszósávon
+        self._update_tip()
         self._settings = settings
         self.source = source
         self.message = ""
@@ -441,6 +443,15 @@ class VisualizerBar(QFrame):
 
     def _rect(self) -> QRectF:
         return QRectF(8, 5, self.width() - 16, self.height() - 10)
+
+    def set_live(self, live: bool) -> None:
+        """Rádió módban a tooltip megmondja, miért üres a sáv."""
+        self._live = live
+        self._update_tip()
+
+    def _update_tip(self) -> None:
+        live = "Online rádiónál a vizualizáció nem érhető el, csak saját zenénél működik." if self._live else ""
+        self.setToolTip("\n\n".join(filter(None, (live, self._base_tip, self._gain_tip))))
 
     def start(self) -> None:
         if self.isHidden():
@@ -499,7 +510,7 @@ class VisualizerBar(QFrame):
             tip = self.source.gain_readout()[1]
             if tip != self._gain_tip:
                 self._gain_tip = tip
-                self.setToolTip(self._base_tip + ("\n\n" + tip if tip else ""))
+                self._update_tip()
         p.end()
 
 
@@ -674,7 +685,8 @@ class WinampCanvas(QWidget):
         if self.source.message or not self.source.playing:
             p.setPen(QColor(style.TEXT2))
             text = self.source.message and f"Vizualizáció nem elérhető: {self.source.message}" \
-                or "Indíts el egy számot"
+                or ("Élő adásnál nem érhető el" if self.source.player and self.source.player.is_live
+                    else "Indíts el egy számot")
             p.drawText(self.rect(), Qt.AlignCenter | Qt.TextWordWrap, text)
         draw_gain(p, self.rect(), self.source)
         tip = self.source.gain_readout()[1]

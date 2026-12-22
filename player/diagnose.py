@@ -352,7 +352,7 @@ def analyze(player: dict | None, bar: dict, system: dict, devices: list[dict]) -
     else:
         if player["external"]:
             if player["trim"] < 1 or player["trim_muted"]:
-                gain("Vinyl csúszka (Dolby alatt a Vinyl halkít)", f"{player['trim'] * 100:.0f}%",
+                gain("Vinyl csúszka (a soundbar hangerejéhez képest)", f"{player['trim'] * 100:.0f}%",
                      percent_db(player["trim"] * 100), player["trim_muted"], "Told feljebb a csúszkát.")
         else:
             gain("Vinyl csúszka", f"{player['volume']}%", percent_db(player["volume"]), player["muted"],
