@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QMenuBar,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QStyle,
     QStyleOptionSlider,
@@ -61,6 +62,7 @@ from library.wishlist import Wishlist
 from library.worker import CoverSearchWorker, ScanWorker
 from player.engine import MPV_ERROR, Player
 from player.hdmi import alsa_device_for
+from player.soundbar import SoundbarVolume
 
 try:
     from player.spectrum import SpectrumAnalyzer
@@ -73,6 +75,8 @@ from ui.about_dialog import AboutDialog
 from ui.audio_popup import AudioOutputPopup
 from ui.equalizer_panel import EqualizerPanel, EqualizerWindow
 from ui.folder_tree import fill_tree
+from ui.osd import VolumeOsd
+from ui.toast import Toast
 from ui.icons import app_icon
 from ui.info_panel import InfoPanel
 from ui.notifier import TrackNotifier
@@ -240,6 +244,8 @@ class MainWindow(QMainWindow):
         self.current_artist: str | None = None
         self.settings = app_settings()
         self.muted = self.settings.value("muted", False, type=bool)
+        self.soundbar: SoundbarVolume | None = None  # a soundbar saját hangereje (közvetlen módban)
+        self._output_fallback = False
         self._migrate_settings()
         self.query = ""  # a szűrősáv aktuális szövege
         self._badge_paths: list[str] = []
@@ -343,6 +349,12 @@ class MainWindow(QMainWindow):
                                     else self.statusBar().clearMessage())
             p.output_failed.connect(self._audio_output_failed)
             p.safety_pause.connect(lambda msg: self.statusBar().showMessage(msg, 20000))
+            self.soundbar = SoundbarVolume(p, self.settings, self)
+            self.soundbar.changed.connect(self._soundbar_changed)
+            self.osd_toast = Toast(self)
+            self.osd = VolumeOsd(lambda text: self.osd_toast.show_message(text, "info", 1500), self)
+            self.soundbar.remote_changed.connect(self._soundbar_remote)
+            self.soundbar.message.connect(lambda msg: self.statusBar().showMessage(msg, 10000))
             p.set_volume(self.vol_slider.value())
             p.set_muted(self.muted)
             self.eq_panel.changed.connect(p.set_equalizer)
@@ -358,6 +370,8 @@ class MainWindow(QMainWindow):
                 f"({MPV_ERROR})")
 
         self._build_status_bar()
+        if self.player:
+            self._configure_soundbar()
         self._restore_queue()
         self._set_view(self.view, reload=False)
         self.reload_library()
@@ -1483,7 +1497,7 @@ class MainWindow(QMainWindow):
             parts.append(f"{info['channels']} csat.")
         if fmt.startswith("spdif-"):  # bitstream megy ki: mit kap az erősítő/soundbar
             codec = fmt[6:]
-            if codec == "ac3" and info.get("ac3"):
+            if codec == "ac3" and info.get("ac3") and not info.get("raw_bitstream"):
                 parts.append("Dolby Digital (AC3)")
             else:
                 parts.append(f"bitstream: {codec.upper()}")
@@ -1496,7 +1510,15 @@ class MainWindow(QMainWindow):
 
     def _update_volume_controls(self, usable: bool, system_pct: int | None = None) -> None:
         """Közvetlen bitstream (passthrough) kimenetnél a hangerő és a némítás nem működik: inaktív."""
-        for w in (self.vol_slider, self.mute_btn):
+        bar = self.soundbar
+        if bar and (bar.linked or self.player.external_volume):  # a csúszka magát a soundbart állítja
+            for w in (self.vol_slider, self.mute_btn, self.vol_label):
+                w.setEnabled(bar.linked)
+            self._update_mute_button()
+            self.vol_slider.setToolTip(f"A soundbar hangereje: {bar.level}%" if bar.linked else
+                                       "A soundbar most nem érhető el a hálózaton: használd a távirányítót.")
+            return
+        for w in (self.vol_slider, self.mute_btn, self.vol_label):
             w.setEnabled(usable)
         if usable:
             self.vol_slider.setToolTip(
@@ -1504,9 +1526,36 @@ class MainWindow(QMainWindow):
             self._update_mute_button()
         else:
             tip = ("Bitstream (passthrough) kimenetnél a hangerőt a soundbaron vagy az erősítőn "
-                   "kell állítani. Dolby Digital (AC3) módban a program hangereje működik.")
+                   "kell állítani: a fájl hangja változatlanul megy ki.")
             self.vol_slider.setToolTip(tip)
             self.mute_btn.setToolTip(tip)
+
+    def _soundbar_changed(self) -> None:
+        """A soundbar hangereje, némítása vagy elérhetősége változott: a csúszka követi."""
+        bar = self.soundbar
+        external = bar.linked or self.player.external_volume
+        s = self.vol_slider
+        s.blockSignals(True)
+        s.setRange(0, bar.limit if external else 100)
+        if not s.isSliderDown():
+            s.setValue(bar.level if external else self.settings.value("volume", 65, type=int))
+        s.blockSignals(False)
+        # a korlát fölé a távirányítóval lehet menni: a felirat ilyenkor is a valódi értéket írja
+        self.vol_label.setText(f"{bar.level if external and not s.isSliderDown() else s.value()}%")
+        self._update_audio_status()
+        self._refresh_gain_display()
+
+    def _soundbar_remote(self, percent: int, muted: bool) -> None:
+        if self.settings.value("options/soundbar_osd", True, type=bool):
+            self.osd.show_volume(percent, muted)
+
+    def _configure_soundbar(self) -> None:
+        """Csak „Közvetlenül a soundbarra” módban, ha a Beállításokban nincs kikapcsolva."""
+        st = self.settings
+        on = (st.value("audio/backend") == "alsa" and not self._output_fallback
+              and st.value("audio/soundbar_volume", True, type=bool))
+        self.soundbar.configure(st.value("audio/direct_name", "") if on else "",
+                                st.value("volume/soundbar_max", 50, type=int))
 
     def _apply_volume_settings(self) -> None:
         """Rendszerhangerő-követés, hangerő-kiegyenlítés, hangerőkorlát, biztonsági szünet."""
@@ -1529,6 +1578,7 @@ class MainWindow(QMainWindow):
         self._apply_volume_settings()
         self._output_fallback = False
         self.player.set_audio_output(*audio_output_args(self.settings))
+        self._configure_soundbar()
         self._update_audio_status()
         self._refresh_gain_display()
 
@@ -1553,6 +1603,7 @@ class MainWindow(QMainWindow):
         elif box.clickedButton() is fallback:
             # csak erre a futásra: a mentett kimenet marad, a következő indításkor újra azzal próbál
             self._output_fallback = True
+            self._configure_soundbar()
             self.player.set_audio_output("auto", "auto", *audio_output_args(self.settings)[2:])
             self.player.resume_after_failure()  # ugyanarról a pontról, nem elölről
             self.statusBar().showMessage(
@@ -1736,6 +1787,8 @@ class MainWindow(QMainWindow):
         if self.analyzer:
             self.analyzer.shutdown()
         if self.player:
+            self.soundbar.shutdown(wait=True)
+            self.osd.shutdown()
             self.player.shutdown()
         self.library.close()
         super().closeEvent(event)
@@ -1882,7 +1935,7 @@ class MainWindow(QMainWindow):
         vol = QHBoxLayout()
         self.mute_btn = QPushButton()
         self.mute_btn.setObjectName("flat")
-        self.mute_btn.clicked.connect(lambda: self.set_muted(not self.muted))
+        self.mute_btn.clicked.connect(lambda: self.set_muted(not self._shown_muted()))
         vol.addWidget(self.mute_btn)
         self.vol_slider = ClickSlider(Qt.Horizontal)
         self.vol_slider.setRange(0, 100)
@@ -1890,8 +1943,14 @@ class MainWindow(QMainWindow):
         self.vol_slider.setFixedWidth(90)
         self.vol_slider.valueChanged.connect(self._volume_changed)
         vol.addWidget(self.vol_slider)
+        self.vol_label = QLabel(f"{self.vol_slider.value()}%")  # közvetlen módban a soundbar értéke
+        self.vol_label.setObjectName("dim")
+        self.vol_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.vol_label.setFixedWidth(self.vol_label.fontMetrics().horizontalAdvance("100%") + 6)
+        self.vol_slider.valueChanged.connect(lambda v: self.vol_label.setText(f"{v}%"))
+        vol.addWidget(self.vol_label)
         volw = QWidget()
-        volw.setFixedWidth(150)
+        volw.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
         volw.setLayout(vol)
         row.addWidget(volw)
         self._update_mute_button()
@@ -1906,6 +1965,12 @@ class MainWindow(QMainWindow):
             self.viz_canvas.update()
 
     def _volume_changed(self, value: int) -> None:
+        if self.soundbar and self.soundbar.linked:
+            self.soundbar.set_level(value)
+            if self.soundbar.muted:
+                self.set_muted(False)
+            self.vol_slider.setToolTip(f"A soundbar hangereje: {value}%")
+            return
         self.settings.setValue("volume", value)
         if self.player:
             self.player.set_volume(value)
@@ -1913,7 +1978,14 @@ class MainWindow(QMainWindow):
             self.set_muted(False)
         self._refresh_gain_display()
 
+    def _shown_muted(self) -> bool:
+        return self.soundbar.muted if self.soundbar and self.soundbar.linked else self.muted
+
     def set_muted(self, muted: bool) -> None:
+        if self.soundbar and self.soundbar.linked:
+            self.soundbar.set_muted(muted)
+            self._update_mute_button()
+            return
         self.muted = muted
         self.settings.setValue("muted", muted)
         if self.player:
@@ -1922,8 +1994,9 @@ class MainWindow(QMainWindow):
         self._refresh_gain_display()
 
     def _update_mute_button(self) -> None:
-        self.mute_btn.setText("🔇" if self.muted else "🔊")
-        self.mute_btn.setToolTip("Némítás feloldása" if self.muted else "Némítás")
+        muted = self._shown_muted()
+        self.mute_btn.setText("🔇" if muted else "🔊")
+        self.mute_btn.setToolTip("Némítás feloldása" if muted else "Némítás")
 
     # ---------- lejátszás ----------
     def play_tracks(self, tracks: list[dict], start: int) -> None:
@@ -2253,7 +2326,8 @@ class MainWindow(QMainWindow):
             self._rebuild_order(i)
         self.queue_index = i
         t = self.queue[i]
-        self.player.play(t["path"])
+        # ha a soundbar hangereje elérhető, előbb biztonságos szintre áll, és csak utána indul
+        self.soundbar.prepare(lambda: self.player.play(t["path"]))
         if self.analyzer:
             self.analyzer.load(t["path"])
             self.visualizer.start()

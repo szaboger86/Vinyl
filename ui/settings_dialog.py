@@ -337,9 +337,33 @@ class SettingsDialog(QDialog):
                            "ennek arányában működik). Véd attól, hogy egy véletlen mozdulat "
                            "túl hangos hangot adjon.", 0))
         pl.addSpacing(6)
-        self.safe_cb = _switch(pl, "Passthrough kimenetre váltáskor a lejátszás szünetel",
+        self.bar_vol_cb = _switch(pl, "A hangerőcsúszka a soundbar hangerejét állítja",
+                                  "„Közvetlenül a soundbarra” módban, ha a soundbar a hálózaton is "
+                                  "elérhető (Google Cast). A csúszka a távirányítót is követi, és "
+                                  "nyers AC3-nál is működik; a program ilyenkor nem halkít külön.")
+        self.bar_vol_cb.setChecked(settings.value("audio/soundbar_volume", True, type=bool))
+        row = QHBoxLayout()
+        row.addWidget(QLabel("A soundbar legfeljebb ennyire hangosítható a csúszkával:"))
+        self.bar_max_sp = QSpinBox()
+        self.bar_max_sp.setRange(5, 100)
+        self.bar_max_sp.setSuffix(" %")
+        self.bar_max_sp.setValue(settings.value("volume/soundbar_max", 50, type=int))
+        self.bar_max_sp.setEnabled(self.bar_vol_cb.isChecked())
+        self.bar_vol_cb.toggled.connect(self.bar_max_sp.setEnabled)
+        row.addWidget(self.bar_max_sp)
+        row.addStretch(1)
+        pl.addLayout(row)
+        pl.addSpacing(6)
+        self.bar_osd_cb = _switch(pl, "A soundbar hangereje megjelenik a képernyőn",
+                                  "Amikor a távirányítóval állítod vagy némítod.")
+        self.bar_osd_cb.setChecked(settings.value("options/soundbar_osd", True, type=bool))
+        self.bar_osd_cb.setEnabled(self.bar_vol_cb.isChecked())
+        self.bar_vol_cb.toggled.connect(self.bar_osd_cb.setEnabled)
+        pl.addSpacing(6)
+        self.safe_cb = _switch(pl, "Passthrough (nyers bitstream) előtt a lejátszás szünetel",
                                "Nyers bitstream (passthrough) kimenetnél a hangerőt csak a soundbar "
-                               "szabályozza. A szünet alatt előbb lehalkíthatod, utána folytatod "
+                               "szabályozza. Kimenetváltáskor és az első ilyen (pl. AC3) szám előtt "
+                               "szünet lesz: előbb lehalkíthatod a soundbart, utána folytatod "
                                "a lejátszást (▶).")
         self.safe_cb.setChecked(settings.value("audio/safe_switch", True, type=bool))
         pl.addStretch(1)
@@ -677,6 +701,9 @@ class SettingsDialog(QDialog):
         s.setValue("normalize/target", self.target_sp.value())
         s.setValue("normalize/rg_preamp", self.preamp_sp.value())
         s.setValue("volume/max", self.max_vol_sp.value())
+        s.setValue("audio/soundbar_volume", self.bar_vol_cb.isChecked())
+        s.setValue("volume/soundbar_max", self.bar_max_sp.value())
+        s.setValue("options/soundbar_osd", self.bar_osd_cb.isChecked())
         s.setValue("audio/safe_switch", self.safe_cb.isChecked())
         s.setValue("audio/spdif_codecs",
                    ",".join(k for k, cb in self.codec_cbs.items() if cb.isChecked()))
