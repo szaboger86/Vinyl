@@ -6,8 +6,8 @@ Két út közül lehet választani:
 A részletes kimenet-beállítás továbbra is a Beállítások → Audió fülön van.
 """
 
-from PySide6.QtCore import QPoint, Qt, Signal
-from PySide6.QtWidgets import QFrame, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtCore import QPoint, QRect, Qt, Signal
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from player.hdmi import alsa_device_for, hdmi_sinks
 from ui.settings_dialog import SPDIF_CODECS
@@ -29,7 +29,11 @@ TEXTS = {
     "direct_title": "Közvetlenül a {name} felé",
     "direct_text": "A hang megkerüli a hangrendszert, és egyenesen a HDMI-re megy ({name}); "
                    "a dekódolást a soundbar végzi. Változatlanul átmegy: {codecs}",
-    # a fenti mondat folytatása: ha a készülék fogad AC3-at / ha nem
+    "direct_text_slider": "A hang megkerüli a hangrendszert, és egyenesen a HDMI-re megy ({name}). "
+                          "Az 5.1-es hang (DTS, AC3) Dolby Digitalként szól.",
+    "direct_text_pcm": "A hang megkerüli a hangrendszert, és egyenesen a HDMI-re megy ({name}). "
+                       "Az 5.1-es hang (DTS, AC3) kibontva, tömörítetlenül szól.",
+    # a „direct_text” folytatása: ha a készülék fogad AC3-at / ha nem
     "direct_text_ac3": "; a többi többcsatornás hang (pl. DTS) Dolby Digitalként.",
     "direct_text_no_ac3": ".",
     "direct_text_volume": " A hangerőt a soundbaron állítsd.",
@@ -41,6 +45,7 @@ TEXTS = {
                            "és nyisd meg újra ezt a panelt.",
 
     "custom_note": "Most egyéni kimenet van beállítva (Beállítások → Audió).",
+    "diagnose": "Miért nem szól?",
     "details": "Részletes beállítások…",
 }
 
@@ -112,6 +117,7 @@ class AudioOutputPopup(QFrame):
 
     chosen = Signal()            # a kimenet megváltozott (a beállítások már elmentve)
     details_requested = Signal()  # „Részletes beállítások…”
+    diagnose_requested = Signal()  # „Miért nem szól?”
 
     def __init__(self, settings, audio_devices: list[dict], parent: QWidget | None = None) -> None:
         super().__init__(parent, Qt.Popup)
@@ -144,6 +150,10 @@ class AudioOutputPopup(QFrame):
             text = TEXTS["direct_text"].format(name=name, codecs=passed or TEXTS["direct_no_codecs"])
             text += TEXTS["direct_text_ac3" if "ac3" in self._sink["codecs"] else "direct_text_no_ac3"]
             text += TEXTS["direct_text_volume"]
+            if settings.value("audio/soundbar_volume", True, type=bool) and "ac3" in self._sink["codecs"]:
+                text = TEXTS["direct_text_slider"].format(name=name)
+            if self._sink["pcm_channels"] >= 6 and settings.value("audio/multichannel_pcm", False, type=bool):
+                text = TEXTS["direct_text_pcm"].format(name=name)
             head = TEXTS["direct_title"].format(name=name)
         else:
             head, text = TEXTS["direct_missing_title"], TEXTS["direct_missing_text"]
@@ -160,12 +170,17 @@ class AudioOutputPopup(QFrame):
             note.setWordWrap(True)
             lay.addWidget(note)
 
-        details = QPushButton(TEXTS["details"])
-        details.setObjectName("flat")
-        details.setStyleSheet("font-size: 12px; padding: 2px 0;")
-        details.setCursor(Qt.PointingHandCursor)
-        details.clicked.connect(self._details)
-        lay.addWidget(details, 0, Qt.AlignRight)
+        links = QHBoxLayout()
+        for key, signal in (("diagnose", self.diagnose_requested), ("details", self.details_requested)):
+            link = QPushButton(TEXTS[key])
+            link.setObjectName("flat")
+            link.setStyleSheet("font-size: 12px; padding: 2px 0;")
+            link.setCursor(Qt.PointingHandCursor)
+            link.clicked.connect(lambda _c=False, s=signal: self._follow(s))
+            links.addWidget(link)
+            if key == "diagnose":
+                links.addStretch(1)
+        lay.addLayout(links)
 
         self.system_opt.clicked.connect(lambda: self._choose("system"))
         self.direct_opt.clicked.connect(lambda: self._choose("direct"))
@@ -176,17 +191,22 @@ class AudioOutputPopup(QFrame):
             self.chosen.emit()
         self.close()
 
-    def _details(self) -> None:
+    def _follow(self, signal) -> None:
         self.close()
-        self.details_requested.emit()
+        signal.emit()
 
     def popup_above(self, anchor: QWidget) -> None:
-        """Megnyitás a gomb fölött, jobbra igazítva (a képernyőn belül tartva)."""
+        """Megnyitás a gomb fölött, jobbra igazítva (a programablakon belül tartva).
+
+        Nem a képernyőhöz igazítunk: Wayland alatt minden kijelző a (0,0) pontból indul, és
+        tükrözött második kijelzőnél (pl. HDMI) az `anchor.screen()` a kisebbet adhatja vissza,
+        amitől a panel a képernyő aljának közepére csúszott."""
         self.adjustSize()
         top_right = anchor.mapToGlobal(QPoint(anchor.width(), 0))
         pos = QPoint(top_right.x() - self.width(), top_right.y() - self.height() - 6)
-        screen = anchor.screen().availableGeometry()
-        pos.setX(max(screen.left() + 4, min(pos.x(), screen.right() - self.width() - 4)))
-        pos.setY(max(screen.top() + 4, pos.y()))
+        win = anchor.window()
+        area = QRect(win.mapToGlobal(QPoint(0, 0)), win.size())
+        pos.setX(max(area.left() + 4, min(pos.x(), area.right() - self.width() - 4)))
+        pos.setY(max(area.top() + 4, pos.y()))
         self.move(pos)
         self.show()

@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 import app_log
+from player.hdmi import hdmi_sinks
 from ui import style
 from ui.toggle_switch import ToggleSwitch
 from ui.library_folders import ScanIndicator
@@ -48,14 +49,36 @@ _ALSA_NOISE = re.compile(r"^alsa/(lavrate|samplerate|speexrate|jack|oss|speex|up
                          r"usbstream|dmix|surround)")
 
 
-def audio_output_args(settings) -> tuple[str, str, str, bool]:
-    """A mentett kimenet-beállítás: (backend, eszköz, passthrough-kodekek, AC3-kódolás) az mpv-nek."""
+ATMOS_CODECS = ("eac3", "truehd")  # ezekben lehet Dolby Atmos, ami PCM-ként elveszne
+
+
+def multichannel_pcm(settings) -> bool:
+    """Tömörítetlen 5.1 / 7.1 PCM a közvetlen (ALSA) kimeneten, ha a készülék fogad ilyet. Alapból ki:
+    USB-C–HDMI átalakítón át néma maradhat akkor is, ha a soundbar jelzi, hogy ismeri."""
+    if settings.value("audio/backend", "auto") != "alsa":
+        return False
+    name = settings.value("audio/direct_name", "")
+    if not settings.value("audio/multichannel_pcm", False, type=bool):
+        return False
+    sink = next((s for s in hdmi_sinks() if s["name"] == name), None)
+    return sink is None or sink["pcm_channels"] >= 6
+
+
+def audio_output_args(settings) -> tuple[str, str, str, bool, bool]:
+    """A mentett kimenet-beállítás az mpv-nek: (backend, eszköz, passthrough-kodekek, AC3-kódolás,
+    többcsatornás PCM)."""
     backend = settings.value("audio/backend", "auto")
     device = settings.value("audio/device", "auto") if backend != "auto" else "auto"
     spdif = ""
     if settings.value("audio/passthrough", False, type=bool):
         spdif = settings.value("audio/spdif_codecs", ",".join(c for c, _n in SPDIF_CODECS))
-    return backend, device, spdif, settings.value("audio/ac3_encode", False, type=bool)
+    ac3, multi = settings.value("audio/ac3_encode", False, type=bool), multichannel_pcm(settings)
+    slider = (ac3 and backend == "alsa" and settings.value("audio/direct_name", "")
+              and settings.value("audio/soundbar_volume", True, type=bool))
+    if multi or slider:  # hogy a csúszka mindenre hasson, legfeljebb az Atmos mehet nyersen
+        keep = ATMOS_CODECS if settings.value("audio/atmos_passthrough", False, type=bool) else ()
+        spdif = ",".join(c for c in spdif.split(",") if c in keep)
+    return backend, device, spdif, ac3 and not multi, multi
 
 
 def _hint(text: str, indent: int = 0) -> QLabel:
@@ -229,9 +252,36 @@ class SettingsDialog(QDialog):
             lambda on: self.close_cb.setEnabled(tray_available and on))
 
         # ---------- Zenetár ----------
+        self.scan_start_cb = self.list_covers_cb = self.allow_delete_cb = self.auto_covers_cb = None
         if folders_panel is not None:
             lib_page, lp = _page()
             lp.addWidget(folders_panel, 1)
+            lp.addSpacing(10)
+            lp.addWidget(_sep())
+            self.scan_start_cb = _switch(
+                lp, "Gyűjtemény frissítése induláskor",
+                "A program indulásakor a háttérben újraolvassa a tármappákat: felveszi az új "
+                "számokat, frissíti a megváltozottakat, és megjelöli az eltűnteket.")
+            self.list_covers_cb = _switch(
+                lp, "Borítók a bal oldali listákban",
+                "Az Előadó és az Album nézet listájában a sorok előtt az előadó képe, illetve az "
+                "album borítója. Kikapcsolva a lista csak szöveges, így több sor fér el.")
+            self.auto_covers_cb = _switch(
+                lp, "Hiányzó borítók automatikus keresése",
+                "Minden beolvasás után a háttérben megkeresi a MusicBrainz / Cover Art Archive "
+                "oldalon a borító nélküli albumok borítóját, és a biztos találatot cover.jpg "
+                "néven az album mappájába menti. Amihez nincs találat, azt megjelöli, és "
+                "legközelebb kihagyja. Kikapcsolva a borítót csak kézzel, az Eszközök → "
+                "Borítókezelő ablakban lehet letölteni.")
+            self.allow_delete_cb = _switch(
+                lp, "Fájlok törlésének engedélyezése a gyorsmenüből",
+                "A számlistán és az albumrácson jobb kattintásra megjelenik az „Áthelyezés a "
+                "Lomtárba…” menüpont. A törlés előtt mindig megerősítést kér, és a fájlok a "
+                "Lomtárból visszaállíthatók.", sep=False)
+            self.scan_start_cb.setChecked(settings.value("library/scan_on_start", False, type=bool))
+            self.list_covers_cb.setChecked(settings.value("library/list_covers", True, type=bool))
+            self.auto_covers_cb.setChecked(settings.value("covers/auto_search", False, type=bool))
+            self.allow_delete_cb.setChecked(settings.value("library/allow_delete", False, type=bool))
             _add_page(pages, lib_page)
             names.append("Zenetár")
 
@@ -310,11 +360,43 @@ class SettingsDialog(QDialog):
                            "ennek arányában működik). Véd attól, hogy egy véletlen mozdulat "
                            "túl hangos hangot adjon.", 0))
         pl.addSpacing(6)
-        self.safe_cb = _switch(pl, "Passthrough kimenetre váltáskor a lejátszás szünetel",
+        self.bar_vol_cb = _switch(pl, "A hangerőcsúszka a soundbar hangerejét állítja",
+                                  "„Közvetlenül a soundbarra” módban, ha a soundbar a hálózaton is "
+                                  "elérhető (Google Cast). A csúszka a távirányítót is követi, és "
+                                  "nyers AC3-nál is működik; a program ilyenkor nem halkít külön.")
+        self.bar_vol_cb.setChecked(settings.value("audio/soundbar_volume", True, type=bool))
+        row = QHBoxLayout()
+        row.addWidget(QLabel("A soundbar legfeljebb ennyire hangosítható a csúszkával:"))
+        self.bar_max_sp = QSpinBox()
+        self.bar_max_sp.setRange(5, 100)
+        self.bar_max_sp.setSuffix(" %")
+        self.bar_max_sp.setValue(settings.value("volume/soundbar_max", 50, type=int))
+        self.bar_max_sp.setEnabled(self.bar_vol_cb.isChecked())
+        self.bar_vol_cb.toggled.connect(self.bar_max_sp.setEnabled)
+        row.addWidget(self.bar_max_sp)
+        row.addStretch(1)
+        pl.addLayout(row)
+        pl.addSpacing(6)
+        self.bar_osd_cb = _switch(pl, "A soundbar hangereje megjelenik a képernyőn",
+                                  "Amikor a távirányítóval állítod vagy némítod. A Linux "
+                                  "hangrendszerén át is működik, ha az a soundbarra szól.")
+        self.bar_osd_cb.setChecked(settings.value("options/soundbar_osd", True, type=bool))
+        pl.addSpacing(6)
+        self.safe_cb = _switch(pl, "Passthrough (nyers bitstream) előtt a lejátszás szünetel",
                                "Nyers bitstream (passthrough) kimenetnél a hangerőt csak a soundbar "
-                               "szabályozza. A szünet alatt előbb lehalkíthatod, utána folytatod "
+                               "szabályozza. Kimenetváltáskor és az első ilyen (pl. AC3) szám előtt "
+                               "szünet lesz: előbb lehalkíthatod a soundbart, utána folytatod "
                                "a lejátszást (▶).")
         self.safe_cb.setChecked(settings.value("audio/safe_switch", True, type=bool))
+        pl.addSpacing(18)
+        title = QLabel("Hibás fájlok")
+        title.setStyleSheet("font-weight: 600;")
+        pl.addWidget(title)
+        self.skip_cb = _switch(pl, "Hibás fájl átugrása",
+                               "Ha egy szám nem játszható le (sérült vagy hiányzó fájl), a program "
+                               "jelzi, és magától a következőre lép. Kikapcsolva megáll a hibás "
+                               "számnál. Ha a hangkimenettel van baj, nem ugrál.")
+        self.skip_cb.setChecked(settings.value("options/skip_failed", True, type=bool))
         pl.addStretch(1)
         _add_page(pages, play)
         names.append("Lejátszás")
@@ -342,6 +424,17 @@ class SettingsDialog(QDialog):
                            "Ha az új kimenet nem nyitható meg, a program visszaáll az "
                            "automatikusra.", 0))
         au.addSpacing(14)
+        self.multi_cb = _switch(au, "Többcsatornás hang tömörítetlenül (5.1 / 7.1 PCM)",
+                                "Közvetlen (ALSA) HDMI-kimenetnél a DTS, AC3 és többcsatornás FLAC "
+                                "kibontva, minőségromlás nélkül megy a soundbarra. Így a "
+                                "hangerőcsúszka, az Equalizer és a kiegyenlítés is minden számra "
+                                "hat. Ha ilyenkor néma a többcsatornás hang, kapcsold ki: sok "
+                                "USB-C–HDMI átalakító nem engedi át.", sep=False)
+        self.atmos_cb = _switch(au, "Dolby Atmos hang átengedése (E-AC3, TrueHD)",
+                                "„Közvetlenül a soundbarra” módban a program minden hangot kibont, hogy "
+                                "a hangerőcsúszka működjön; az Atmos viszont így elvész. Bekapcsolva ezek "
+                                "a formátumok nyersen mennek, ha a passthrough-nál is ki vannak jelölve. "
+                                "Közben a hangerő csak a távirányítóval állítható.")
         self.spdif_cb = _switch(au, "Passthrough (bitstream) engedélyezése",
                                 "A tömörített hangsávot (AC3, DTS…) feldolgozás nélkül küldi az "
                                 "erősítőnek, például HDMI-n. Zenefájloknál (MP3, FLAC) nincs hatása. "
@@ -380,13 +473,14 @@ class SettingsDialog(QDialog):
                            "hangsáv-gombjával átválthatsz. A beállítás a következő számtól érvényes.", 0))
         au.addSpacing(6)
         au.addWidget(_sep())
-        self.follow_cb = _switch(au, "Rendszerhangerő követése Dolby Digital (AC3) módban",
-                                 "A bitstream megkerüli a Linux hangrendszerét, ezért a soundbar "
+        self.follow_cb = _switch(au, "Rendszerhangerő követése közvetlen kimenetnél",
+                                 "A közvetlen kimenet megkerüli a Linux hangrendszerét, ezért a soundbar "
                                  "PipeWire-hangereje (és az Easy Effects) rá nem hat. Bekapcsolva a "
-                                 "program a kódolás előtt maga alkalmazza a soundbar "
+                                 "program maga alkalmazza a soundbar "
                                  "rendszerhangerejét, és követi, ha a rendszer hangerőszabályzóján "
                                  "változtatod. Így ugyanaz a soundbar-hangerő ugyanolyan hangos, "
-                                 "mint PCM-nél. Csak közvetlen (ALSA) kimenetnél működik.")
+                                 "mint a Linux hangrendszerén át. Ha a csúszka magát a soundbart "
+                                 "állítja, nincs rá szükség, és nem hat.")
         self.spdif_warn = _hint("⚠ Automatikus vagy PipeWire kimenetnél a bitstream (passthrough, "
                                 "Dolby Digital) csak akkor megy át, ha a HDMI-kimeneten a "
                                 "rendszerben engedélyezve van (pavucontrol → Kimeneti eszközök → "
@@ -412,6 +506,8 @@ class SettingsDialog(QDialog):
         self.backend_cb.currentIndexChanged.connect(lambda _i: self._fill_devices())
         self.spdif_cb.setChecked(settings.value("audio/passthrough", False, type=bool))
         self.ac3_cb.setChecked(settings.value("audio/ac3_encode", False, type=bool))
+        self.multi_cb.setChecked(settings.value("audio/multichannel_pcm", False, type=bool))
+        self.atmos_cb.setChecked(settings.value("audio/atmos_passthrough", False, type=bool))
         self.follow_cb.setChecked(settings.value("audio/follow_system_volume", True, type=bool))
         self.soundbar_ask_cb.setChecked(settings.value("audio/soundbar_ask", True, type=bool))
         enabled = settings.value("audio/spdif_codecs", ",".join(c for c, _n in SPDIF_CODECS))
@@ -642,6 +738,8 @@ class SettingsDialog(QDialog):
         s.setValue("audio/device", self.device_cb.currentData() or "auto")
         s.setValue("audio/passthrough", self.spdif_cb.isChecked())
         s.setValue("audio/ac3_encode", self.ac3_cb.isChecked())
+        s.setValue("audio/multichannel_pcm", self.multi_cb.isChecked())
+        s.setValue("audio/atmos_passthrough", self.atmos_cb.isChecked())
         s.setValue("audio/follow_system_volume", self.follow_cb.isChecked())
         s.setValue("audio/soundbar_ask", self.soundbar_ask_cb.isChecked())
         s.setValue("audio/track_pref", self.track_cb.currentData())
@@ -650,6 +748,10 @@ class SettingsDialog(QDialog):
         s.setValue("normalize/target", self.target_sp.value())
         s.setValue("normalize/rg_preamp", self.preamp_sp.value())
         s.setValue("volume/max", self.max_vol_sp.value())
+        s.setValue("audio/soundbar_volume", self.bar_vol_cb.isChecked())
+        s.setValue("volume/soundbar_max", self.bar_max_sp.value())
+        s.setValue("options/soundbar_osd", self.bar_osd_cb.isChecked())
+        s.setValue("options/skip_failed", self.skip_cb.isChecked())
         s.setValue("audio/safe_switch", self.safe_cb.isChecked())
         s.setValue("audio/spdif_codecs",
                    ",".join(k for k, cb in self.codec_cbs.items() if cb.isChecked()))
@@ -659,4 +761,9 @@ class SettingsDialog(QDialog):
         s.setValue("log/console", self.log_console_cb.isChecked())
         s.setValue("options/dblclick_whole_album", self.whole_rb.isChecked())
         s.setValue("appearance/theme", "light" if self.theme_sw.isChecked() else "dark")
+        if self.scan_start_cb is not None:
+            s.setValue("library/scan_on_start", self.scan_start_cb.isChecked())
+            s.setValue("library/list_covers", self.list_covers_cb.isChecked())
+            s.setValue("covers/auto_search", self.auto_covers_cb.isChecked())
+            s.setValue("library/allow_delete", self.allow_delete_cb.isChecked())
         super().accept()

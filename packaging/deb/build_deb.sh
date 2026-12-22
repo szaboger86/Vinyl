@@ -32,7 +32,8 @@ rm -f "$DIST_DIR"/*.deb
 
 # --- program ---
 for f in main.py app_version.py app_paths.py app_log.py; do cp -a "$PROJECT_DIR/$f" "$APP_DIR/"; done
-for d in library player ui; do cp -a "$PROJECT_DIR/$d" "$APP_DIR/"; done
+# tests: az Eszközök → Önellenőrzés futtatja
+for d in library player ui tests; do cp -a "$PROJECT_DIR/$d" "$APP_DIR/"; done
 
 # --- ikonok (hicolor): a program saját rajzából (ui/icons.py) ---
 ICON_TMP="$(mktemp -d)"

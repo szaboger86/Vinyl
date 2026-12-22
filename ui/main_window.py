@@ -7,7 +7,7 @@ import random
 import zlib
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QSize, Qt, QTimer
+from PySide6.QtCore import QBuffer, QByteArray, QFile, QIODevice, QPoint, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QGuiApplication,
     QAction,
@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QMenuBar,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QStyle,
     QStyleOptionSlider,
@@ -58,9 +59,11 @@ from library.scanner import rescan_files
 from library.storage import StorageRegistry
 from library.tags import is_writable
 from library.wishlist import Wishlist
-from library.worker import ScanWorker
+from library.worker import CoverSearchWorker, ScanWorker
 from player.engine import MPV_ERROR, Player
-from player.hdmi import alsa_device_for
+from player.diagnose import output_blocker
+from player.hdmi import SinkWatcher, alsa_device_for, pipewire_hdmi_name
+from player.soundbar import SoundbarVolume
 
 try:
     from player.spectrum import SpectrumAnalyzer
@@ -73,12 +76,17 @@ from ui.about_dialog import AboutDialog
 from ui.audio_popup import AudioOutputPopup
 from ui.equalizer_panel import EqualizerPanel, EqualizerWindow
 from ui.folder_tree import fill_tree
+from ui.osd import VolumeOsd
+from ui.self_test import SelfTestWindow, self_test_available
+from ui.sound_check import SoundCheckWindow
+from ui.toast import Toast
 from ui.icons import app_icon
 from ui.info_panel import InfoPanel
 from ui.notifier import TrackNotifier
 from ui.playlist_widget import PlaylistList
 from ui.track_table import ROLE_TRACKS, TrackList, split_mka_name, tracks_from_label
 from ui.settings_dialog import BACKENDS, SettingsDialog, audio_output_args
+from ui.cover_manager import CoverManagerWindow
 from ui.storage_window import StorageWindow
 from ui.tag_editor import TagEditor, TagEditorDialog
 from ui.library_folders import LibraryFoldersPanel
@@ -186,6 +194,9 @@ def letter_tile(text: str, size: int) -> QPixmap:
     return _tile_cache[key]
 
 
+SKIP_FAILED_DELAY = 1000  # ms: hibás fájl után ennyi idő múlva jön a következő szám
+
+
 def fmt_time(seconds: float) -> str:
     seconds = int(round(seconds or 0))
     h, rest = divmod(seconds, 3600)
@@ -232,11 +243,15 @@ class MainWindow(QMainWindow):
         self.folders_panel: LibraryFoldersPanel | None = None  # csak amíg a Beállítások nyitva
         self.settings_dialog: SettingsDialog | None = None
         self.storage_window: StorageWindow | None = None  # első megnyitáskor jön létre
+        self.cover_window: CoverManagerWindow | None = None  # első megnyitáskor jön létre
+        self.cover_worker: CoverSearchWorker | None = None  # borítók keresése az interneten
         self.tag_dialog: TagEditorDialog | None = None
         self._scan_state = (False, "", 0, 0)  # (fut-e, felirat, kész, összes) – a Beállításoknak
         self.current_artist: str | None = None
         self.settings = app_settings()
         self.muted = self.settings.value("muted", False, type=bool)
+        self.soundbar: SoundbarVolume | None = None  # a soundbar saját hangereje (közvetlen módban)
+        self._output_fallback = False
         self._migrate_settings()
         self.query = ""  # a szűrősáv aktuális szövege
         self._badge_paths: list[str] = []
@@ -260,6 +275,9 @@ class MainWindow(QMainWindow):
         self._soundbar_waiting = False    # a soundbar-kérdés után várunk a lejátszás indításával
         self._soundbar_confirmed = False  # a program futása alatt egyszer kérdezünk rá
         self._output_fallback = False     # a mentett kimenet nem nyílt meg: ideiglenesen az automatikus szól
+        self._failed_in_row = 0           # egymás után ennyi szám nem volt lejátszható
+        self.sound_check: SoundCheckWindow | None = None  # „Miért nem szól?”, első megnyitáskor jön létre
+        self.self_test: SelfTestWindow | None = None  # Önellenőrzés, első megnyitáskor jön létre
         self._auto_next = False           # igaz, ha a szám magától ért véget (nem kérdezünk rá)
         self.shuffle = self.settings.value("shuffle", False, type=bool)
         self.repeat = self.settings.value("repeat", False, type=bool)
@@ -334,12 +352,20 @@ class MainWindow(QMainWindow):
             p.duration_changed.connect(self._on_duration)
             p.playing_changed.connect(self._on_playing_changed)
             p.track_ended.connect(self._on_track_ended)
-            p.failed.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
+            p.failed.connect(self._on_play_failed)
             p.bitstream_failed.connect(lambda msg: self.statusBar().showMessage(msg, 15000))
-            p.output_status.connect(lambda msg: self.statusBar().showMessage(msg, 0) if msg
-                                    else self.statusBar().clearMessage())
+            p.output_status.connect(self._output_status)
             p.output_failed.connect(self._audio_output_failed)
             p.safety_pause.connect(lambda msg: self.statusBar().showMessage(msg, 20000))
+            self.soundbar = SoundbarVolume(p, self.settings, self)
+            self.soundbar.changed.connect(self._soundbar_changed)
+            self.sink_watcher = SinkWatcher(self)
+            self.sink_watcher.changed.connect(self._configure_soundbar)
+            self.osd_toast = Toast(self)
+            self.output_toast = Toast(self)
+            self.osd = VolumeOsd(lambda text: self.osd_toast.show_message(text, "info", 1500), self)
+            self.soundbar.remote_changed.connect(self._soundbar_remote)
+            self.soundbar.message.connect(lambda msg: self.statusBar().showMessage(msg, 10000))
             p.set_volume(self.vol_slider.value())
             p.set_muted(self.muted)
             self.eq_panel.changed.connect(p.set_equalizer)
@@ -355,9 +381,13 @@ class MainWindow(QMainWindow):
                 f"({MPV_ERROR})")
 
         self._build_status_bar()
+        if self.player:
+            self._configure_soundbar()
         self._restore_queue()
         self._set_view(self.view, reload=False)
         self.reload_library()
+        if self.settings.value("library/scan_on_start", False, type=bool):
+            QTimer.singleShot(1500, self._scan_on_start)
         QTimer.singleShot(2000, self._fill_missing_durations)
         if self.settings.value("viz/docked", False, type=bool):
             self._dock_viz()  # legutóbb dokkolva maradt: úgy indul
@@ -433,12 +463,22 @@ class MainWindow(QMainWindow):
         eq_action = QAction("Equalizer…", self)
         eq_action.triggered.connect(self._open_equalizer)
         tools_menu.addAction(eq_action)
+        sound_action = QAction("Miért nem szól?…", self)
+        sound_action.triggered.connect(self._open_sound_check)
+        tools_menu.addAction(sound_action)
         storage_action = QAction("Zenék tárolása…", self)
         storage_action.triggered.connect(self._open_storage)
         tools_menu.addAction(storage_action)
+        covers_action = QAction("Borítókezelő…", self)
+        covers_action.triggered.connect(self._open_cover_manager)
+        tools_menu.addAction(covers_action)
         tag_action = QAction("Tag szerkesztő…", self)
         tag_action.triggered.connect(self._open_tag_dialog)
         tools_menu.addAction(tag_action)
+        if self_test_available():
+            test_action = QAction("Önellenőrzés…", self)
+            test_action.triggered.connect(self._open_self_test)
+            tools_menu.addAction(test_action)
         tools_menu.addSeparator()
         settings_action = QAction("Beállítások…", self)
         settings_action.setShortcut(QKeySequence("Ctrl+,"))
@@ -726,6 +766,12 @@ class MainWindow(QMainWindow):
             return
         self._start_scan(None)
 
+    def _scan_on_start(self) -> None:
+        """Beállítások → Zenetár → „Gyűjtemény frissítése induláskor”: csendes újraolvasás."""
+        if self.worker is None and self.library.folders():
+            LOG.info("Gyűjtemény frissítése induláskor")
+            self._start_scan(None)
+
     def _fill_missing_durations(self) -> None:
         """Induláskor: ha vannak hossz nélküli MKA-k (a címkeolvasó nem látja), a háttérben pótoljuk."""
         if self.worker is not None or not self.library.folders():
@@ -770,7 +816,10 @@ class MainWindow(QMainWindow):
         if self.folders_panel:
             self.folders_panel.refresh()
         self._refresh_storage_window()
+        self._refresh_cover_window()
         self._show_scan_state(False, f"Zenetár beolvasása – {msg[0].lower()}{msg[1:]}")
+        if self.settings.value("covers/auto_search", False, type=bool):
+            self._start_cover_search()
 
     def _scan_folder_started(self, path: str) -> None:
         self._scan_folder = path
@@ -800,6 +849,80 @@ class MainWindow(QMainWindow):
     def _refresh_storage_window(self) -> None:
         if self.storage_window is not None and self.storage_window.isVisible():
             self.storage_window.refresh()
+
+    # ---------- borítókezelő ----------
+    def _open_cover_manager(self) -> None:
+        """Eszközök → Borítókezelő: az albumok borítóállapota, letöltés, csere, törlés."""
+        if self.cover_window is None:
+            self.cover_window = CoverManagerWindow(self.library, self.settings, self)
+            self.cover_window.covers_changed.connect(self._covers_changed)
+            self.cover_window.auto_requested.connect(self._start_cover_search)
+            self.cover_window.auto_stop_requested.connect(self._stop_cover_search)
+            if self.cover_worker is not None:
+                self.cover_window.set_auto_state(True, "Keresés…")
+        self.cover_window.show()  # a megjelenéskor frissül
+        self.cover_window.raise_()
+        self.cover_window.activateWindow()
+
+    def _refresh_cover_window(self) -> None:
+        if self.cover_window is not None and self.cover_window.isVisible():
+            self.cover_window.refresh()
+
+    def _covers_changed(self) -> None:
+        """Borító került a lemezre vagy a Lomtárba: a listák és a borítók frissítése."""
+        forget_covers()
+        _cover_cache.clear()
+        self.reload_library()
+
+    def _start_cover_search(self) -> None:
+        """Borítók keresése a borító nélküli albumokhoz (beolvasás után vagy a Borítókezelőből)."""
+        if self.cover_worker is not None:
+            return
+        if self.worker is not None:
+            if self.cover_window is not None:
+                self.cover_window.set_auto_state(False, "A borítókeresés a zenetár beolvasása után "
+                                                    "indítható.", "warning")
+            return
+        self.cover_worker = CoverSearchWorker()
+        self.cover_worker.progress.connect(self._cover_search_progress)
+        self.cover_worker.finished_search.connect(self._cover_search_finished)
+        if self.cover_window is not None:
+            self.cover_window.set_auto_state(True, "Keresés indul…")
+        self.cover_worker.start()
+
+    def _stop_cover_search(self) -> None:
+        if self.cover_worker is not None:
+            self.cover_worker.stop()
+            if self.cover_window is not None:
+                self.cover_window.set_auto_state(True, "Leállítás…")
+
+    def _cover_search_progress(self, done: int, total: int, album: str) -> None:
+        if self.cover_window is not None:
+            self.cover_window.set_auto_state(True, f"Borítókeresés: {done} / {total}\n{album}")
+
+    def _cover_search_finished(self, stats) -> None:
+        self.cover_worker.wait()
+        self.cover_worker = None
+        parts = [f"{stats.saved} letöltve"]
+        if stats.not_found:
+            parts.append(f"{stats.not_found} nincs találat")
+        if stats.failed:
+            parts.append(f"{stats.failed} kimaradt (legközelebb újra)")
+        msg = "Borítók: " + ", ".join(parts)
+        if stats.offline:
+            msg += " (megszakadt: nincs hálózat)"
+        LOG.info(msg)
+        if stats.saved or stats.not_found or stats.failed or stats.offline:
+            self.statusBar().showMessage(msg, 10000)
+        if stats.saved:
+            self._covers_changed()
+        if self.cover_window is not None:
+            # piros: megszakadt (nincs hálózat); borostyán: volt kihagyott album;
+            # fehér: csak „nincs találat” volt; zöld: minden megvan
+            kind = ("error" if stats.offline else "warning" if stats.failed
+                    else "neutral" if stats.not_found and not stats.saved else "success")
+            self.cover_window.set_auto_state(False, msg, kind)
+            self._refresh_cover_window()
 
     # ---------- tagszerkesztő ----------
     def _edit_tags(self, paths: list[str], skipped: int = 0) -> None:
@@ -939,7 +1062,17 @@ class MainWindow(QMainWindow):
         album, sample = item.data(ICON_KEY)
         return QIcon(cover_for(album, LIST_ICON, sample))
 
+    def _list_covers(self) -> bool:
+        """Beállítások → Zenetár: látszanak-e a képek a bal oldali Előadó/Album listában."""
+        return self.settings.value("library/list_covers", True, type=bool)
+
     def _start_icon_loading(self, lst, loader) -> None:
+        on = self._list_covers()
+        lst.setIconSize(QSize(LIST_ICON, LIST_ICON) if on else QSize(0, 0))
+        if not on:
+            self._icon_target = None
+            self._icon_timer.stop()
+            return
         self._icon_target = (lst, loader)
         self._icon_timer.start()
 
@@ -1005,7 +1138,9 @@ class MainWindow(QMainWindow):
         self.artist_list.blockSignals(True)
         self.artist_list.clear()
         for name, n_albums in self.library.artists(self.query):
-            item = QListWidgetItem(QIcon(letter_tile(name, LIST_ICON)), name)
+            item = QListWidgetItem(name)
+            if self._list_covers():
+                item.setIcon(QIcon(letter_tile(name, LIST_ICON)))
             item.setData(Qt.UserRole, name)
             item.setData(ICON_KEY, name)
             item.setToolTip(f"{n_albums} album")
@@ -1025,7 +1160,9 @@ class MainWindow(QMainWindow):
         self.album_list.blockSignals(True)
         self.album_list.clear()
         for album, artist, year, n, _dur, sample in self.library.all_albums(self.query):
-            item = QListWidgetItem(QIcon(letter_tile(album, LIST_ICON)), f"{album}\n{artist}")
+            item = QListWidgetItem(f"{album}\n{artist}")
+            if self._list_covers():
+                item.setIcon(QIcon(letter_tile(album, LIST_ICON)))
             item.setData(Qt.UserRole, (artist, album, year))
             item.setData(ICON_KEY, (album, sample))
             item.setToolTip(f"{n} szám")
@@ -1110,11 +1247,13 @@ class MainWindow(QMainWindow):
     def _show_album(self, artist: str, album: str) -> None:
         tracks = self.library.tracks(artist, album, self.query)
         total = sum(t[3] for t in tracks)
+        gone = self.library.missing_paths()
         rows = []
         for n, (no, title, track_artist, dur, path) in enumerate(tracks, 1):
             shown, extra = split_mka_name(path, title)
             rows.append({"no": f"{no or n:02d}", "title": shown, "extra": extra,
                          "tracks": tracks_from_label(extra), "time": fmt_time(dur), "path": path,
+                         "missing": path in gone,
                          "data": {"path": path, "title": title, "artist": track_artist,
                                   "album": album, "duration": dur}})
         self._show_rows(album, f"{artist} · {len(tracks)} szám · {fmt_time(total)}", rows)
@@ -1126,6 +1265,7 @@ class MainWindow(QMainWindow):
         directory = item.data(0, Qt.UserRole)
         self.current_dir = directory
         files, recursive = self.library.dir_tracks(directory, self.query)
+        gone = self.library.missing_paths()
         rows, total = [], 0.0
         for n, (no, title, artist, dur, path, fmt) in enumerate(files, 1):
             name = os.path.relpath(path, directory)
@@ -1135,6 +1275,7 @@ class MainWindow(QMainWindow):
                 shown = name  # nem MKA-nevezéktan: a fájlnév (almappával, ha van)
             rows.append({"no": f"{n:02d}", "title": shown, "extra": extra or str(fmt or ""),
                          "tracks": tracks_from_label(extra), "time": fmt_time(dur), "path": path,
+                         "missing": path in gone,
                          "data": {"path": path, "title": title, "artist": artist,
                                   "album": os.path.basename(os.path.dirname(path)), "duration": dur}})
         name = os.path.basename(directory) or directory
@@ -1330,9 +1471,35 @@ class MainWindow(QMainWindow):
                                  self.player.audio_devices() if self.player else [], self)
         popup.chosen.connect(self._apply_audio_output)
         popup.details_requested.connect(lambda: self._open_settings("Audió"))
+        popup.diagnose_requested.connect(self._open_sound_check)
         if not self.player:
             popup.setEnabled(False)
         popup.popup_above(self.audio_status)
+
+    def _open_sound_check(self) -> None:
+        if self.sound_check is None:
+            self.sound_check = SoundCheckWindow(self._sound_facts, self)
+        self.sound_check.show()
+        self.sound_check.raise_()
+        self.sound_check.activateWindow()
+
+    def _open_self_test(self) -> None:
+        if self.self_test is None:
+            self.self_test = SelfTestWindow(self)
+        self.self_test.show()
+        self.self_test.raise_()
+        self.self_test.activateWindow()
+
+    def _sound_facts(self) -> tuple[dict | None, dict, list[dict]]:
+        """A „Miért nem szól?” panel adatai: (lejátszó, soundbar, az mpv eszközlistája)."""
+        if not self.player:
+            return None, {"connected": False, "level": 0, "muted": False}, []
+        info = self.player.diagnostic_info()
+        info["direct_name"] = self.settings.value("audio/direct_name", "") if info["backend"] == "alsa" else ""
+        info["fallback"] = self._output_fallback
+        level, muted = self.soundbar.real
+        return (info, {"connected": self.soundbar.connected, "level": level, "muted": muted},
+                self.player.audio_devices())
 
     def _resolve_direct_device(self) -> None:
         """„Közvetlenül a soundbarra” módban az ALSA-eszközt a készülék neve alapján keressük
@@ -1353,7 +1520,7 @@ class MainWindow(QMainWindow):
         """„Audio kimenet: PipeWire – Eszköz · 44,1 kHz · 2 csat.” (az aktuális, tényleges kimenet)."""
         if not hasattr(self, "audio_status"):
             return
-        backend, device, _spdif, _ac3 = audio_output_args(self.settings)
+        backend, device, *_rest = audio_output_args(self.settings)
         if getattr(self, "_output_fallback", False):
             backend = device = "auto"
         info = self.player.output_info() if self.player else {}
@@ -1374,7 +1541,7 @@ class MainWindow(QMainWindow):
             parts.append(f"{info['channels']} csat.")
         if fmt.startswith("spdif-"):  # bitstream megy ki: mit kap az erősítő/soundbar
             codec = fmt[6:]
-            if codec == "ac3" and info.get("ac3"):
+            if codec == "ac3" and info.get("ac3") and not info.get("raw_bitstream"):
                 parts.append("Dolby Digital (AC3)")
             else:
                 parts.append(f"bitstream: {codec.upper()}")
@@ -1382,12 +1549,28 @@ class MainWindow(QMainWindow):
             parts.append("PCM (a bitstream nem ment át)")
         if getattr(self, "_output_fallback", False):
             parts[0] += " (tartalék)"
+        if self.soundbar and self.soundbar.connected and not self.soundbar.linked:
+            parts.append("Soundbar: némítva" if self.soundbar.muted else f"Soundbar: {self.soundbar.level}%")
         self.audio_status.setText("Audio kimenet: " + " · ".join(parts))
         self._update_volume_controls(info.get("volume_control", True), info.get("system_volume"))
 
     def _update_volume_controls(self, usable: bool, system_pct: int | None = None) -> None:
         """Közvetlen bitstream (passthrough) kimenetnél a hangerő és a némítás nem működik: inaktív."""
-        for w in (self.vol_slider, self.mute_btn):
+        bar = self.soundbar
+        if bar and (bar.linked or self.player.external_volume):  # a csúszka magát a soundbart állítja
+            for w in (self.vol_slider, self.mute_btn, self.vol_label):
+                w.setEnabled(bar.controllable)
+            self._update_mute_button()
+            if not bar.linked:
+                tip = "A soundbar most nem érhető el a hálózaton: használd a távirányítót."
+            elif not bar.controllable:
+                tip = (f"A soundbar hangereje: {bar.level}%. Nyers Dolby hang közben csak a "
+                       "távirányítóval állítható.")
+            else:
+                tip = f"A soundbar hangereje: {bar.level}%"
+            self.vol_slider.setToolTip(tip)
+            return
+        for w in (self.vol_slider, self.mute_btn, self.vol_label):
             w.setEnabled(usable)
         if usable:
             self.vol_slider.setToolTip(
@@ -1395,9 +1578,49 @@ class MainWindow(QMainWindow):
             self._update_mute_button()
         else:
             tip = ("Bitstream (passthrough) kimenetnél a hangerőt a soundbaron vagy az erősítőn "
-                   "kell állítani. Dolby Digital (AC3) módban a program hangereje működik.")
+                   "kell állítani: a fájl hangja változatlanul megy ki.")
             self.vol_slider.setToolTip(tip)
             self.mute_btn.setToolTip(tip)
+
+    def _soundbar_changed(self) -> None:
+        """A soundbar hangereje, némítása vagy elérhetősége változott: a csúszka követi."""
+        bar = self.soundbar
+        external = bar.linked or self.player.external_volume
+        s = self.vol_slider
+        s.blockSignals(True)
+        s.setRange(0, bar.limit if external else 100)
+        if not s.isSliderDown():
+            s.setValue(bar.level if external else self.settings.value("volume", 65, type=int))
+        s.blockSignals(False)
+        # a korlát fölé a távirányítóval lehet menni: a felirat ilyenkor is a valódi értéket írja
+        self.vol_label.setText(f"{bar.level if external and not s.isSliderDown() else s.value()}%")
+        self._update_audio_status()
+        self._refresh_gain_display()
+
+    def _soundbar_remote(self, percent: int, muted: bool) -> None:
+        if self.settings.value("options/soundbar_osd", True, type=bool):
+            self.osd.show_volume(percent, muted)
+
+    def _configure_soundbar(self) -> None:
+        """„Közvetlenül a soundbarra” módban a csúszka a soundbart állítja (ha nincs kikapcsolva).
+        Linux hangrendszernél, ha az a soundbarra szól, csak a visszajelzés él: ott más programok is
+        szólnak, ezért a csúszka a Vinyl saját hangereje marad."""
+        st = self.settings
+        backend = "auto" if self._output_fallback else st.value("audio/backend", "auto")
+        if backend == "alsa":
+            name = st.value("audio/direct_name", "")
+        else:
+            device = "auto" if self._output_fallback else st.value("audio/device", "auto") or "auto"
+            name = pipewire_hdmi_name(self.player.audio_devices(), device.partition("/")[2])
+        self.sink_watcher.set_active(backend != "alsa")
+        self.soundbar.configure(name or "", st.value("volume/soundbar_max", 50, type=int),
+                                self._slider_controls_bar())
+
+    def _slider_controls_bar(self) -> bool:
+        st = self.settings
+        return bool(st.value("audio/backend", "auto") == "alsa" and not self._output_fallback
+                    and st.value("audio/direct_name", "")
+                    and st.value("audio/soundbar_volume", True, type=bool))
 
     def _apply_volume_settings(self) -> None:
         """Rendszerhangerő-követés, hangerő-kiegyenlítés, hangerőkorlát, biztonsági szünet."""
@@ -1419,9 +1642,31 @@ class MainWindow(QMainWindow):
         self._resolve_direct_device()
         self._apply_volume_settings()
         self._output_fallback = False
+        if not self._slider_controls_bar():
+            self._configure_soundbar()  # a program előbb vegye vissza a hangerőt, mint hogy megszólal
         self.player.set_audio_output(*audio_output_args(self.settings))
+        self._configure_soundbar()
         self._update_audio_status()
         self._refresh_gain_display()
+
+    def _output_blocker(self) -> str:
+        """A program neve, amely a beállított közvetlen (ALSA) kimenetet foglalja; különben üres."""
+        backend, device, *_rest = audio_output_args(self.settings)
+        if backend != "alsa" or self._output_fallback:
+            return ""
+        return output_blocker(device, self.player.audio_devices())
+
+    def _output_status(self, msg: str) -> None:
+        """Kimenetváltás közbeni állapot toastban; ha más program foglalja a kimenetet, megnevezzük."""
+        if not msg:  # megnyílt, vagy a hibaablak következik
+            self.output_toast.dismiss()
+            return
+        blocker = self._output_blocker()
+        if blocker:
+            msg = (f"A kimenetet most ez használja: {blocker}. Állítsd le ott a hangot, "
+                   "és a Vinyl átveszi…")
+        # próbánként (1–3 mp) megújul; ha közben mást indítanak, magától eltűnik
+        self.output_toast.show_message(msg, "warning" if blocker else "info", 4000)
 
     def _audio_output_failed(self) -> None:
         """A lejátszó az újrapróbálások után sem tudta megnyitni az új kimenetet."""
@@ -1430,10 +1675,16 @@ class MainWindow(QMainWindow):
         LOG.warning("A beállított audio kimenet nem nyílt meg")
         # a beállítást NEM írjuk felül, és magától sem szól tovább: a soundbar lehet, hogy csak
         # ki van kapcsolva, ilyenkor egy váratlan hangszórós lejátszás rosszabb, mint a csend
-        box = QMessageBox(QMessageBox.Warning, "Audio kimenet",
-                          "A beállított audio kimenet nem nyitható meg.\n\n"
-                          "Ha soundbarra vagy erősítőre szól, ellenőrizd, hogy be van-e kapcsolva, "
-                          "majd próbáld újra.", QMessageBox.NoButton, self)
+        blocker = self._output_blocker()
+        if blocker:
+            text = (f"A kimenetet most más program használja: {blocker}.\n\n"
+                    "Közvetlen módban egyszerre csak egy program szólhat. Állítsd le ott a hangot, majd "
+                    "próbáld újra, vagy válts a Linux hangrendszerére: azon együtt is szólhatnak.")
+        else:
+            text = ("A beállított audio kimenet nem nyitható meg.\n\n"
+                    "Ha soundbarra vagy erősítőre szól, ellenőrizd, hogy be van-e kapcsolva, "
+                    "majd próbáld újra.")
+        box = QMessageBox(QMessageBox.Warning, "Audio kimenet", text, QMessageBox.NoButton, self)
         retry = box.addButton("Újrapróbálás", QMessageBox.AcceptRole)
         fallback = box.addButton("Váltás a Linux hangrendszerre", QMessageBox.ActionRole)
         box.addButton("Mégse", QMessageBox.RejectRole)
@@ -1444,7 +1695,9 @@ class MainWindow(QMainWindow):
         elif box.clickedButton() is fallback:
             # csak erre a futásra: a mentett kimenet marad, a következő indításkor újra azzal próbál
             self._output_fallback = True
-            self.player.set_audio_output("auto", "auto", *audio_output_args(self.settings)[2:])
+            self._configure_soundbar()
+            self.player.set_audio_output("auto", "auto", *audio_output_args(self.settings)[2:],
+                                         reason="a beállított kimenet nem nyílt meg")
             self.player.resume_after_failure()  # ugyanarról a pontról, nem elölről
             self.statusBar().showMessage(
                 "Ideiglenesen a Linux hangrendszer szól; a beállított kimenet megmaradt.", 10000)
@@ -1462,6 +1715,7 @@ class MainWindow(QMainWindow):
         if self.worker is None:
             self._scan_state = (False, "", 0, 0)  # a korábbi eredmény már nem érdekes
         self._show_scan_state(*self._scan_state)
+        covers_before = self._list_covers()
         accepted = dialog.exec()
         self.folders_panel = self.settings_dialog = None  # az ablakkal együtt megszűnnek
         if accepted:
@@ -1472,6 +1726,8 @@ class MainWindow(QMainWindow):
             theme = self.settings.value("appearance/theme", "dark")
             if theme != style.THEME:
                 self.change_theme(theme)
+            if self._list_covers() != covers_before:
+                self.reload_library()
 
     # ---------- equalizer: a középső rész aljára dokkolva vagy külön ablakban ----------
     def _set_eq_docked(self, docked: bool) -> None:
@@ -1606,6 +1862,9 @@ class MainWindow(QMainWindow):
         if self.worker:
             self.worker.stop()
             self.worker.wait()
+        if self.cover_worker:
+            self.cover_worker.stop()
+            self.cover_worker.wait()  # legfeljebb az épp futó letöltés idejéig vár
         # bezáráskor a listák már ne kérdezzenek az (épp lezárt) adatbázisból
         self._icon_timer.stop()
         for w in (self.artist_list, self.album_list, self.folder_tree, self.album_grid):
@@ -1621,6 +1880,9 @@ class MainWindow(QMainWindow):
         if self.analyzer:
             self.analyzer.shutdown()
         if self.player:
+            self.sink_watcher.set_active(False)
+            self.soundbar.shutdown(wait=True)
+            self.osd.shutdown()
             self.player.shutdown()
         self.library.close()
         super().closeEvent(event)
@@ -1767,7 +2029,7 @@ class MainWindow(QMainWindow):
         vol = QHBoxLayout()
         self.mute_btn = QPushButton()
         self.mute_btn.setObjectName("flat")
-        self.mute_btn.clicked.connect(lambda: self.set_muted(not self.muted))
+        self.mute_btn.clicked.connect(lambda: self.set_muted(not self._shown_muted()))
         vol.addWidget(self.mute_btn)
         self.vol_slider = ClickSlider(Qt.Horizontal)
         self.vol_slider.setRange(0, 100)
@@ -1775,8 +2037,14 @@ class MainWindow(QMainWindow):
         self.vol_slider.setFixedWidth(90)
         self.vol_slider.valueChanged.connect(self._volume_changed)
         vol.addWidget(self.vol_slider)
+        self.vol_label = QLabel(f"{self.vol_slider.value()}%")  # közvetlen módban a soundbar értéke
+        self.vol_label.setObjectName("dim")
+        self.vol_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.vol_label.setFixedWidth(self.vol_label.fontMetrics().horizontalAdvance("100%") + 6)
+        self.vol_slider.valueChanged.connect(lambda v: self.vol_label.setText(f"{v}%"))
+        vol.addWidget(self.vol_label)
         volw = QWidget()
-        volw.setFixedWidth(150)
+        volw.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
         volw.setLayout(vol)
         row.addWidget(volw)
         self._update_mute_button()
@@ -1791,6 +2059,12 @@ class MainWindow(QMainWindow):
             self.viz_canvas.update()
 
     def _volume_changed(self, value: int) -> None:
+        if self.soundbar and self.soundbar.linked:
+            self.soundbar.set_level(value)
+            if self.soundbar.muted:
+                self.set_muted(False)
+            self.vol_slider.setToolTip(f"A soundbar hangereje: {value}%")
+            return
         self.settings.setValue("volume", value)
         if self.player:
             self.player.set_volume(value)
@@ -1798,7 +2072,14 @@ class MainWindow(QMainWindow):
             self.set_muted(False)
         self._refresh_gain_display()
 
+    def _shown_muted(self) -> bool:
+        return self.soundbar.muted if self.soundbar and self.soundbar.linked else self.muted
+
     def set_muted(self, muted: bool) -> None:
+        if self.soundbar and self.soundbar.linked:
+            self.soundbar.set_muted(muted)
+            self._update_mute_button()
+            return
         self.muted = muted
         self.settings.setValue("muted", muted)
         if self.player:
@@ -1807,8 +2088,9 @@ class MainWindow(QMainWindow):
         self._refresh_gain_display()
 
     def _update_mute_button(self) -> None:
-        self.mute_btn.setText("🔇" if self.muted else "🔊")
-        self.mute_btn.setToolTip("Némítás feloldása" if self.muted else "Némítás")
+        muted = self._shown_muted()
+        self.mute_btn.setText("🔇" if muted else "🔊")
+        self.mute_btn.setToolTip("Némítás feloldása" if muted else "Némítás")
 
     # ---------- lejátszás ----------
     def play_tracks(self, tracks: list[dict], start: int) -> None:
@@ -1967,7 +2249,80 @@ class MainWindow(QMainWindow):
                               "Címkék szerkesztése… (egyelőre csak MP3)")
         edit.setEnabled(bool(mp3))
         edit.triggered.connect(lambda: self._edit_tags(mp3, len(paths) - len(mp3)))
+        gone_set = self.library.missing_paths()
+        gone = [p for p in paths if p in gone_set]
+        present = [p for p in paths if p not in gone_set]
+        if gone or self.settings.value("library/allow_delete", False, type=bool):
+            menu.addSeparator()
+        if gone:
+            menu.addAction(f"Eltűnt számok kivétele a tárból ({len(gone)})").triggered.connect(
+                lambda: self._remove_missing(gone))
+        if self.settings.value("library/allow_delete", False, type=bool):
+            trash = menu.addAction("Áthelyezés a Lomtárba…")
+            trash.setEnabled(bool(present))
+            trash.triggered.connect(lambda: self._trash_tracks(present))
         menu.exec(source.viewport().mapToGlobal(pos))
+
+    # ---------- eltűnt számok, törlés a Lomtárba ----------
+    def _remove_missing(self, paths: list[str]) -> None:
+        """Az eltűntként jelölt számok kivétele a tárból (a lemezen úgysincsenek meg)."""
+        n = self.library.remove_tracks(paths)
+        LOG.info("Eltűnt számok kivéve a tárból: %d", n)
+        self._library_files_changed()
+        self.statusBar().showMessage(f"{n} eltűnt szám kikerült a tárból.", 6000)
+
+    def _trash_tracks(self, paths: list[str]) -> None:
+        """Gyorsmenü → Áthelyezés a Lomtárba: megerősítés után a fájlok a Lomtárba kerülnek,
+        és kikerülnek a tárból és a lejátszási listáról. A most szóló számhoz nem nyúl."""
+        playing = self.queue[self.queue_index]["path"] if 0 <= self.queue_index < len(self.queue) else None
+        skipped_playing = playing in paths
+        paths = [p for p in paths if p != playing]
+        if not paths:
+            QMessageBox.information(self, "Áthelyezés a Lomtárba",
+                                    "A most szóló számot nem lehet a Lomtárba helyezni.")
+            return
+        names = "\n".join(f"•  {os.path.basename(p)}" for p in paths[:12])
+        if len(paths) > 12:
+            names += f"\n…és még {len(paths) - 12} fájl"
+        text = (f"Biztosan a Lomtárba helyezed ezt a(z) {len(paths)} fájlt?\n\n{names}\n\n"
+                "A fájlok kikerülnek a zenetárból és a lejátszási listáról; a Lomtárból "
+                "visszaállíthatók.")
+        if skipped_playing:
+            text += "\n\nA most szóló számot kihagyom."
+        box = QMessageBox(QMessageBox.Warning, "Áthelyezés a Lomtárba", text,
+                          QMessageBox.Yes | QMessageBox.Cancel, self)
+        box.button(QMessageBox.Yes).setText("Áthelyezés a Lomtárba")
+        box.button(QMessageBox.Cancel).setText("Mégse")
+        box.setDefaultButton(QMessageBox.Cancel)
+        if box.exec() != QMessageBox.Yes:
+            return
+        done, failed = [], []
+        for p in paths:
+            (done if QFile.moveToTrash(p) else failed).append(p)
+        if done:
+            self.library.remove_tracks(done)
+            gone = set(done)
+            rows = [i for i, t in enumerate(self.queue) if t.get("path") in gone]
+            if rows:
+                self._playlist_remove(rows)
+            self._library_files_changed()
+        LOG.info("Lomtárba helyezve: %d fájl, sikertelen: %d", len(done), len(failed))
+        self.statusBar().showMessage(f"{len(done)} fájl a Lomtárba került.", 6000)
+        if failed:
+            more = f"\n…és még {len(failed) - 12}" if len(failed) > 12 else ""
+            QMessageBox.warning(
+                self, "Áthelyezés a Lomtárba",
+                f"{len(failed)} fájlt nem sikerült a Lomtárba helyezni (pl. nincs írási jog, "
+                "vagy a meghajtón nincs Lomtár):\n\n"
+                + "\n".join(os.path.basename(p) for p in failed[:12]) + more)
+
+    def _library_files_changed(self) -> None:
+        """Számok kerültek ki a tárból: borító-gyorsítótár, listák, tárolási ablak frissítése."""
+        forget_covers()
+        _cover_cache.clear()
+        self.reload_library()
+        self._refresh_storage_window()
+        self._refresh_cover_window()
 
     # ---------- sorrend: kevert / ismétlés ----------
     def _rebuild_order(self, current: int) -> None:
@@ -2065,7 +2420,8 @@ class MainWindow(QMainWindow):
             self._rebuild_order(i)
         self.queue_index = i
         t = self.queue[i]
-        self.player.play(t["path"])
+        # ha a soundbar hangereje elérhető, előbb biztonságos szintre áll, és csak utána indul
+        self.soundbar.prepare(lambda: self.player.play(t["path"]))
         if self.analyzer:
             self.analyzer.load(t["path"])
             self.visualizer.start()
@@ -2122,6 +2478,8 @@ class MainWindow(QMainWindow):
         self.play_tracks(tracks, row)
 
     def _on_position(self, pos: float) -> None:
+        if pos > 0:
+            self._failed_in_row = 0
         self.time_left.setText(fmt_time(pos))
         if self._duration and not self._seeking:
             self.seek_slider.setValue(int(pos / self._duration * 1000))
@@ -2201,6 +2559,29 @@ class MainWindow(QMainWindow):
         self.play_btn.setText("⏸" if playing else "▶")
         if playing:
             self.visualizer.start()
+
+    def _on_play_failed(self, message: str, bad_file: bool) -> None:
+        """Nem szólalt meg a szám. Hibás fájlnál (ha be van kapcsolva) rövid várakozás után a
+        következő jön; ha a kimenettel van baj, nem, mert az sem szólalna meg."""
+        name = ""
+        if 0 <= self.queue_index < len(self.queue):
+            name = self.queue[self.queue_index]["title"]
+        skip = bad_file and self.settings.value("options/skip_failed", True, type=bool)
+        if not skip:
+            self.statusBar().showMessage(f"{message} ({name})" if name and bad_file else message, 6000)
+            return
+        self._failed_in_row += 1
+        if self._failed_in_row >= len(self.queue):  # körbeért: a listában semmi sem játszható le
+            self._failed_in_row = 0
+            self.statusBar().showMessage("A lejátszási lista egyik száma sem játszható le.", 15000)
+            return
+        self.statusBar().showMessage(f"Hibás fájl, átugorva: {name}", 8000)
+        QTimer.singleShot(SKIP_FAILED_DELAY, lambda i=self.queue_index: self._skip_failed(i))
+
+    def _skip_failed(self, index: int) -> None:
+        # ha közben a felhasználó mást indított, nem szólunk bele
+        if self.player and self.player.is_idle and self.queue_index == index:
+            self._on_track_ended()
 
     def _on_track_ended(self) -> None:
         self._auto_next = True

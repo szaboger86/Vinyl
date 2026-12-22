@@ -59,6 +59,14 @@ def cover_for_track(track_path: str) -> str | None:
     return find_cover(os.path.dirname(track_path))
 
 
+def album_dir(track_path: str) -> str:
+    """Az album mappája: a szám mappája, CD1/Disc 2 almappánál a fölötte lévő (közös) mappa."""
+    directory = os.path.dirname(track_path)
+    if _DISC_DIR.match(os.path.basename(directory)):
+        return os.path.dirname(directory)
+    return directory
+
+
 def find_artist_cover(directories: list[str], roots: list[str]) -> str | None:
     """Előadókép (cover_artist.jpg): az előadó albummappáiban és az azok fölötti mappákban
     keresi, de legfeljebb a felvett gyökérmappáig (azt már nem nézi: az nem egy előadóé)."""

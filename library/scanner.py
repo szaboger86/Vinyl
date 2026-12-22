@@ -154,7 +154,7 @@ def _store_track(conn, path: str, folder_id: int, t: dict, st: os.stat_result) -
              album_artist=excluded.album_artist, group_artist=excluded.group_artist,
              album=excluded.album, title=excluded.title, track_no=excluded.track_no,
              disc_no=excluded.disc_no, year=excluded.year, duration=excluded.duration,
-             format=excluded.format, mtime=excluded.mtime, size=excluded.size""",
+             format=excluded.format, mtime=excluded.mtime, size=excluded.size, missing=0""",
         (path, folder_id, t["artist"], t["album_artist"], t["group_artist"],
          t["album"], t["title"], t["track_no"], t["disc_no"], t["year"],
          t["duration"], t["format"], st.st_mtime, st.st_size),
@@ -190,12 +190,14 @@ def scan_folder(
     stats = ScanStats()
     conn = lib.conn
     files = find_audio_files(root)
-    known, no_length, unknown = {}, set(), set()
-    for path, mtime, size, duration, group in conn.execute(
-        "SELECT path, mtime, size, duration, group_artist FROM tracks WHERE folder_id = ?",
+    known, no_length, unknown, was_missing = {}, set(), set(), set()
+    for path, mtime, size, duration, group, missing in conn.execute(
+        "SELECT path, mtime, size, duration, group_artist, missing FROM tracks WHERE folder_id = ?",
         (folder_id,)
     ):
         known[path] = (mtime, size)
+        if missing:
+            was_missing.add(path)
         if not duration:  # korábban hossz nélkül került be (pl. MKA): újra megpróbáljuk
             no_length.add(path)
         # korábban előadó nélkül került be, de a mappanévből már kiolvasható: újraolvassuk
@@ -218,6 +220,8 @@ def scan_folder(
         if known.get(path) == (st.st_mtime, st.st_size) and path not in unknown and (
                 path not in no_length or Path(path).suffix.lower() not in (".mka", ".mkv")):
             stats.unchanged += 1
+            if path in was_missing:  # visszakerült a lemezre (pl. újra felcsatolt mappa)
+                conn.execute("UPDATE tracks SET missing = 0 WHERE path = ?", (path,))
         else:
             t = read_tags(Path(path), root)
             if not t["readable"]:
@@ -229,10 +233,11 @@ def scan_folder(
         if progress and (i % 20 == 0 or i == total):
             progress(i, total, path)
 
-    # ami eltűnt a lemezről, azt töröljük a tárból (megszakításnál nem)
+    # ami eltűnt a lemezről, azt a tárban megjelöljük (megszakításnál nem); a felületen
+    # halványan, „Eltűnt” címkével látszik, és a gyorsmenüből vehető ki a tárból
     if not stopped:
-        for path in set(known) - seen:
-            conn.execute("DELETE FROM tracks WHERE path = ?", (path,))
+        for path in set(known) - seen - was_missing:
+            conn.execute("UPDATE tracks SET missing = 1 WHERE path = ?", (path,))
             stats.removed += 1
     conn.commit()
     return stats

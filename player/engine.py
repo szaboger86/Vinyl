@@ -7,7 +7,6 @@ import json
 import locale
 import logging
 import math
-import re
 import shutil
 import subprocess
 import time
@@ -15,6 +14,7 @@ import time
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
 import app_log
+from player.hdmi import hw_paths
 
 LOG = logging.getLogger("vinyl.player")
 
@@ -39,6 +39,7 @@ AO_FAIL_LIMIT, AO_FAIL_WINDOW = 5, 5.0
 # kb. 5 mp tétlenség után engedi el, addig az ALSA „foglalt” hibát ad
 SWITCH_RETRIES = {"alsa": 10, "default": 2}
 SWITCH_RETRY_DELAY = 1000  # ms
+STATE_LOG_DELAY = 300  # ms: ennyi nyugalom után kerül a naplóba az új hangállapot (váltáskor több lépésben változik)
 SWITCH_WATCH = 2000  # ms: ennyi idő után kell megnyílnia az új kimenetnek, különben újrapróbáljuk
 
 
@@ -47,7 +48,7 @@ class Player(QObject):
     duration_changed = Signal(float)   # mp
     playing_changed = Signal(bool)     # True = szól, False = szünet/megállt
     track_ended = Signal()             # a szám magától végigért
-    failed = Signal(str)               # nem sikerült lejátszani
+    failed = Signal(str, bool)         # nem sikerült lejátszani: üzenet, a fájl hibás-e (nem a kimenet)
     output_changed = Signal()          # az audio kimenet (ao, formátum) megváltozott
     bitstream_failed = Signal(str)     # a passthrough / AC3 kimenet nem nyílt meg: PCM-re váltott
     _ao_failing = Signal()             # belső: az mpv szálából a főszálra
@@ -65,8 +66,10 @@ class Player(QObject):
         # ezeknek az mpv létrehozása előtt kell létezniük: az mpv szála azonnal hívja a figyelőket
         self._closed = False  # leállítás után minden lekérdezés biztonságos alapértéket ad
         self.volume = 100
-        self._out_args: tuple[str, str, str, bool] | None = None  # a legutóbb beállított kimenet
+        self._out_args: tuple[str, str, str, bool, bool] | None = None  # a legutóbb beállított kimenet
         self._ac3 = False         # Dolby Digital (AC3) kódolás bekapcsolva
+        self._multi_wanted = False  # a többcsatornás hang tömörítetlen PCM-ként menjen (csak ALSA)
+        self._multi = False       # ez most érvényben van
         self._output = ("auto", "auto", "", False)  # a kért kimenet (a visszaváltáshoz)
         self._bitstream_off = False  # a bitstream hibakörbe futott: ideiglenesen PCM
         self._ao_errors: list[float] = []
@@ -82,10 +85,28 @@ class Player(QObject):
         self._switch_failed.connect(self._schedule_retry)
         self._rg_loaded.connect(self._set_rg_gain)
         self._resume: tuple[str, float] | None = None  # kimenetváltás közbeni szám: (fájl, pozíció)
+        self._resume_sent = False    # az új kimenethez a szám újratöltése már elindult
+        self._fallback_reason = ""   # miért nem a beállított kimenet szól (a hívó adja meg)
+        self._logged_state = ""
+        self._state_timer = QTimer(self)
+        self._state_timer.setSingleShot(True)
+        self._state_timer.setInterval(STATE_LOG_DELAY)
+        self._state_timer.timeout.connect(self._log_state)
+        self.output_changed.connect(self._state_timer.start)  # az mpv szálából a főszálra
+        self._file_loaded = False    # az utoljára indított fájl betöltődött (lassú lemeznél ez idő)
+        self._watch_timer = QTimer(self)
+        self._watch_timer.setSingleShot(True)
+        self._watch_timer.setInterval(SWITCH_WATCH)
+        self._watch_timer.timeout.connect(self._check_output_opened)
         self._retries_left = 0
         self._failed_resume: tuple[str, float] | None = None
         self._retry_pending = False
+        self._path = ""              # az utoljára indított fájl
+        self._last_error = ("", "")  # az utolsó indítás hibája: (üzenet, fájl)
         self._muted = False
+        self.external_volume = False  # a hangerőt a soundbar szabályozza: a program nem halkít
+        self._trim, self._trim_muted = 1.0, False  # … kivéve a kiegészítő halkítást (set_trim)
+        self._chain_stale = False    # menet közben átírt érték (hangerő, EQ): az `af` még a régit tartalmazza
         self._eq_in_chain = False    # az EQ szűrői benne vannak az mpv aktuális láncában
         self._eq_state: tuple[list[float], float] | None = None  # (sávok dB, előerősítő dB)
         self._norm = ("off", -18.0, 0.0)  # hangerő-kiegyenlítés: (mód, cél LUFS, ReplayGain előerősítés dB)
@@ -94,6 +115,8 @@ class Player(QObject):
         self._track_pref = "auto"   # többsávos fájlnál: auto | multi (legtöbb csatorna) | stereo (legkevesebb)
         self._cap = 100              # hangerőkorlát: a csúszka 100%-a ennyi %-nak felel meg
         self._safe_switch = True     # passthrough módba váltáskor szünet
+        self._hold = False           # a szám szünetben töltődik, amíg ki nem derül, nyers bitstream-e
+        self._raw_announced = False  # az aktuális nyers bitstream miatt már volt biztonsági szünet
         self._follow_system = True   # AC3 módban a rendszer (PipeWire-sink) hangerejének követése
         self._sys_gain = 1.0         # a követett sink lineáris erősítése (1.0 = nincs / nem követjük)
         self._sys_pct: int | None = None
@@ -113,6 +136,7 @@ class Player(QObject):
         self._mpv.observe_property("idle-active", self._on_pause)
         self._mpv.observe_property("current-ao", self._on_output)
         self._mpv.observe_property("audio-out-params", self._on_output)
+        self._mpv.observe_property("audio-params", self._on_output)
         self._mpv.event_callback("end-file")(self._on_end)
         self._mpv.event_callback("file-loaded")(self._on_loaded)
 
@@ -126,13 +150,16 @@ class Player(QObject):
             self.duration_changed.emit(float(value))
 
     def _on_pause(self, _name, _value) -> None:
-        if not self._closed:
+        if not self._closed and not self._hold:  # a betöltés alatti átmeneti szünet nem számít
             self.playing_changed.emit(self.is_playing)
 
     def _on_output(self, name, value) -> None:
         if not self._closed:
             LOG.debug("Kimenet változott: %s = %s", name, value)
-            if name == "current-ao" and value and self._resume:
+            # csak az újratöltés utáni megnyitás számít: a beállítások átírása közben az mpv egy
+            # pillanatra más eszközt is megnyithat
+            if (name == "current-ao" and value and self._resume and self._resume_sent
+                    and self._mpv.current_ao):
                 LOG.info("Az új kimenet megnyílt: %s", value)
                 self._resume = None
                 self.output_status.emit("")
@@ -176,7 +203,9 @@ class Player(QObject):
         """A fájl betöltődött: ReplayGain az AC3 módhoz, majd mit talált benne az mpv."""
         if self._closed:
             return
+        self._file_loaded = True
         self._pick_preferred_track()
+        self._raw_check()
         self._rg_loaded.emit(self._compute_rg())
         self.tracks_changed.emit()
         if not LOG.isEnabledFor(logging.INFO):
@@ -204,12 +233,21 @@ class Player(QObject):
             LOG.info("A szám végigért")
             self.track_ended.emit()
         elif reason == b"error":
-            if self._resume and b"audio output" in (info.get("file_error") or b""):
+            # ha a kimenet nem nyílt meg, a fájl jó: a következő szám sem szólalna meg
+            bad_file = b"audio output" not in (info.get("file_error") or b"")
+            if bad_file:
+                self._resume = None  # nincs mit újrapróbálni
+            if self._hold and not self._resume:  # be sem töltődött: a szünet ne ragadjon be
+                self._hold = False
+                self._mpv.pause = False
+            if self._resume:
                 LOG.warning("A kimenet nem nyílt meg (próbák hátra: %d)", self._retries_left)
                 self._switch_failed.emit()  # nem hiba még: újrapróbáljuk
                 return
             LOG.error("A fájl nem játszható le: %s", info)
-            self.failed.emit("A fájl nem játszható le.")
+            text = "A fájl nem játszható le." if bad_file else "A hangkimenet nem nyitható meg."
+            self._last_error = (text, self._path)
+            self.failed.emit(text, bad_file)
         else:
             LOG.debug("A lejátszás véget ért: %s", reason)
 
@@ -248,9 +286,17 @@ class Player(QObject):
         if self._closed:
             return
         LOG.info("Lejátszás: %s", path)
-        self._resume = None  # új szám: a függőben lévő kimenet-újrapróbálás érvénytelen
-        self._mpv.pause = False
+        self._path, self._last_error = path, ("", "")
+        # új szám: a függőben lévő újrapróbálás érvénytelen. Az indítást ugyanúgy felügyeljük, mint a
+        # kimenetváltást, mert foglalt eszköznél az mpv akár egy percig némán áll
+        self._resume, self._resume_sent, self._file_loaded = (path, 0.0), True, False
+        self._failed_resume = None
+        self._retries_left = SWITCH_RETRIES.get(self._output[0], SWITCH_RETRIES["default"])
+        self._hold = self._raw_possible()
+        self._mpv.pause = self._hold
+        self._refresh_chain()
         self._mpv.play(path)
+        self._watch_output()
 
     def toggle_pause(self) -> None:
         if not self._closed and not self._mpv.idle_active:
@@ -258,33 +304,124 @@ class Player(QObject):
 
     def stop(self) -> None:
         if not self._closed:
+            self._resume = None
             self._mpv.stop()
 
     def seek(self, seconds: float) -> None:
         if not self._closed and not self._mpv.idle_active:
             self._mpv.seek(seconds, reference="absolute")
 
+    # ---------- nyers bitstream: biztonsági szünet ----------
+    # Ha a szám kodekje szerepel a passthrough-listában (pl. AC3), változatlanul megy a soundbarra,
+    # AC3-kódolás mellett is: ilyenkor a program hangereje, az EQ és a kiegyenlítés sem hat rá.
+    # Ez csak a betöltés után derül ki, ezért addig szünetben tartjuk, hogy ne szólaljon meg.
+    def _raw_possible(self) -> bool:
+        """Előfordulhat-e, hogy egy szám nyersen megy ki, és kell-e miatta biztonsági szünet."""
+        return bool(self._safe_switch and not (self.external_volume and self._trim >= 1)
+                    and not self._bitstream_off
+                    and self._output[0] == "alsa" and self._out_args and self._out_args[2])
+
+    def _is_raw_codec(self, codec: str) -> bool:
+        spdif = self._out_args[2].split(",") if self._out_args else []
+        return codec in spdif or (codec == "dts" and "dts-hd" in spdif)
+
+    def _raw_check(self) -> None:
+        """A fájl betöltődött (vagy sávot váltott): nyers bitstreamnél szünet marad, különben indul.
+
+        Egymást követő nyers számoknál csak az elsőnél áll meg."""
+        held, self._hold = self._hold, False
+        track = next((t for t in self.audio_tracks() if t["selected"]), None)
+        raw = bool(track and self._raw_possible() and self._is_raw_codec(track["codec"]))
+        stop = raw and not self._raw_announced
+        self._raw_announced = raw
+        if stop:
+            self._mpv.pause = True
+            LOG.info("Biztonsági szünet: nyers bitstream (%s)", track["codec"])
+            self.playing_changed.emit(False)
+            self.safety_pause.emit(
+                f"{track['codec'].upper()} nyersen megy a soundbarra: a program hangereje nem hat rá. "
+                "Állítsd be a hangerőt a soundbaron, majd folytasd (▶).")
+        elif held:
+            self._mpv.pause = False
+
     def set_volume(self, percent: int) -> None:
         self.volume = percent
         if not self._closed:
-            self._mpv.volume = self._effective_percent()
+            self._sync_mpv_volume()
             self._push_volume()
+
+    @property
+    def _own_volume(self) -> bool:
+        """A hangerőt (csúszka, rendszerhangerő, ReplayGain) a lánc `@vol` szűrője végzi, nem az mpv."""
+        return self._multi or (self._ac3 and not self._bitstream_off)
+
+    def _sync_mpv_volume(self) -> None:
+        """Az mpv saját hangereje és ReplayGain-je csak akkor hat, ha a `@vol` nem: együtt kétszer
+        halkítanának (AC3 módban a stereo PCM-et is)."""
+        own, mode = self._own_volume, self._norm[0]
+        self._mpv.volume = 100 if own else self._effective_percent()
+        self._mpv.replaygain = mode if mode in ("track", "album") and not own else "no"
 
     def set_muted(self, muted: bool) -> None:
         self._muted = muted
         if not self._closed:
-            self._mpv.mute = muted
+            self._mpv.mute = muted and not self.external_volume
             self._push_volume()
+
+    @property
+    def muted(self) -> bool:
+        return self._muted
+
+    def set_external_volume(self, on: bool) -> None:
+        """A hangerőt a soundbar szabályozza: a csúszka, a korlát, a némítás és a követett
+        rendszerhangerő itt nem hat (a kiegyenlítés és az EQ igen)."""
+        if on == self.external_volume or self._closed:
+            return
+        LOG.info("Hangerő: %s", "a soundbar szabályozza" if on else "a program szabályozza")
+        self.external_volume = on
+        self._update_system_follow()
+        self.set_muted(self._muted)
+        self.set_volume(self.volume)
+        self.output_changed.emit()
+
+    def set_trim(self, level: float, muted: bool = False) -> None:
+        """Halkítás a soundbar hangerején felül (csúszkaállásként, 0..1): Dolby-kódolásnál kell, mert
+        olyankor a soundbar a hálózatról nem állítható. Csak `external_volume` mellett hat."""
+        level = max(0.0, min(level, 1.0))
+        if (level, muted) != (self._trim, self._trim_muted):
+            self._trim, self._trim_muted = level, muted
+            self.set_volume(self.volume)
+
+    @property
+    def output_kind(self) -> str:
+        """Mi megy most a kimenetre: pcm · encoded (mi kódoljuk AC3-má) · raw (a fájl nyers
+        bitstreamje) · üres, ha semmi."""
+        if self._closed:
+            return ""
+        try:
+            out = str((self._mpv.audio_out_params or {}).get("format") or "")
+            source = str((self._mpv.audio_params or {}).get("format") or "")
+        except Exception:
+            return ""
+        if not out.startswith("spdif-"):
+            return "pcm" if out else ""
+        return "raw" if source.startswith("spdif-") else "encoded"
+
+    def software_level(self) -> float:
+        """A program mostani halkítása csúszkaállásként (0..1): csúszka × korlát × rendszerhangerő."""
+        return self._effective_percent() / 100 * min(self._sys_gain, 1.0) ** (1 / 3)
 
     def _volume_gain(self) -> float:
         """A csúszka értéke lineáris erősítésként (köbös görbe, mint az mpv saját hangerejénél)."""
-        if self._muted:
+        if self._muted and not self.external_volume:
             return 0.0
-        rg = self._rg_gain if self._ac3 and not self._bitstream_off else 1.0
+        rg = self._rg_gain if self._own_volume else 1.0
         return (max(self._effective_percent(), 0) / 100) ** 3 * self._sys_gain * rg
 
     def _effective_percent(self) -> float:
         """A csúszka értéke a hangerőkorláttal: 100%-nál is legfeljebb a korlát szerinti szint."""
+        if self.external_volume:
+            return 0.0 if self._trim_muted else 100.0 * self._trim
         return self.volume * self._cap / 100
 
     # ---------- a rendszerhangerő követése (AC3 mód) ----------
@@ -296,7 +433,7 @@ class Player(QObject):
 
     def _update_system_follow(self) -> None:
         backend, device = self._output[0], self._output[1]
-        active = (self._follow_system and self._ac3 and not self._bitstream_off
+        active = (self._follow_system and not self.external_volume and self._own_volume
                   and backend == "alsa" and shutil.which("pactl") is not None)
         sink = self._sink_for_alsa(device) if active else None
         self._sys_index = sink["index"] if sink else None
@@ -342,24 +479,10 @@ class Player(QObject):
             self.output_changed.emit()
 
     def _sink_for_alsa(self, device: str) -> dict | None:
-        """Az ALSA-eszközhöz (pl. alsa/hdmi:CARD=Generic,DEV=2) tartozó PipeWire-sink hangereje.
-
-        Az mpv HDMI-sorszáma nem azonos az ALSA hw-sorszámmal, ezért a leírás alapján (a
-        csatlakoztatott készülék neve) keressük meg a megfelelő plughw-eszközt."""
-        m = re.match(r"alsa/\w+:CARD=([^,]+),DEV=(\d+)", device or "")
-        if not m:
+        """Az ALSA-eszközhöz (pl. alsa/hdmi:CARD=Generic,DEV=2) tartozó PipeWire-sink hangereje."""
+        paths = hw_paths(device, self.audio_devices())
+        if not paths:
             return None
-        card, dev = m.group(1), int(m.group(2))
-        devices = self.audio_devices()
-        desc = next((d.get("description", "") for d in devices if d.get("name") == device), "")
-        hw = {dev}
-        if device.startswith("alsa/hdmi:") and desc:
-            prefix = desc.split("/")[0] + "/"
-            for d in devices:
-                n = re.match(rf"alsa/plughw:CARD={re.escape(card)},DEV=(\d+)$", d.get("name", ""))
-                if n and d.get("description", "").startswith(prefix):
-                    hw.add(int(n.group(1)))
-        paths = {f"hw:{card},{n}" for n in hw}
         try:
             out = subprocess.run(["pactl", "--format=json", "list", "sinks"], capture_output=True,
                                  text=True, timeout=2, check=False).stdout
@@ -374,11 +497,12 @@ class Player(QObject):
         return None
 
     def _push_volume(self) -> None:
-        """AC3 módban a hangerő a lánc `@vol` szűrőjén át érvényesül (futás közben, újraépítés nélkül)."""
-        if not (self._ac3 and not self._bitstream_off):
+        """Közvetlen (AC3 / többcsatornás PCM) módban a hangerő a lánc `@vol` szűrőjén át érvényesül (futás közben, újraépítés nélkül)."""
+        if not self._own_volume:
             return
         try:
             self._mpv.command("af-command", "vol", "volume", f"{self._volume_gain():.5f}", "volume@v")
+            self._chain_stale = True
         except Exception:
             LOG.debug("A @vol szűrő nem érhető el, a lánc újraépítése")
             self._apply_filters()  # a szűrő még nincs a láncban (pl. nem szól semmi): újraépítés
@@ -410,9 +534,17 @@ class Player(QObject):
             return
         LOG.info("Hangsáv váltása: #%s", track_id)
         try:
+            if self._raw_possible() and not self._mpv.pause:
+                self._hold = True  # a váltás alatt szünet, hogy nyers sáv ne szólaljon meg azonnal
+                self._mpv.pause = True
+            self._refresh_chain()
             self._mpv.aid = track_id
+            self._raw_check()
         except Exception as exc:
             LOG.warning("A hangsáv nem váltható (#%s): %s", track_id, exc)
+            if self._hold:
+                self._hold = False
+                self._mpv.pause = False
             return
         self.tracks_changed.emit()
 
@@ -457,8 +589,8 @@ class Player(QObject):
                  mode, target, rg_preamp)
         if self._closed:
             return
-        for name, value in (("replaygain", mode if mode in ("track", "album") else "no"),
-                            ("replaygain_preamp", float(rg_preamp)), ("replaygain_clip", False)):
+        self._sync_mpv_volume()
+        for name, value in (("replaygain_preamp", float(rg_preamp)), ("replaygain_clip", False)):
             try:
                 setattr(self._mpv, name, value)
             except Exception as exc:
@@ -525,6 +657,7 @@ class Player(QObject):
 
     def _eq_update(self, old, new) -> None:
         """Csak a megváltozott sávok / előerősítő átírása a futó láncban."""
+        self._chain_stale = True
         for i, (o, n) in enumerate(zip(old[0], new[0])):
             if o != n:
                 self._mpv.command("af-command", "eq", "g", f"{n:.2f}", f"equalizer@b{i}")
@@ -541,6 +674,12 @@ class Player(QObject):
                   for i, (freq, g) in enumerate(zip(EQ_BANDS, gains))]
         return f"@eq:lavfi=[{','.join(parts)}]"
 
+    def _refresh_chain(self) -> None:
+        """Új szám vagy hangsáv előtt: az mpv az `af` értékéből építi újra a láncot, ezért a menet
+        közben átírt hangerőt és EQ-t előbb beleírjuk – különben a régi, akár jóval hangosabb szólna."""
+        if self._chain_stale:
+            self._apply_filters()
+
     def _apply_filters(self) -> None:
         """Az mpv `af` szűrőlánca: equalizer, utána (ha be van kapcsolva) AC3-kódoló.
 
@@ -548,7 +687,7 @@ class Player(QObject):
         ac3 = self._ac3 and not self._bitstream_off
         # AC3 módban a hangerőt a kódoló előtt egy szűrő végzi (a kész bitstreamet már nem lehet
         # skálázni); a @vol címke miatt csúszkamozgatáskor nem kell újraépíteni a láncot
-        vol = f"@vol:lavfi=[volume@v={self._volume_gain():.5f}]" if ac3 else ""
+        vol = f"@vol:lavfi=[volume@v={self._volume_gain():.5f}]" if self._own_volume else ""
         mode, target, _pre = self._norm
         # menet közbeni hangosságnormalizálás (EBU R128); a loudnorm 192 kHz-et kér, ezért vissza 48-ra
         norm = (f"lavfi=[loudnorm=I={target:g}:LRA=11:TP=-1.5,aresample=48000]"
@@ -557,6 +696,7 @@ class Player(QObject):
         self._eq_in_chain = bool(eq)
         # az EQ a normalizálás után fut: különben a loudnorm visszaemelné az előerősítő halkítását
         chain = ",".join(f for f in (norm, eq, vol, AC3_ENCODER if ac3 else "") if f)
+        self._chain_stale = False
         try:
             self._mpv.af = chain
         except Exception as exc:  # a szűrő hibája ne állítsa meg a lejátszást
@@ -573,19 +713,24 @@ class Player(QObject):
             return []
 
     def set_audio_output(self, backend: str = "auto", device: str = "auto", spdif: str = "",
-                         ac3: bool = False) -> None:
+                         ac3: bool = False, multi: bool = False, reason: str = "") -> None:
         """Kimenet: backend (auto/pipewire/pulse/alsa), eszköz (mpv-név), passthrough-kodekek,
         és Dolby Digital (AC3) kódolás a többcsatornás hanghoz.
 
         Passthrough és AC3 együtt is mehet: a felsorolt kodekek (pl. AC3, E-AC3) változatlanul
         mennek át, a többi 3+ csatornás hang (DTS, többcsatornás PCM/FLAC) AC3-má kódolva.
+        multi: a többcsatornás hang tömörítetlen 5.1 / 7.1 PCM-ként megy (csak ALSA); ilyenkor nincs
+        AC3-kódolás, és a csatornakiosztást kifejezetten kérjük, mert az mpv magától stereóra keverne.
+        reason: ha ez csak tartalék kimenet, miért kell (a naplóba).
         Lejátszás közben is érvényes; az mpv újraindítja a hangkimenetet.
         """
         if self._closed:
             return
-        LOG.info("Audio kimenet beállítása: hangrendszer=%s · eszköz=%s · passthrough=%r · AC3=%s",
-                 backend, device, spdif, "be" if ac3 else "ki")
+        LOG.info("Audio kimenet beállítása: hangrendszer=%s · eszköz=%s · passthrough=%r · AC3=%s · "
+                 "többcsatornás PCM=%s", backend, device, spdif, "be" if ac3 else "ki", "be" if multi else "ki")
         self._output = (backend, device or "auto", spdif, ac3)
+        self._multi_wanted = multi
+        self._fallback_reason = reason
         self._bitstream_off = False  # új beállítás: újra megpróbálja
         self._ao_errors.clear()
         self._apply_output()
@@ -594,19 +739,28 @@ class Player(QObject):
         backend, device, spdif, ac3 = self._output
         if self._bitstream_off:
             spdif, ac3 = "", False
-        if ac3 and "ac3" not in spdif.split(","):  # a kódolt AC3-nak át kell mennie
-            spdif = ",".join(c for c in (spdif, "ac3") if c)
-        self._ac3 = ac3
-        args = (backend, device or "auto", spdif, ac3)
+        multi = self._multi_wanted and backend == "alsa"
+        ac3 = ac3 and not multi
+        was_own = self._own_volume
+        self._ac3, self._multi = ac3, multi
+        args = (backend, device or "auto", spdif, ac3, multi)
         changed = self._out_args is not None and args != self._out_args
         self._out_args = args
         # a szóló szám helyét még az átállítás ELŐTT megjegyezzük: ha az új kimenet nem nyílik
         # meg, az mpv azonnal hibával zárja a számot, és innen folytatjuk az újrapróbálásnál
         reload = changed and self._remember_position(backend)
-        self._apply_filters()
-        for name, value in (("ao", "" if backend == "auto" else backend),
-                            ("audio_device", device),
-                            ("audio_spdif", spdif)):
+        # a két hangerő átadásánál előbb az új halkít, csak utána szűnik meg a régi
+        if was_own and not self._own_volume:
+            self._sync_mpv_volume()
+            self._apply_filters()
+        else:
+            self._apply_filters()
+            self._sync_mpv_volume()
+        target = [("ao", "" if backend == "auto" else backend), ("audio_device", device)]
+        if backend == "alsa":  # előbb az eszköz: különben az ALSA alapértelmezett kimenete is megnyílna
+            target.reverse()
+        for name, value in (("audio_channels", "7.1,5.1,stereo" if multi else "auto-safe"),
+                            *target, ("audio_spdif", spdif)):
             try:
                 setattr(self._mpv, name, value)
             except Exception as exc:
@@ -615,12 +769,16 @@ class Player(QObject):
             if reload:
                 # a dekódert (PCM / passthrough) az mpv csak fájlmegnyitáskor választja ki, ezért
                 # kimenetváltás után a számot ugyanarról a pontról újratöltjük
+                self._raw_announced = False  # másik kimenet: a nyers bitstream előtt újra szünet kell
                 self._load_resume()
                 self._watch_output()
-                if self._safe_switch and spdif and not ac3 and backend == "alsa":
+                if (self._safe_switch and not self.external_volume and spdif and not ac3
+                        and backend == "alsa"):
                     # nyers bitstream (passthrough): a hangerőt csak a soundbar szabályozza, ezért
                     # szünet, hogy előbb le lehessen venni a hangerőt
+                    self._hold = False
                     self._mpv.pause = True
+                    self.playing_changed.emit(False)
                     LOG.info("Biztonsági szünet: bitstream (passthrough) kimenetre váltás")
                     self.safety_pause.emit("Passthrough: a lejátszás szünetel. Állítsd be a "
                                            "hangerőt a soundbaron, majd folytasd (▶).")
@@ -641,7 +799,7 @@ class Player(QObject):
         if not path:
             return False
         LOG.info("Kimenetváltás: a szám újratöltése a(z) %.1f. másodpercnél", pos or 0.0)
-        self._resume = (path, pos or 0.0)
+        self._resume, self._resume_sent = (path, pos or 0.0), False
         self._retries_left = SWITCH_RETRIES.get(backend, SWITCH_RETRIES["default"])
         return True
 
@@ -650,6 +808,11 @@ class Player(QObject):
             return
         path, pos = self._resume
         options = f"start={pos:.3f}" if pos else ""
+        self._refresh_chain()
+        if self._raw_possible() and not self._mpv.pause:
+            self._hold = True
+            self._mpv.pause = True
+        self._resume_sent, self._file_loaded = True, False
         self._mpv.command("loadfile", path, "replace", -1, options)
 
     def _schedule_retry(self) -> None:
@@ -693,7 +856,7 @@ class Player(QObject):
     def _watch_output(self) -> None:
         """Felügyelet: az mpv foglalt eszköznél néha hiba nélkül „beragad” (PCM-re visszaesik, de
         nem nyitja újra a kimenetet), ezért hibajel nélkül is újrapróbáljuk, ha nem nyílt meg."""
-        QTimer.singleShot(SWITCH_WATCH, self._check_output_opened)
+        self._watch_timer.start()
 
     def _check_output_opened(self) -> None:
         if self._closed or not self._resume or self._retry_pending:
@@ -706,6 +869,8 @@ class Player(QObject):
             LOG.info("Az új kimenet megnyílt: %s", self._mpv.current_ao)
             self._resume = None
             self.output_status.emit("")
+        elif not self._file_loaded:
+            self._watch_output()  # a fájl még töltődik (pl. felpörgő lemez): a kimenet nem hibás
         else:
             LOG.warning("Az új kimenet %d mp után sem nyílt meg, újrapróbálás", SWITCH_WATCH // 1000)
             self._schedule_retry()
@@ -717,7 +882,9 @@ class Player(QObject):
         path, pos = self._failed_resume
         self._failed_resume = None
         LOG.info("Folytatás a(z) %.1f. másodperctől a visszaállított kimeneten", pos)
-        self._mpv.pause = False
+        self._hold = self._raw_possible()
+        self._mpv.pause = self._hold
+        self._refresh_chain()
         self._mpv.command("loadfile", path, "replace", -1, f"start={pos:.3f}" if pos else "")
 
     def retry_failed_output(self) -> None:
@@ -756,19 +923,76 @@ class Player(QObject):
         rg_db = db(self._rg_gain) if self._norm[0] in ("track", "album") else 0.0
         system_db = db(self._sys_gain) if self._sub is not None else None
         eq_pre = self._eq_state[1] if self._eq_state else 0.0
-        total = (None if self._muted or vol_db == float("-inf")
+        muted = self._muted and not self.external_volume
+        total = (None if muted or vol_db == float("-inf")
                  else vol_db + rg_db + (system_db or 0.0) + eq_pre)
         # az Equalizer sávjai a spektrum kijelzéséhez: [(középfrekvencia Hz, erősítés dB)]
         eq_bands = list(zip(EQ_BANDS, self._eq_state[0])) if self._eq_state else []
         return {"total_db": total, "volume_db": vol_db, "rg_db": rg_db, "system_db": system_db,
                 "eq_preamp_db": eq_pre, "eq_bands": eq_bands,
-                "system_pct": self._sys_pct, "muted": self._muted, "norm": self._norm[0],
+                "system_pct": self._sys_pct, "muted": muted, "norm": self._norm[0],
                 "target": self._norm[1]}
+
+    def diagnostic_info(self) -> dict:
+        """Minden, ami a „Miért nem szól?” panelhez kell a lejátszóról (player/diagnose.py)."""
+        gains, out = self.gain_info(), self.output_info()
+        track = next((t for t in self.audio_tracks() if t["selected"]), None)
+        paused = not self._closed and bool(self._mpv.pause)
+        return {
+            "idle": self.is_idle, "paused": paused, "retrying": self._resume is not None,
+            "safety_pause": paused and self._raw_announced and (self.position() or 0) < 1,
+            "error": self._last_error[0], "error_file": self._last_error[1],
+            "backend": self._output[0], "device": self._output[1], "ao": out["ao"],
+            "format": out["format"] or "", "rate": out["rate"], "channels": out["channels"],
+            "kind": self.output_kind, "bitstream_off": self._bitstream_off, "multi": self._multi,
+            "codec": f"{track['codec'].upper()} {track['layout']}".strip() if track else "",
+            "volume": self.volume, "cap": self._cap, "muted": self._muted,
+            "external": self.external_volume, "trim": self._trim, "trim_muted": self._trim_muted,
+            "system_db": gains["system_db"], "system_pct": gains["system_pct"],
+            "norm": gains["norm"], "rg_db": gains["rg_db"],
+            "eq_db": gains["eq_preamp_db"] if self._eq_state else None,
+        }
+
+    def audio_state(self) -> dict:
+        """Mi szól most ténylegesen: kimenet, hang fajtája, ki szabályozza a hangerőt, hat-e a
+        kiegyenlítés, és ha nem a beállított út szól, miért."""
+        info, kind = self.output_info(), self.output_kind
+        track = next((t for t in self.audio_tracks() if t["selected"]), None)
+        reasons = [self._fallback_reason] if self._fallback_reason else []
+        if self._bitstream_off:
+            reasons.append("a kimenet nem fogadta a bitstreamet, PCM megy helyette")
+        return {
+            "ao": info["ao"], "device": info["device"], "kind": kind, "format": info["format"] or "",
+            "rate": info["rate"], "channels": info["channels"],
+            "source": f"{track['codec'].upper()} {track['layout']}".strip() if track else "",
+            # a nyers bitstreamre sem a program hangereje, sem a kiegyenlítés nem hat
+            "volume": "zárolva" if kind == "raw" else "soundbar" if self.external_volume else "program",
+            "norm": self._norm[0] if kind != "raw" else "off",
+            "reason": "; ".join(reasons),
+        }
+
+    def _log_state(self) -> None:
+        """A tényleges hangállapot egy sorban a naplóba, valahányszor megváltozik."""
+        if self._closed:
+            return
+        s = self.audio_state()
+        if not s["ao"]:
+            return  # még nem nyílt meg, vagy két szám között vagyunk
+        kind = {"pcm": "PCM", "encoded": "Dolby Digital (a program kódolja)",
+                "raw": f"nyers bitstream ({s['format'].removeprefix('spdif-')})"}.get(s["kind"], "nincs hang")
+        text = (f"{s['source'] or '?'} → {kind} · {s['rate']} Hz · {s['channels']} csat. · kimenet: {s['ao']} "
+                f"({s['device']}) · hangerő: {s['volume']} · kiegyenlítés: {s['norm']}")
+        if s["reason"]:
+            text += f" · TARTALÉK: {s['reason']}"
+        if text != self._logged_state:
+            self._logged_state = text
+            LOG.log(logging.WARNING if s["reason"] else logging.INFO, "Hangállapot: %s", text)
 
     def output_info(self) -> dict:
         """A tényleges kimenet: ao, eszköz, mintavétel, csatornák, formátum (ami még nem ismert: None)."""
         info = {"system_volume": self._sys_pct, "volume_control": True, "ao": None, "device": None, "rate": None, "channels": None, "format": None,
-                "spdif": "", "ac3": self._ac3, "bitstream_off": self._bitstream_off}
+                "spdif": "", "ac3": self._ac3, "bitstream_off": self._bitstream_off,
+                "raw_bitstream": False}
         if self._closed:
             return info
         try:
@@ -779,12 +1003,13 @@ class Player(QObject):
             info["rate"] = params.get("samplerate")
             info["channels"] = params.get("channel-count")
             info["format"] = params.get("format")
+            source = (self._mpv.audio_params or {}).get("format") or ""  # a szűrők előtti hang
+            info["raw_bitstream"] = source.startswith("spdif-")
         except Exception:
             pass
-        # bitstreamnél (passthrough) a hangerő nem állítható; AC3 módban a @vol szűrő végzi
-        fmt = info["format"] or ""
-        info["volume_control"] = not fmt.startswith("spdif-") or (
-            self._ac3 and not self._bitstream_off and fmt == "spdif-ac3")
+        # nyers bitstreamnél (a fájl hangja változatlanul megy ki) a hangerő nem állítható; ha mi
+        # kódoljuk AC3-má, a kódoló előtti @vol szűrő végzi
+        info["volume_control"] = not info["raw_bitstream"]
         return info
 
     def shutdown(self) -> None:
@@ -792,5 +1017,7 @@ class Player(QObject):
             return
         LOG.info("A lejátszó leáll")
         self._stop_follow()
+        self._watch_timer.stop()
+        self._state_timer.stop()
         self._closed = True  # innentől semmi sem nyúl az mpv-hez
         self._mpv.terminate()

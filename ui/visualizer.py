@@ -156,7 +156,7 @@ class VizSource:
         A hangerőszabályzó szándékosan nincs benne: a sávoknak az EQ erősítését kell mutatniuk,
         hogy látsszon, ha túlvezérlik a jelet (torzítás). Az EQ-sávok csúcsszűrők (1 oktáv
         széles): a hatásuk 1 / (1 + (Δoktáv / 0,5)²) szerint csökken a középfrekvenciától."""
-        if not (self.follow_gain and self.player):
+        if not (self.follow_gain and self.player and self.analyzer):
             return [0.0] * n
         g = self.player.gain_info()
         key = (n, g["eq_preamp_db"], tuple(g["eq_bands"]))
