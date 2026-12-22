@@ -1245,6 +1245,7 @@ class MainWindow(QMainWindow):
         for w in (self.time_left, self.seek_slider, self.time_right):
             w.setVisible(not live)
         self.live_label.setVisible(live)
+        self.visualizer.set_live(live)
 
     def _radio_step(self, step: int) -> bool:
         """Előző/Következő rádiónál: a szomszédos állomás. Hamis, ha nem rádió van a sávon."""

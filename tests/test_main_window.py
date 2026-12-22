@@ -146,11 +146,13 @@ class MainWindowTest(AudioTestCase):
         w._radio_activated(w.radio_panel.stations[0])
         self.assertTrue(wait_until(lambda: m.path == "http://adas" and m.current_ao))
         self.assertEqual((len(w.queue), w.queue_index), (2, 0))
+        self.assertIn("Online rádiónál", w.visualizer.toolTip())
         w._play_index(1)
         self.assertTrue(wait_until(lambda: m.path == "masik.mp3" and m.current_ao))
         self.assertIsNone(w.radio_playing)
         self.assertFalse(w.player.is_live)
         self.assertFalse(w.seek_slider.isHidden())
+        self.assertNotIn("Online rádiónál", w.visualizer.toolTip())
         self.assertEqual(w.np_title.text(), "masik.mp3")
 
     def test_dead_station_does_not_start_the_queue(self) -> None:
