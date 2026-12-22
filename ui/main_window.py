@@ -55,7 +55,7 @@ from PySide6.QtWidgets import (
 import app_log
 from app_paths import CACHE_DIR, app_settings
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
-from library import playlist_file
+from library import duplicates, playlist_file
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
 from library.now_playing import NowPlaying
@@ -84,6 +84,7 @@ except ImportError:  # nincs QtDBus: az asztal médiavezérlője nélkül is meg
 from ui import style
 from ui.about_dialog import AboutDialog
 from ui.audio_popup import AudioOutputPopup
+from ui.duplicates_panel import DuplicatesPanel, DuplicatesWindow
 from ui.equalizer_panel import EqualizerPanel, EqualizerWindow
 from ui.folder_tree import fill_tree
 from ui.osd import VolumeOsd
@@ -1019,16 +1020,20 @@ class MainWindow(QMainWindow):
         self._show_panel_editor(True)
 
     def _show_panel_editor(self, show: bool) -> None:
-        """A szerkesztő idejére a jobb panel felső része nagyobb helyet kap; utána visszaáll."""
-        if show == (self.top_stack.currentIndex() == 1):
-            return
-        if show:
-            self._right_sizes = self.right_splitter.sizes()
+        self._show_on_top(self.panel_tag_editor if show else None)
+
+    def _show_on_top(self, widget: QWidget | None) -> None:
+        """Szerkesztő vagy duplikátumkereső a lejátszási lista helyén (None: vissza a listához).
+        Arra az időre a jobb panel felső része nagyobb helyet kap; utána visszaáll."""
+        was_list = self.top_stack.currentIndex() == 0
+        if widget is not None:
+            if was_list:
+                self._right_sizes = self.right_splitter.sizes()
+            self.top_stack.setCurrentWidget(widget)
             total = sum(self._right_sizes)
-            self.top_stack.setCurrentIndex(1)
-            if self.info_section.isVisible():
+            if was_list and self.info_section.isVisible():
                 self.right_splitter.setSizes([max(total - 140, 1), min(140, total)])
-        else:
+        elif not was_list:
             self.top_stack.setCurrentIndex(0)
             if getattr(self, "_right_sizes", None):
                 self.right_splitter.setSizes(self._right_sizes)
@@ -2319,6 +2324,12 @@ class MainWindow(QMainWindow):
         self.top_stack = QStackedWidget()
         self.top_stack.addWidget(top)
         self.top_stack.addWidget(self.panel_tag_editor)
+        self.duplicates_panel = DuplicatesPanel()
+        self.duplicates_panel.apply_requested.connect(self._apply_duplicates)
+        self.duplicates_panel.close_requested.connect(self._close_duplicates)
+        self.duplicates_panel.window_toggled.connect(self._toggle_duplicates_window)
+        self.top_stack.addWidget(self.duplicates_panel)
+        self.duplicates_window = DuplicatesWindow(self)
 
         bottom = QWidget()
         blay = QVBoxLayout(bottom)
@@ -2519,8 +2530,9 @@ class MainWindow(QMainWindow):
             self.playlist_list.addItem(f"{n:02d}   {t['title']}")
         if 0 <= self.queue_index < len(self.queue):
             self.playlist_list.setCurrentRow(self.queue_index)
-        for act in (self.save_playlist_action, self.clear_playlist_action):
+        for act in (self.save_playlist_action, self.duplicates_action, self.clear_playlist_action):
             act.setEnabled(bool(self.queue))
+        self._refresh_duplicates(force=True)
         self._save_queue()
         self._mpris_update()
 
@@ -2614,7 +2626,7 @@ class MainWindow(QMainWindow):
         """A lista fejlécének ☰ gombja; a menüje a gomb alatt, a jobb széléhez igazítva nyílik."""
         self.playlist_btn = QPushButton("☰")
         self.playlist_btn.setObjectName("flat")
-        self.playlist_btn.setToolTip("Lejátszólista betöltése, mentése, ürítése")
+        self.playlist_btn.setToolTip("Lejátszólista betöltése, mentése, duplikátumok, ürítés")
         self.playlist_btn.clicked.connect(self._open_playlist_menu)
         self.playlist_file_menu = QMenu(self)
         # nyitott menünél a gombra kattintás csak becsukja, nem nyitja ki rögtön újra
@@ -2624,9 +2636,11 @@ class MainWindow(QMainWindow):
         self.save_playlist_action = self.playlist_file_menu.addAction("Lejátszólista mentése…")
         self.save_playlist_action.triggered.connect(self._save_playlist)
         self.playlist_file_menu.addSeparator()
+        self.duplicates_action = self.playlist_file_menu.addAction("Duplikátumok eltávolítása…")
+        self.duplicates_action.triggered.connect(self._open_duplicates)
         self.clear_playlist_action = self.playlist_file_menu.addAction("Lista ürítése")
         self.clear_playlist_action.triggered.connect(self._playlist_clear)
-        for act in (self.save_playlist_action, self.clear_playlist_action):
+        for act in (self.save_playlist_action, self.duplicates_action, self.clear_playlist_action):
             act.setEnabled(False)  # üres listánál nincs mit
         return self.playlist_btn
 
@@ -2706,14 +2720,111 @@ class MainWindow(QMainWindow):
     def _replace_queue(self, tracks: list[dict]) -> None:
         """A lista cseréje lejátszás nélkül. Ha a most szóló szám az újban is benne van, onnan
         folytatódik; ha nincs, utána az új lista első száma jön."""
-        current = None
-        if self.player and not self.player.is_idle and self.radio_playing is None \
-                and 0 <= self.queue_index < len(self.queue):
-            current = self.queue[self.queue_index]["path"]
+        sounding = self._sounding_track()
+        current = sounding["path"] if sounding else None
         self.queue = list(tracks)
         self.queue_index = next((i for i, t in enumerate(tracks) if t["path"] == current), -1)
         self._rebuild_order(max(self.queue_index, 0))
         self._refresh_playlist()
+
+    def _sounding_track(self) -> dict | None:
+        """A lista épp szóló (vagy szüneteltetett) száma; None, ha semmi vagy a rádió szól."""
+        if self.player and not self.player.is_idle and self.radio_playing is None \
+                and 0 <= self.queue_index < len(self.queue):
+            return self.queue[self.queue_index]
+        return None
+
+    # ---------- duplikátumok ----------
+    def _open_duplicates(self) -> None:
+        """☰ → Duplikátumok eltávolítása: a többször szereplő számok közül a kiválasztott marad."""
+        self._dup_sounding = self._sounding_track()
+        groups = duplicates.find(self.queue, self._dup_sounding)
+        if not groups:
+            self.statusBar().showMessage("Nincs duplikátum a lejátszási listán (azonos előadó, cím "
+                                         "és album).", 6000)
+            return
+        self.duplicates_panel.load(groups)
+        self._show_duplicates()
+
+    def _show_duplicates(self) -> None:
+        """A lejátszási lista helyén, vagy (ha legutóbb azt választották) külön ablakban."""
+        windowed = self.settings.value("duplicates/window", False, type=bool)
+        panel, window = self.duplicates_panel, self.duplicates_window
+        panel.set_windowed(windowed)
+        if windowed:
+            window.box.addWidget(panel)
+            panel.show()
+            window.show()
+            window.raise_()
+            window.activateWindow()
+        else:
+            if self.top_stack.indexOf(panel) < 0:
+                self.top_stack.addWidget(panel)
+            self._show_on_top(panel)
+
+    def _close_duplicates(self) -> None:
+        self.duplicates_window.close()
+        if self.top_stack.currentWidget() is self.duplicates_panel:
+            self._show_on_top(None)
+
+    def _toggle_duplicates_window(self) -> None:
+        self._close_duplicates()
+        self.settings.setValue("duplicates/window",
+                               not self.settings.value("duplicates/window", False, type=bool))
+        self._show_duplicates()
+
+    def _refresh_duplicates(self, force: bool = False) -> None:
+        """Nyitott duplikátumkeresőnél: a lista (force) vagy a szóló szám változásának követése."""
+        if self.top_stack.currentWidget() is not self.duplicates_panel \
+                and not self.duplicates_window.isVisible():
+            return
+        sounding = self._sounding_track()
+        if not force and sounding is self._dup_sounding:
+            return
+        self._dup_sounding = sounding
+        groups = duplicates.find(self.queue, sounding)
+        if groups:
+            self.duplicates_panel.load(groups, keep_choices=True)
+        else:
+            self._close_duplicates()
+
+    def _apply_duplicates(self) -> None:
+        groups, files = self.duplicates_panel.groups, []
+        if self.duplicates_panel.trash_cb.isChecked():
+            files = self._after_duplicates(groups)[1]
+            if files and not self._confirm_trash(files):
+                return  # Mégse: vissza a választáshoz
+        self._close_duplicates()
+        self._remove_duplicates(groups, files)
+
+    def _after_duplicates(self, groups: list) -> tuple[list[dict], list[str]]:
+        """(a megmaradó lista, a Lomtárba tehető fájlok). A most szóló szám akkor is marad, ha
+        a lejátszás választás közben ért oda."""
+        sounding = self._sounding_track()
+        drop = [c.track for g in groups for c in g if not c.keep and c.track is not sounding]
+        ids = {id(t) for t in drop}
+        rest = [t for t in self.queue if id(t) not in ids]
+        return rest, duplicates.trashable(drop, rest)
+
+    def _remove_duplicates(self, groups: list, confirmed: list[str]) -> None:
+        """confirmed: a Lomtárba tételre jóváhagyott fájlok; ha közben változott a lejátszás,
+        csak az kerül oda, ami most is kivehető."""
+        rest, files = self._after_duplicates(groups)
+        current = self.queue[self.queue_index] if 0 <= self.queue_index < len(self.queue) else None
+        if current is not None and not any(t is current for t in rest):
+            # nem szól, és kikerült: a megtartott párja lép a helyére
+            current = next((c.track for g in groups if any(c.track is current for c in g)
+                            for c in g if c.keep), None)
+        n = len(self.queue) - len(rest)
+        self.queue = rest
+        self.queue_index = next((i for i, t in enumerate(rest) if t is current), -1)
+        self._rebuild_order(max(self.queue_index, 0))
+        self._refresh_playlist()
+        LOG.info("Duplikátumok: %d szám kikerült a lejátszási listáról", n)
+        self.statusBar().showMessage(f"{n} duplikátum kikerült a lejátszási listáról.", 6000)
+        files = [p for p in files if p in confirmed]
+        if files:
+            self._move_to_trash(files)
 
     def _playlist_menu(self, pos) -> None:
         menu = QMenu(self)
@@ -2798,21 +2909,28 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Áthelyezés a Lomtárba",
                                     "A most szóló számot nem lehet a Lomtárba helyezni.")
             return
-        names = "\n".join(f"•  {os.path.basename(p)}" for p in paths[:12])
+        if self._confirm_trash(paths, "A most szóló számot kihagyom." if skipped_playing else ""):
+            self._move_to_trash(paths)
+
+    def _confirm_trash(self, paths: list[str], note: str = "") -> bool:
+        # a mappa is látszik: az azonos nevű fájlok így különböztethetők meg
+        names = "\n".join(f"•  {os.path.join(*Path(p).parts[-2:])}" for p in paths[:12])
         if len(paths) > 12:
             names += f"\n…és még {len(paths) - 12} fájl"
         text = (f"Biztosan a Lomtárba helyezed ezt a(z) {len(paths)} fájlt?\n\n{names}\n\n"
                 "A fájlok kikerülnek a zenetárból és a lejátszási listáról; a Lomtárból "
                 "visszaállíthatók.")
-        if skipped_playing:
-            text += "\n\nA most szóló számot kihagyom."
+        if note:
+            text += f"\n\n{note}"
         box = QMessageBox(QMessageBox.Warning, "Áthelyezés a Lomtárba", text,
                           QMessageBox.Yes | QMessageBox.Cancel, self)
         box.button(QMessageBox.Yes).setText("Áthelyezés a Lomtárba")
         box.button(QMessageBox.Cancel).setText("Mégse")
         box.setDefaultButton(QMessageBox.Cancel)
-        if box.exec() != QMessageBox.Yes:
-            return
+        return box.exec() == QMessageBox.Yes
+
+    def _move_to_trash(self, paths: list[str]) -> None:
+        """Fájlok a Lomtárba; kikerülnek a tárból és a lejátszási listáról is."""
         done, failed = [], []
         for p in paths:
             (done if QFile.moveToTrash(p) else failed).append(p)
@@ -2958,6 +3076,7 @@ class MainWindow(QMainWindow):
         self.info_panel.show_track(t, self.library.track_by_path(t["path"]))
         self.time_left.setText("0:00")
         self.seek_slider.setValue(0)
+        self._refresh_duplicates()
 
     def toggle_play(self) -> None:
         if self.radio_playing is not None:
@@ -3099,6 +3218,7 @@ class MainWindow(QMainWindow):
         playing = self.player.is_playing if self.radio_playing is None \
             else self.radio_on and not self.player.is_paused
         self.play_btn.setText("⏸" if playing else "▶")
+        self._refresh_duplicates()
         self._mpris_update()
 
     def _on_playing_changed(self, playing: bool) -> None:
