@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QBuffer, QByteArray, QFile, QIODevice, QPoint, QSize, Qt, QTimer
+from PySide6.QtCore import QBuffer, QByteArray, QFile, QIODevice, QPoint, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QGuiApplication,
     QAction,
@@ -76,6 +76,10 @@ try:
 except ImportError as exc:  # nincs numpy: a vizualizáció nélkül is megy a program
     SpectrumAnalyzer = None
     SPECTRUM_ERROR = f"hiányzik a numpy ({exc})"
+try:
+    from ui.mpris import Mpris, metadata as mpris_metadata
+except ImportError:  # nincs QtDBus: az asztal médiavezérlője nélkül is megy a program
+    Mpris = None
 from ui import style
 from ui.about_dialog import AboutDialog
 from ui.audio_popup import AudioOutputPopup
@@ -287,6 +291,8 @@ class MainWindow(QMainWindow):
         self.query = ""  # a szűrősáv aktuális szövege
         self._badge_paths: list[str] = []
         self.notifier = Notifier(self)
+        self.mpris: Mpris | None = None   # az ablak felépítése után jön létre
+        self._mpris_cover = ("", "")      # (mihez tartozik, a borító fájlja)
         self._volume_note = QTimer(self)  # húzásnál, görgetésnél ne minden lépés küldjön értesítést
         self._volume_note.setSingleShot(True)
         self._volume_note.setInterval(120)
@@ -458,6 +464,8 @@ class MainWindow(QMainWindow):
         if self.settings.value("eq/docked", False, type=bool):
             self._dock_eq()
         self._build_tray()
+        if self.player and Mpris:
+            self._start_mpris()
 
     # ---------- felső sáv: menü + keresés ----------
     def _build_top_bar(self) -> None:
@@ -1217,6 +1225,7 @@ class MainWindow(QMainWindow):
         if is_slogan(title, st.name):
             title = ""
         st.now = title
+        self._mpris_update()
         self.np_artist.setText(title or st.genre)
         self.radio_side.station_changed(st)
         self.radio_panel.cards.viewport().update()
@@ -2062,6 +2071,68 @@ class MainWindow(QMainWindow):
         self.info_panel.refresh_style()
         self.radio_side.refresh_style()
 
+    # ---------- az asztal médiavezérlője (MPRIS) ----------
+    def _start_mpris(self) -> None:
+        self.mpris = Mpris(self._mpris_state, self.player.position, {
+            "raise": self._raise_window, "quit": self._quit, "next": self.next_track,
+            "previous": self.previous_track, "toggle": self.toggle_play, "stop": self._stop_playback,
+            "seek": self.player.seek, "volume": self._set_volume_ratio,
+            "shuffle": self.shuffle_btn.setChecked, "repeat": self.repeat_btn.setChecked}, self)
+        self.player.seeked.connect(self.mpris.seeked)
+        self.mpris.update()
+
+    def _mpris_update(self) -> None:
+        if self.mpris:
+            self.mpris.update()
+
+    def _mpris_state(self) -> dict:
+        p, st = self.player, self.radio_playing
+        t = self.queue[self.queue_index] if 0 <= self.queue_index < len(self.queue) else None
+        if st is not None:  # a leállított adás a ▶-re folytatódik: szünetnek látszik
+            status = "Playing" if self.radio_on and not p.is_paused else "Paused"
+            artist, _, title = st.now.partition(" – ")
+            key, length = f"radio:{st.key}:{st.now}", 0.0
+            fields = (title, artist, st.name) if title else (st.name, st.genre, "")
+        else:
+            status = "Playing" if p.is_playing else "Paused" if p.is_paused else "Stopped"
+            length = p.duration() or (t.get("duration") or 0 if t else 0)
+            key = f"{self.queue_index}:{t['path']}" if t else ""
+            fields = (t["title"], t["artist"], t["album"]) if t else ()
+        if key != self._mpris_cover[0]:
+            self._mpris_cover = (key, self._notification_cover())
+        cover = self._mpris_cover[1]
+        track_id = f"/org/vinyl/track/{zlib.crc32(key.encode()):08x}"
+        s = self.vol_slider
+        return {
+            "PlaybackStatus": status,
+            "Metadata": mpris_metadata(track_id, *fields, length,
+                                       QUrl.fromLocalFile(cover).toString(QUrl.FullyEncoded) if cover else "") if key else {},
+            "LoopStatus": "Playlist" if self.repeat else "None", "Shuffle": self.shuffle,
+            "Volume": 0.0 if self._shown_muted() else s.value() / max(s.maximum(), 1),
+            # a lista végén, ismétlés nélkül nincs következő: a gomb legyen inaktív
+            "CanGoNext": st is not None or (self.repeat and bool(self.order))
+            or self.order_pos + 1 < len(self.order),
+            "CanGoPrevious": bool(key), "CanPause": bool(key),
+            "CanPlay": bool(key or self.queue or self.track_list.count()),
+            "CanSeek": st is None and status != "Stopped" and length > 0,
+        }
+
+    def _set_volume_ratio(self, ratio: float) -> None:
+        if self.vol_slider.isEnabled():  # nyers bitstreamnél a program nem tud halkítani
+            self.vol_slider.setValue(round(ratio * self.vol_slider.maximum()))
+        self._mpris_update()
+
+    def _stop_playback(self) -> None:
+        if self.radio_playing is None:
+            self.player.stop()
+        elif self.radio_on:
+            self._stop_radio()
+
+    def _raise_window(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
     # ---------- értesítések ----------
     def _notification_cover(self) -> str:
         """A lejátszósávon lévő szám borítója vagy állomás képe fájlként (a gyorsítótár-mappában,
@@ -2137,9 +2208,7 @@ class MainWindow(QMainWindow):
         if self.isVisible() and not self.isMinimized():
             self.hide()
         else:
-            self.showNormal()
-            self.raise_()
-            self.activateWindow()
+            self._raise_window()
 
     def _tray_activated(self, reason) -> None:
         if reason == QSystemTrayIcon.Trigger:          # bal kattintás
@@ -2176,6 +2245,8 @@ class MainWindow(QMainWindow):
         self._volume_note.stop()
         self.now_playing.stop()
         self.notifier.shutdown()
+        if self.mpris:
+            self.mpris.shutdown()
         if self.worker:
             self.worker.stop()
             self.worker.wait()
@@ -2364,6 +2435,7 @@ class MainWindow(QMainWindow):
         self.vol_slider.setFixedWidth(90)
         self.vol_slider.valueChanged.connect(self._volume_changed)
         self.vol_slider.valueChanged.connect(lambda _v: self._volume_touched())
+        self.vol_slider.valueChanged.connect(lambda _v: self._mpris_update())
         vol.addWidget(self.vol_slider)
         self.vol_label = QLabel(f"{self.vol_slider.value()}%")  # közvetlen módban a soundbar értéke
         self.vol_label.setObjectName("dim")
@@ -2419,6 +2491,7 @@ class MainWindow(QMainWindow):
         muted = self._shown_muted()
         self.mute_btn.setText("🔇" if muted else "🔊")
         self.mute_btn.setToolTip("Némítás feloldása" if muted else "Némítás")
+        self._mpris_update()
 
     # ---------- lejátszás ----------
     def play_tracks(self, tracks: list[dict], start: int) -> None:
@@ -2439,6 +2512,7 @@ class MainWindow(QMainWindow):
         if 0 <= self.queue_index < len(self.queue):
             self.playlist_list.setCurrentRow(self.queue_index)
         self._save_queue()
+        self._mpris_update()
 
     def _save_queue(self) -> None:
         keys = ("path", "title", "artist", "album", "duration")
@@ -2671,12 +2745,14 @@ class MainWindow(QMainWindow):
     def _set_shuffle(self, on: bool) -> None:
         self.shuffle = on
         self.settings.setValue("shuffle", on)
+        self._mpris_update()
         if self.queue:  # a most szóló szám marad, a hátralévők sorrendje változik
             self._rebuild_order(self.queue_index)
 
     def _set_repeat(self, on: bool) -> None:
         self.repeat = on
         self.settings.setValue("repeat", on)
+        self._mpris_update()
 
     def _step(self, step: int) -> bool:
         """Lépés a sorrendben (+1 következő, -1 előző). Hamis, ha nincs hová lépni."""
@@ -2759,6 +2835,7 @@ class MainWindow(QMainWindow):
         self.np_artist.setText(f"{t['artist']} — {t['album']}")
         if self.tray:
             self.tray.setToolTip(f"Vinyl\n{t['title']} — {t['artist']}")
+        self._mpris_update()
         self._notify("track", t["title"], f"{t['artist']} — {t['album']}")
         self.np_cover.setPixmap(cover_for(t["album"], 46, t["path"]))
         self.info_panel.show_track(t, self.library.track_by_path(t["path"]))
@@ -2831,6 +2908,7 @@ class MainWindow(QMainWindow):
     def _on_duration(self, dur: float) -> None:
         self._duration = dur
         self.time_right.setText(fmt_time(dur))
+        self._mpris_update()
 
     def _viz_unavailable(self, reason: str) -> None:
         """Kiírja, miért nem működik a vizualizáció – hogy ne tűnjön úgy, mintha nem is lenne."""
@@ -2904,6 +2982,7 @@ class MainWindow(QMainWindow):
         playing = self.player.is_playing if self.radio_playing is None \
             else self.radio_on and not self.player.is_paused
         self.play_btn.setText("⏸" if playing else "▶")
+        self._mpris_update()
 
     def _on_playing_changed(self, playing: bool) -> None:
         self._update_play_button()

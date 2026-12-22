@@ -54,6 +54,7 @@ class Player(QObject):
     position_changed = Signal(float)   # mp
     duration_changed = Signal(float)   # mp
     playing_changed = Signal(bool)     # True = szól, False = szünet/megállt
+    seeked = Signal(float)             # tekerés ide (mp)
     track_ended = Signal()             # a szám magától végigért
     failed = Signal(str, bool)         # nem sikerült lejátszani: üzenet, a fájl hibás-e (nem a kimenet)
     output_changed = Signal()          # az audio kimenet (ao, formátum) megváltozott
@@ -403,6 +404,7 @@ class Player(QObject):
     def seek(self, seconds: float) -> None:
         if not self._closed and not self._mpv.idle_active:
             self._mpv.seek(seconds, reference="absolute")
+            self.seeked.emit(seconds)
 
     # ---------- nyers bitstream: biztonsági szünet ----------
     # Ha a szám kodekje szerepel a passthrough-listában (pl. AC3), változatlanul megy a soundbarra,

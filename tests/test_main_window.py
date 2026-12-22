@@ -27,6 +27,7 @@ class MainWindowTest(AudioTestCase):
             mock.patch.object(main_window, "pipewire_hdmi_name", lambda *_a: None),
             mock.patch.object(main_window, "output_blocker", lambda *_a: "Google Chrome"),
             mock.patch.object(main_window, "SpectrumAnalyzer", None),
+            mock.patch.object(main_window, "Mpris", None),  # az asztal ne lássa a teszteket lejátszónak
             mock.patch.object(main_window.QMessageBox, "exec", lambda box: self.dialogs.append(box.text())),
         ):
             patcher.start()

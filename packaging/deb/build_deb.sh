@@ -82,12 +82,12 @@ Section: sound
 Priority: optional
 Architecture: all
 Maintainer: Gergely Szabó <szabogergely26@gmail.com>
-Depends: python3 (>= 3.11), python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets, python3-mutagen, python3-mpv, libmpv2
+Depends: python3 (>= 3.11), python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtwidgets, python3-pyside6.qtdbus, python3-mutagen, python3-mpv, libmpv2
 Recommends: python3-numpy, libnotify-bin
 Description: $DISPLAY_NAME
  Saját fejlesztésű zenelejátszó és zenetár-kezelő Linuxra.
  Előadó, album és mappa szerinti nézet, szűrés, borítók, spektrum-vizualizáció,
- tálcaikon, értesítések.
+ tálcaikon, értesítések, vezérlés az asztal médialejátszójából (MPRIS).
  .
  A zenetár és a beállítások felhasználónként, a saját könyvtárban vannak,
  a csomag nem tartalmaz adatot.
