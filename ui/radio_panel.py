@@ -1,10 +1,22 @@
 """Online Rádió: állomások listában vagy kártyákon, a bal oldali csoportok és a jobb oldali infó."""
 
 import zlib
+from datetime import datetime
 from html import escape
 
-from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QEvent, QRect, QRectF, QSize, Qt, QUrl, QUrlQuery, Signal
+from PySide6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QFont,
+    QGuiApplication,
+    QIcon,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -575,11 +587,13 @@ class RadioTree(QTreeWidget):
 
 
 class RadioSide(QWidget):
-    """A jobb panel rádiónézetben: fent az előzmények, alul a kijelölt állomás adatai."""
+    """A jobb panel rádiónézetben: fent az előzmények (állomások vagy hallott számok), alul a kijelölt állomás adatai."""
 
     station_activated = Signal(object)
     history_cleared = Signal()
+    songs_cleared = Signal()
     HISTORY = 20
+    SONGS = 200
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -593,7 +607,30 @@ class RadioSide(QWidget):
         self.history.itemDoubleClicked.connect(lambda it: self.station_activated.emit(it.data(ROLE)))
         self.history.setContextMenuPolicy(Qt.CustomContextMenu)
         self.history.customContextMenuRequested.connect(self._history_menu)
-        lay.addWidget(self.history, 1)
+        self.songs = QListWidget()
+        self.songs.setIconSize(QSize(34, 34))
+        self.songs.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.songs.customContextMenuRequested.connect(self._songs_menu)
+        self.history_pages = QStackedWidget()
+        tabs = QHBoxLayout()
+        tabs.setContentsMargins(12, 8, 12, 8)
+        tabs.setSpacing(6)
+        self.history_tabs = QButtonGroup(self)
+        for i, (text, tip, view) in enumerate((
+                ("Állomások", "A legutóbb hallgatott állomások", self.history),
+                ("Hallott számok", "A rádióban hallott számok, ha az állomás közli a címet", self.songs))):
+            b = QPushButton(text)
+            b.setObjectName("chip")
+            b.setCheckable(True)
+            b.setChecked(i == 0)
+            b.setToolTip(tip)
+            self.history_tabs.addButton(b, i)
+            tabs.addWidget(b)
+            self.history_pages.addWidget(view)
+        tabs.addStretch(1)
+        self.history_tabs.idClicked.connect(self.history_pages.setCurrentIndex)
+        lay.addLayout(tabs)
+        lay.addWidget(self.history_pages, 1)
         self._sep(lay)
         self._section(lay, "ÁLLOMÁS")
         info = QVBoxLayout()
@@ -686,6 +723,43 @@ class RadioSide(QWidget):
         self.history.insertItem(0, item)
         while self.history.count() > self.HISTORY:
             self.history.takeItem(self.history.count() - 1)
+
+    # ---------- hallott számok ----------
+    def add_song(self, when: float, station: str, title: str) -> None:
+        at = datetime.fromtimestamp(when)
+        item = QListWidgetItem(QIcon(station_pixmap(station, 34)),
+                               f"{title}\n{station} · {at.month}. {at.day}. {at:%H:%M}")
+        item.setData(ROLE, title)
+        item.setToolTip(title)
+        self.songs.insertItem(0, item)
+        while self.songs.count() > self.SONGS:
+            self.songs.takeItem(self.songs.count() - 1)
+
+    def _songs_menu(self, pos) -> None:
+        if not self.songs.count():
+            return
+        menu = QMenu(self)
+        item = self.songs.itemAt(pos)
+        if item:
+            title = item.data(ROLE)
+            menu.addAction("Előadó és cím másolása").triggered.connect(
+                lambda: QGuiApplication.clipboard().setText(title))
+            menu.addAction("Keresés a YouTube-on").triggered.connect(lambda: self._search(title))
+            menu.addSeparator()
+        menu.addAction("Hallott számok törlése").triggered.connect(self._clear_songs)
+        menu.exec(self.songs.viewport().mapToGlobal(pos))
+
+    @staticmethod
+    def _search(title: str) -> None:
+        query = QUrlQuery()
+        query.addQueryItem("search_query", QUrl.toPercentEncoding(title.replace(" – ", " ")).data().decode())
+        url = QUrl("https://www.youtube.com/results")
+        url.setQuery(query)
+        QDesktopServices.openUrl(url)
+
+    def _clear_songs(self) -> None:
+        self.songs.clear()
+        self.songs_cleared.emit()
 
     def refresh_style(self) -> None:
         self.show_station(self._station)

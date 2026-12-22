@@ -57,7 +57,8 @@ from app_paths import CACHE_DIR, app_settings
 from app_version import APP_CHANNEL, APP_NAME, APP_VERSION
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
-from library.radio import Station
+from library.now_playing import NowPlaying
+from library.radio import Station, is_slogan
 from library.radio_store import RadioStore
 from library.scanner import rescan_files
 from library.storage import StorageRegistry
@@ -335,6 +336,11 @@ class MainWindow(QMainWindow):
         for st in reversed(self.radio_store.history(self.radio_panel.stations)):
             self.radio_side.add_history(st)
         self.radio_side.history_cleared.connect(self.radio_store.clear_history)
+        for song in reversed(self.radio_store.songs()):
+            self.radio_side.add_song(*song)
+        self.radio_side.songs_cleared.connect(self.radio_store.clear_songs)
+        self.now_playing = NowPlaying(self)  # számcím a honlapról, ahol az adás nem küldi
+        self.now_playing.title.connect(self._set_radio_title)
         self.radio_tree = RadioTree(self.radio_panel)
         self.radio_tree.category_changed.connect(self.radio_panel.set_category)
         self.radio_panel.selected.connect(self.radio_side.show_station)
@@ -1208,6 +1214,8 @@ class MainWindow(QMainWindow):
         st = self.radio_playing
         if st is None:
             return
+        if is_slogan(title, st.name):
+            title = ""
         st.now = title
         self.np_artist.setText(title or st.genre)
         self.radio_side.station_changed(st)
@@ -1216,6 +1224,9 @@ class MainWindow(QMainWindow):
             self.tray.setToolTip(f"Vinyl\n{st.name}" + (f"\n{title}" if title else ""))
         if title:
             self._notify("track", title, st.name)
+            song = self.radio_store.add_song(st.name, title)
+            if song:
+                self.radio_side.add_song(*song)
 
     def _radio_state(self, state: str) -> None:
         """connecting | playing | reconnecting (a lejátszótól), stopped"""
@@ -1224,6 +1235,10 @@ class MainWindow(QMainWindow):
         self.live_label.setText({"playing": "●  ÉLŐ ADÁS", "connecting": "KAPCSOLÓDÁS…",
                                  "reconnecting": "ÚJRACSATLAKOZÁS…", "stopped": "LEÁLLÍTVA"}[state])
         self._show_live_bar(True)
+        if state == "playing":
+            self.now_playing.start(self.radio_playing)
+        elif state in ("connecting", "stopped"):
+            self.now_playing.stop()
         self.radio_panel.set_active(self.radio_playing, self.radio_on)
         self._update_play_button()
 
@@ -1247,6 +1262,7 @@ class MainWindow(QMainWindow):
         if self.radio_playing is None:
             return
         self._set_radio_title("")
+        self.now_playing.stop()
         self.radio_playing, self.radio_on = None, False
         self.radio_panel.set_active(None)
         self._show_live_bar(False)
@@ -2158,6 +2174,7 @@ class MainWindow(QMainWindow):
         self._cleaned = True
         self.tray.hide()  # ne maradjon szellemikon a tálcán
         self._volume_note.stop()
+        self.now_playing.stop()
         self.notifier.shutdown()
         if self.worker:
             self.worker.stop()

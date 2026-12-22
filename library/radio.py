@@ -1,5 +1,7 @@
 """Rádióállomások: a beépített lista, és az adás által küldött „most szól” szöveg tisztítása."""
 
+import re
+import unicodedata
 from dataclasses import dataclass
 
 
@@ -87,6 +89,17 @@ def clean_title(raw: str | bytes | None) -> str:
     text = text_of(raw)
     artist, dash, title = text.partition(" - ")
     if (not dash or not artist.strip() or not title.strip() or "azuracast" in text.lower()
-            or title.strip().lower().startswith(("www.", "http"))):
+            or re.fullmatch(r"(https?://|www\.)\S+|[\w-]+\.(hu|com|net|org|fm|ch)", title.strip().lower())):
         return ""
     return f"{artist.strip()} – {title.strip()}"
+
+
+def _words(text: str) -> set[str]:
+    plain = unicodedata.normalize("NFKD", text.lower()).encode("ascii", "ignore").decode()
+    return set(re.findall(r"[a-z0-9.]+", plain))
+
+
+def is_slogan(title: str, station: str) -> bool:
+    """Igaz, ha az „előadó” valójában az állomás neve („90.9 Jazzy rádió – Együtt vagyunk”)."""
+    name = _words(station)
+    return bool(name) and name <= _words(title.partition(" – ")[0])

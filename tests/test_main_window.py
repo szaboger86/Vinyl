@@ -129,6 +129,7 @@ class MainWindowTest(AudioTestCase):
         self.assertTrue(w.seek_slider.isHidden())
         m.metadata = {"icy-title": "EDDA - Elhagyom a várost"}
         self.assertEqual(w.np_artist.text(), "EDDA – Elhagyom a várost")
+        self.assertIn("EDDA – Elhagyom a várost\nKossuth Rádió", w.radio_side.songs.item(0).text())
         w.toggle_play()
         self.assertTrue(m.idle_active)
         self.assertEqual((w.play_btn.text(), kossuth.now), ("▶", ""))

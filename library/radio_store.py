@@ -14,6 +14,8 @@ from library.radio import Station, builtin_stations
 
 DB_PATH = DATA_DIR / "radio.db"
 HISTORY_LIMIT = 20
+SONG_LIMIT = 200
+SONG_REPEAT = 20 * 60  # mp: ennyin belül ugyanaz a szám ugyanott nem új (pl. újraindított adás)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS own_stations (
@@ -30,6 +32,13 @@ CREATE TABLE IF NOT EXISTS own_stations (
 -- station: a Station.key értéke
 CREATE TABLE IF NOT EXISTS favorites (station TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS history (station TEXT PRIMARY KEY, time REAL NOT NULL);
+-- a rádióban hallott számok; az állomás nevével, hogy a törölt saját streamé is olvasható maradjon
+CREATE TABLE IF NOT EXISTS songs (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    time    REAL NOT NULL,
+    station TEXT NOT NULL,
+    title   TEXT NOT NULL
+);
 """
 _COLUMNS = ("name", "genre", "grp", "country", "codec", "bitrate", "url", "talk")
 
@@ -118,3 +127,23 @@ class RadioStore:
 
     def clear_history(self) -> None:
         self._write("DELETE FROM history")
+
+    # ---------- hallott számok ----------
+    def add_song(self, station: str, title: str) -> tuple[float, str, str] | None:
+        """Új szám felvétele: (idő, állomás, „előadó – cím”). None, ha ez a szám már szerepel az imént."""
+        now = time.time()
+        last = self.conn.execute("SELECT title, time FROM songs WHERE station = ? ORDER BY id DESC LIMIT 1",
+                                 (station,)).fetchone()
+        if last and last[0] == title and now - last[1] < SONG_REPEAT:
+            return None
+        self._write("INSERT INTO songs (time, station, title) VALUES (?, ?, ?)", (now, station, title))
+        self._write("DELETE FROM songs WHERE id NOT IN (SELECT id FROM songs ORDER BY id DESC LIMIT ?)",
+                    (SONG_LIMIT,))
+        return now, station, title
+
+    def songs(self) -> list[tuple[float, str, str]]:
+        """A hallott számok, a legfrissebb elöl."""
+        return self.conn.execute("SELECT time, station, title FROM songs ORDER BY id DESC").fetchall()
+
+    def clear_songs(self) -> None:
+        self._write("DELETE FROM songs")

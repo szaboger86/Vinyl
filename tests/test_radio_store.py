@@ -47,6 +47,19 @@ class RadioStoreTest(unittest.TestCase):
         self.assertEqual([st.name for st in again if st.favorite], ["Bartók Rádió", "Átnevezve"])
         self.assertEqual([st.name for st in store.history(again)], ["Kossuth Rádió", "Petőfi Rádió", "Átnevezve"])
 
+    def test_heard_songs(self) -> None:
+        """Rádió: a hallott számok megmaradnak, az ismétlődő nem kerül be kétszer"""
+        store = self.open()
+        self.assertIsNotNone(store.add_song("Retro Rádió", "EDDA – Éjjel érkezem"))
+        self.assertIsNone(store.add_song("Retro Rádió", "EDDA – Éjjel érkezem"))
+        store.add_song("Rock FM", "Piramis – Ajándék")
+        with mock.patch("library.radio_store.SONG_LIMIT", 2):
+            store.add_song("Retro Rádió", "LGT – Egy elfelejtett szó")
+        store = self.open()
+        self.assertEqual([s[2] for s in store.songs()], ["LGT – Egy elfelejtett szó", "Piramis – Ajándék"])
+        store.clear_songs()
+        self.assertEqual(store.songs(), [])
+
     def test_deleted_stream_leaves_nothing_behind(self) -> None:
         """Rádió: a törölt saját stream helyére felvett új nem örökli a kedvenc-jelölést"""
         store = self.open()
