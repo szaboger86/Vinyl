@@ -219,6 +219,8 @@ QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
 QSlider::handle:horizontal {{
     background: {TEXT0}; width: 10px; height: 10px; margin: -3px 0; border-radius: 5px;
 }}
+QSlider::sub-page:horizontal:disabled {{ background: {TEXT2}; }}
+QSlider::handle:horizontal:disabled {{ background: {TEXT2}; }}
 QSlider::groove:vertical {{ width: 4px; background: {LINE}; border-radius: 2px; }}
 QSlider::handle:vertical {{
     background: {TEXT0}; width: 10px; height: 10px; margin: 0 -3px; border-radius: 5px;

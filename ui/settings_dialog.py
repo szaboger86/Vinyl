@@ -33,6 +33,7 @@ from ui.icons import app_icon
 from ui.notify_popup import POSITIONS, STYLES, paint as paint_notification
 from ui.toggle_switch import ToggleSwitch
 from ui.library_folders import ScanIndicator
+from ui.effects_settings import EffectsSettingsPanel
 from ui.midi_settings import MidiSettingsPanel
 from ui.nas_settings import NasSettingsPanel
 
@@ -202,8 +203,8 @@ class SettingsDialog(QDialog):
     def __init__(self, settings, tray_available: bool, parent=None,
                  audio_devices: list[dict] | None = None, page: str | None = None,
                  folders_panel: QWidget | None = None, preview_cover=None,
-                 preview_theme=None, preview_notify=None) -> None:
-        """page: a megnyíló oldal neve; az Audió MIDI füle: „Audió/MIDI”.
+                 preview_theme=None, preview_notify=None, player=None) -> None:
+        """page: a megnyíló oldal neve; az Audió fülei: „Audió/MIDI”, „Audió/Effektek”.
 
         folders_panel: a Zenetár oldal tartalma (a főablak adja, mert ő végzi a beolvasást).
 
@@ -212,6 +213,8 @@ class SettingsDialog(QDialog):
         preview_theme(téma): a téma-csúszka ugyanígy azonnal hat („dark” / „light”).
 
         preview_notify(beépített-e, stílus, hely): próbaértesítést küld a mentés előtti választással.
+
+        player: a lejátszó, az Effektek fül próbahangjához (Kipróbálás).
 
         A gombsor mellett a zenetár beolvasásának állapota bármelyik oldalon látszik
         (scan_indicator – a főablak frissíti)."""
@@ -446,7 +449,7 @@ class SettingsDialog(QDialog):
         _add_page(pages, play)
         names.append("Lejátszás")
 
-        # ---------- Audió: Általános · MIDI (böngészőfülek) ----------
+        # ---------- Audió: Általános · Effektek · MIDI (böngészőfülek) ----------
         audio, au = _page()
         title = QLabel("Kimenet")
         title.setStyleSheet("font-weight: 600;")
@@ -541,12 +544,15 @@ class SettingsDialog(QDialog):
                                        "soundbart a program magától nem ismeri fel: készenlétben is "
                                        "bejelentkezik a HDMI-n.)")
         au.addStretch(1)
+        self.effects_panel = EffectsSettingsPanel(settings, player)
+        effects_page, ec = _page()
+        ec.addWidget(self.effects_panel, 1)
         self.midi_panel = MidiSettingsPanel(settings)
         midi_page, mc = _page()
         mc.addWidget(self.midi_panel, 1)
         self.audio_tabs = QTabWidget()
         self.audio_tabs.setObjectName("browserTabs")
-        for tab_page, label in ((audio, "Általános"), (midi_page, "MIDI")):
+        for tab_page, label in ((audio, "Általános"), (effects_page, "Effektek"), (midi_page, "MIDI")):
             self.audio_tabs.addTab(_scroll(tab_page), label)
         audio_page, at = _page()
         at.addWidget(self.audio_tabs, 1)
@@ -778,8 +784,10 @@ class SettingsDialog(QDialog):
         nav.currentRowChanged.connect(pages.setCurrentIndex)
         page, _sep_, tab = (page or "").partition("/")
         nav.setCurrentRow(names.index(page) if page in names else 0)
-        if page == "Audió" and tab == "MIDI":
-            self.audio_tabs.setCurrentIndex(1)
+        if page == "Audió" and tab:  # pl. „Audió/MIDI”, „Audió/Effektek”
+            labels = [self.audio_tabs.tabText(i) for i in range(self.audio_tabs.count())]
+            if tab in labels:
+                self.audio_tabs.setCurrentIndex(labels.index(tab))
         pane = QFrame()
         pane.setObjectName("settingsPane")
         pane_lay = QVBoxLayout(pane)
@@ -835,6 +843,7 @@ class SettingsDialog(QDialog):
             self._preview_theme(self._theme_orig)
         if self.nas_panel is not None:
             self.nas_panel.shutdown()
+        self.effects_panel.shutdown()
         super().reject()
 
     def _update_norm_rows(self) -> None:
@@ -924,6 +933,8 @@ class SettingsDialog(QDialog):
         s.setValue("audio/soundbar_volume", self.bar_vol_cb.isChecked())
         s.setValue("options/soundbar_osd", self.bar_osd_cb.isChecked())
         s.setValue("options/skip_failed", self.skip_cb.isChecked())
+        for key, value in self.effects_panel.values().items():
+            s.setValue(key, value)
         for key, value in self.midi_panel.values().items():
             s.setValue(key, value)
         s.setValue("audio/safe_switch", self.safe_cb.isChecked())
@@ -945,4 +956,5 @@ class SettingsDialog(QDialog):
             for key, value in self.nas_panel.values().items():
                 s.setValue(key, value)
             self.nas_panel.shutdown()
+        self.effects_panel.shutdown()
         super().accept()

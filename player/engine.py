@@ -59,6 +59,8 @@ class Player(QObject):
     playing_changed = Signal(bool)     # True = szól, False = szünet/megállt
     seeked = Signal(float)             # tekerés ide (mp)
     track_ended = Signal()             # a szám magától végigért
+    preview_finished = Signal()        # a próbahang (Effektek → Kipróbálás) véget ért vagy leállt
+    _preview_eof = Signal()            # az mpv szálából: a próbahang végigért
     failed = Signal(str, bool)         # nem sikerült lejátszani: üzenet, a fájl hibás-e (nem a kimenet)
     output_changed = Signal()          # az audio kimenet (ao, formátum) megváltozott
     bitstream_failed = Signal(str)     # a passthrough / AC3 kimenet nem nyílt meg: PCM-re váltott
@@ -147,6 +149,10 @@ class Player(QObject):
         self._chain_stale = False    # menet közben átírt érték (hangerő, EQ): az `af` még a régit tartalmazza
         self._eq_in_chain = False    # az EQ szűrői benne vannak az mpv aktuális láncában
         self._eq_state: tuple[list[float], float] | None = None  # (sávok dB, előerősítő dB)
+        self._fade = (0.0, 0.0)      # Fade In / Fade Out hossza mp-ben (0: nincs)
+        self._fade_dur: float | None = None  # az aktuális szám hossza, ha a Fade Out már a láncban van
+        self._fade_in_chain = ""     # az mpv aktuális láncában lévő fade szűrő (üres: nincs)
+        self._preview: dict | None = None  # próbahang szól: amit utána vissza kell állítani
         self._norm = ("off", -18.0, 0.0)  # hangerő-kiegyenlítés: (mód, cél LUFS, ReplayGain előerősítés dB)
         self._rg_gain = 1.0          # az aktuális szám ReplayGain-erősítése (csak AC3 módban kell)
         self._next_aid: int | None = None  # a következő fájlnál erre a hangsávra váltson (egyszeri)
@@ -178,14 +184,15 @@ class Player(QObject):
         self._mpv.observe_property("audio-params", self._on_output)
         self._mpv.event_callback("end-file")(self._on_end)
         self._mpv.event_callback("file-loaded")(self._on_loaded)
+        self._preview_eof.connect(self._finish_preview)
 
     # ---------- visszahívások (az mpv szálából) ----------
     def _on_pos(self, _name, value) -> None:
-        if value is not None and not self._live:
+        if value is not None and not self._live and self._preview is None:
             self.position_changed.emit(float(value))
 
     def _on_duration(self, _name, value) -> None:
-        if value is not None and not self._live:  # élő adásnál ez csak a puffer hossza
+        if value is not None and not self._live and self._preview is None:  # élő adásnál ez csak a puffer hossza
             self.duration_changed.emit(float(value))
 
     def _on_metadata(self, _name, value) -> None:
@@ -251,6 +258,10 @@ class Player(QObject):
         if self._closed:
             return
         self._file_loaded = True
+        if self._fade[1] and not self._live:
+            self._fade_dur = self._current_duration()
+            if self._fade_spec() != self._fade_in_chain:
+                self._apply_filters()  # az elhalkulás kezdete a szám hosszából számolható
         if self._live:
             self._live_loaded_at = time.monotonic()
             self.stream_state.emit("playing")
@@ -288,6 +299,10 @@ class Player(QObject):
                 self._hold = False
                 self._mpv.pause = False
             self._stream_lost.emit(self._live_gen)
+            return
+        if self._preview is not None:
+            if reason in (b"eof", b"error"):
+                self._preview_eof.emit()
             return
         if reason == b"eof":
             LOG.info("A szám végigért")
@@ -354,6 +369,7 @@ class Player(QObject):
     def play(self, path: str) -> None:
         if self._closed:
             return
+        self._drop_preview()
         self._end_live()
         self._end_midi()
         if midi.is_midi(path):
@@ -443,6 +459,7 @@ class Player(QObject):
         """Élő adás indítása. Ha megszakad, magától újracsatlakozik (LIVE_DELAYS)."""
         if self._closed:
             return
+        self._drop_preview()
         self._end_live()
         self._end_midi()
         midi_synth.release()
@@ -488,6 +505,9 @@ class Player(QObject):
         self._retries_left = SWITCH_RETRIES.get(self._output[0], SWITCH_RETRIES["default"])
         self._hold = self._raw_possible()
         self._mpv.pause = self._hold
+        self._fade_dur = None  # az előző szám elhalkulása nem érvényes; a hossz betöltéskor derül ki
+        if self._fade_spec() != self._fade_in_chain:
+            self._chain_stale = True
         self._refresh_chain()
         self._mpv.play(path)
         self._watch_output()
@@ -498,6 +518,7 @@ class Player(QObject):
 
     def stop(self) -> None:
         if not self._closed:
+            self._drop_preview()
             self._end_live()
             self._end_midi()
             midi_synth.release()
@@ -791,6 +812,99 @@ class Player(QObject):
             except Exception as exc:
                 LOG.warning("Az előnyben részesített hangsáv nem választható: %s", exc)
 
+    # ---------- Fade In / Fade Out ----------
+    def set_fade(self, fade_in: float, fade_out: float) -> None:
+        """A szám eleje felerősödik, a vége elhalkul (mp, 0: nincs). A most szóló számra is hat:
+        a felerősítés csak az elején számít, az elhalkulás a végén."""
+        fade = (max(0.0, float(fade_in)), max(0.0, float(fade_out)))
+        if fade == self._fade:
+            return
+        self._fade = fade
+        LOG.info("Fade In: %.1f mp · Fade Out: %.1f mp", *fade)
+        if self._closed:
+            return
+        if self._file_loaded and not self._live:
+            self._fade_dur = self._current_duration() if fade[1] else None
+            self._apply_filters()
+        else:
+            self._chain_stale = True
+
+    # ---------- próbahang: a fade kipróbálása a mentés előtti értékekkel ----------
+    @property
+    def previewing(self) -> bool:
+        return self._preview is not None
+
+    def start_preview(self, path: str, fade_in: float, fade_out: float) -> None:
+        """A próbahang a megadott fade-del szól; utána a korábbi szám ugyanonnan folytatódik
+        (ha szünetelt, szünetben marad), rádiónál az adás indul újra."""
+        if self._closed:
+            return
+        if self._preview is None:
+            back = {"fade": self._fade, "path": "", "pos": 0.0, "paused": bool(self._mpv.pause), "live": ""}
+            if self._live:
+                back["live"] = self._path
+            elif not self._mpv.idle_active and self._path:
+                back["path"] = self._path
+                back["pos"] = float(self._mpv.time_pos or 0.0)
+            self._preview = back
+            LOG.info("Fade próbahang: %s (vissza: %s)", path, back["live"] or back["path"] or "semmi")
+        self._end_live()
+        self._fade = (max(0.0, float(fade_in)), max(0.0, float(fade_out)))
+        self._load(path)
+
+    def stop_preview(self) -> None:
+        if self._preview is not None:
+            self._finish_preview()
+
+    def _drop_preview(self) -> None:
+        """Közben másik lejátszás indult: nincs mit visszaállítani, csak a beállított fade."""
+        if self._preview is not None:
+            self._fade = self._preview["fade"]
+            self._preview = None
+            self.preview_finished.emit()
+
+    def _finish_preview(self) -> None:
+        back, self._preview = self._preview, None
+        if back is None or self._closed:
+            return
+        self._fade = back["fade"]
+        self._fade_dur = None
+        if back["live"]:
+            self.play_stream(back["live"])
+        elif back["path"]:
+            self._path = back["path"]
+            self._mpv.pause = back["paused"]
+            self._resume = (back["path"], back["pos"])
+            self._chain_stale = True
+            self._load_resume()
+        else:
+            self._mpv.stop()
+        self.preview_finished.emit()
+
+    def _current_duration(self) -> float | None:
+        try:
+            dur = float(self._mpv.duration or 0)
+        except (TypeError, ValueError, AttributeError):
+            return None
+        return dur if dur > 0 else None
+
+    def _fade_spec(self) -> str:
+        """`afade` szűrők a szám idejéhez kötve: tekerés után is a szám elején/végén hatnak. Nyers
+        bitstreamnél az mpv magától kihagyja őket (a passthrough nem sérül). Élő adásnál nincs."""
+        fade_in, fade_out = self._fade
+        if self._live or not (fade_in or fade_out):
+            return ""
+        dur = self._fade_dur if fade_out else None
+        if dur and fade_in + fade_out > dur:  # rövid szám: arányosan rövidebb felerősítés/elhalkulás
+            ratio = dur / (fade_in + fade_out)
+            fade_in, fade_out = fade_in * ratio, fade_out * ratio
+        parts = []
+        if fade_in:
+            parts.append(f"afade@fin=t=in:st=0:d={fade_in:.3f}:curve=qsin")
+        if fade_out and dur:
+            parts.append(f"afade@fout=t=out:st={dur - fade_out:.3f}:d={fade_out:.3f}:curve=qsin")
+        return f"@fade:lavfi=[{','.join(parts)}]" if parts else ""
+
     # ---------- hangerő-kiegyenlítés és biztonság ----------
     def set_normalization(self, mode: str, target: float = -18.0, rg_preamp: float = 0.0) -> None:
         """mode: off | track | album (ReplayGain) | auto (menet közbeni hangosságnormalizálás)."""
@@ -905,8 +1019,11 @@ class Player(QObject):
                 if mode == "auto" else "")
         eq = self._eq_spec()
         self._eq_in_chain = bool(eq)
-        # az EQ a normalizálás után fut: különben a loudnorm visszaemelné az előerősítő halkítását
-        chain = ",".join(f for f in (norm, eq, vol, AC3_ENCODER if ac3 else "") if f)
+        fade = self._fade_spec()
+        self._fade_in_chain = fade
+        # az EQ a normalizálás után fut: különben a loudnorm visszaemelné az előerősítő halkítását;
+        # a fade is utána, hogy a loudnorm ne emelje vissza az elhalkulást
+        chain = ",".join(f for f in (norm, eq, fade, vol, AC3_ENCODER if ac3 else "") if f)
         self._chain_stale = False
         try:
             self._mpv.af = chain

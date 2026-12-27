@@ -91,6 +91,7 @@ from ui.osd import VolumeOsd
 from ui.self_test import SelfTestWindow, self_test_available
 from ui.sound_check import SoundCheckWindow
 from ui.media_info import MediaInfoDialog
+from ui.effects_settings import fade_times
 from ui.midi_settings import active_soundfont, chosen_soundfonts, midi_gain
 from ui.toast import Toast
 from ui.icons import app_icon
@@ -2237,6 +2238,7 @@ class MainWindow(QMainWindow):
         p.set_track_preference(st.value("audio/track_pref", "auto"))
         p.set_safe_switch(st.value("audio/safe_switch", True, type=bool))
         p.set_max_volume(st.value("volume/max", 100, type=int))
+        p.set_fade(*fade_times(st))
         p.set_midi(active_soundfont(st), midi_gain(st))
         self.viz_source.follow_gain = st.value("viz/follow_gain", True, type=bool)
         p.set_normalization(st.value("normalize/mode", "off"), st.value("normalize/target", -18, type=int),
@@ -2320,7 +2322,8 @@ class MainWindow(QMainWindow):
                                 folders_panel=self.folders_panel,
                                 preview_cover=self.info_panel.set_watermark,
                                 preview_theme=self.change_theme,
-                                preview_notify=self._preview_notification)
+                                preview_notify=self._preview_notification,
+                                player=self.player)
         self.settings_dialog = dialog
         if self.worker is None:
             self._scan_state = (False, "", 0, 0)  # a korábbi eredmény már nem érdekes
