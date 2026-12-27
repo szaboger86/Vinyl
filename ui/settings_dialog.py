@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QSpinBox,
     QStackedWidget,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -32,6 +33,7 @@ from ui.icons import app_icon
 from ui.notify_popup import POSITIONS, STYLES, paint as paint_notification
 from ui.toggle_switch import ToggleSwitch
 from ui.library_folders import ScanIndicator
+from ui.nas_settings import NasSettingsPanel
 
 
 # hangerő-kiegyenlítés módjai
@@ -141,14 +143,19 @@ def _chip(name: str) -> QPushButton:
     return chip
 
 
-def _add_page(stack: QStackedWidget, page: QWidget) -> None:
-    """Az oldal görgethető dobozban kerül a veremre: hosszú oldalon sem vágódik le a szöveg."""
+def _scroll(page: QWidget) -> QScrollArea:
+    """Görgethető doboz: hosszú oldalon sem vágódik le a szöveg."""
     scroll = QScrollArea()
     scroll.setWidget(page)
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QFrame.NoFrame)
     scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-    stack.addWidget(scroll)
+    return scroll
+
+
+def _add_page(stack: QStackedWidget, page: QWidget) -> None:
+    """Az oldal görgethető dobozban kerül a veremre."""
+    stack.addWidget(_scroll(page))
 
 
 def _page() -> tuple[QWidget, QVBoxLayout]:
@@ -278,17 +285,11 @@ class SettingsDialog(QDialog):
         self.tray_cb.toggled.connect(
             lambda on: self.close_cb.setEnabled(tray_available and on))
 
-        # ---------- Zenetár ----------
+        # ---------- Zenetár: Általános · Helyi · NAS (böngészőfülek) ----------
         self.scan_start_cb = self.list_covers_cb = self.allow_delete_cb = self.auto_covers_cb = None
+        self.nas_panel = self.lib_tabs = None
         if folders_panel is not None:
-            lib_page, lp = _page()
-            lp.addWidget(folders_panel, 1)
-            lp.addSpacing(10)
-            lp.addWidget(_sep())
-            self.scan_start_cb = _switch(
-                lp, "Gyűjtemény frissítése induláskor",
-                "A program indulásakor a háttérben újraolvassa a tármappákat: felveszi az új "
-                "számokat, frissíti a megváltozottakat, és megjelöli az eltűnteket.")
+            gen_page, lp = _page()
             self.list_covers_cb = _switch(
                 lp, "Borítók a bal oldali listákban",
                 "Az Előadó és az Album nézet listájában a sorok előtt az előadó képe, illetve az "
@@ -304,12 +305,33 @@ class SettingsDialog(QDialog):
                 lp, "Fájlok törlésének engedélyezése a gyorsmenüből",
                 "A számlistán és az albumrácson jobb kattintásra megjelenik az „Áthelyezés a "
                 "Lomtárba…” menüpont. A törlés előtt mindig megerősítést kér, és a fájlok a "
-                "Lomtárból visszaállíthatók.", sep=False)
+                "Lomtárból visszaállíthatók. A NAS fájljaira nem vonatkozik.", sep=False)
+            lp.addStretch(1)
+
+            local_page, lc = _page()
+            lc.addWidget(folders_panel, 1)
+            lc.addSpacing(10)
+            lc.addWidget(_sep())
+            self.scan_start_cb = _switch(
+                lc, "Gyűjtemény frissítése induláskor",
+                "A program indulásakor a háttérben újraolvassa a tármappákat: felveszi az új "
+                "számokat, frissíti a megváltozottakat, és megjelöli az eltűnteket.", sep=False)
+
+            self.nas_panel = NasSettingsPanel(settings)
+            nas_page, nc = _page()
+            nc.addWidget(self.nas_panel, 1)
+
+            self.lib_tabs = QTabWidget()
+            self.lib_tabs.setObjectName("browserTabs")
+            for tab_page, label in ((gen_page, "Általános"), (local_page, "Helyi"), (nas_page, "NAS")):
+                self.lib_tabs.addTab(_scroll(tab_page), label)
+            lib_page, lt = _page()
+            lt.addWidget(self.lib_tabs, 1)
             self.scan_start_cb.setChecked(settings.value("library/scan_on_start", False, type=bool))
             self.list_covers_cb.setChecked(settings.value("library/list_covers", True, type=bool))
             self.auto_covers_cb.setChecked(settings.value("covers/auto_search", False, type=bool))
             self.allow_delete_cb.setChecked(settings.value("library/allow_delete", False, type=bool))
-            _add_page(pages, lib_page)
+            pages.addWidget(lib_page)  # a fülek lapjai maguk görgethetők
             names.append("Zenetár")
 
         # ---------- Lejátszás ----------
@@ -791,6 +813,8 @@ class SettingsDialog(QDialog):
             self._preview_cover(*self._cover_orig)
         if self._preview_theme and self.theme_sw.isChecked() != (self._theme_orig == "light"):
             self._preview_theme(self._theme_orig)
+        if self.nas_panel is not None:
+            self.nas_panel.shutdown()
         super().reject()
 
     def _update_norm_rows(self) -> None:
@@ -888,4 +912,8 @@ class SettingsDialog(QDialog):
             s.setValue("library/list_covers", self.list_covers_cb.isChecked())
             s.setValue("covers/auto_search", self.auto_covers_cb.isChecked())
             s.setValue("library/allow_delete", self.allow_delete_cb.isChecked())
+        if self.nas_panel is not None:
+            for key, value in self.nas_panel.values().items():
+                s.setValue(key, value)
+            self.nas_panel.shutdown()
         super().accept()

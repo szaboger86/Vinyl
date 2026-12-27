@@ -1214,6 +1214,25 @@ class MainWindow(QMainWindow):
             text = "csatolva" if self.nas_side.ready else "nincs csatolva"
         self.sidebar_footer.setText(f"  NAS  ·  {host}  ·  {text}")
 
+    def _nas_location(self) -> tuple:
+        return tuple(self.settings.value(f"nas/{k}", d) for k, d in
+                     (("host", nas.DEFAULT_HOST), ("share", nas.DEFAULT_SHARE), ("root", nas.DEFAULT_ROOT)))
+
+    def _nas_reset(self) -> None:
+        """Másik NAS / mappa a beállításokban: a régi fa és címkék eldobva, újracsatolás."""
+        LOG.info("A NAS helye megváltozott: %s", "/".join(self._nas_location()))
+        if self._nas_tag_worker is not None:
+            self._nas_tag_worker.stop()
+        self._nas_generation += 1
+        self._nas_tags.clear()
+        self._nas_dir = self._nas_tag_dir = None
+        self.nas_side.reset()
+        if self.source == "nas":
+            self.center_pages.setCurrentIndex(2)
+            self._nas_mount()
+        else:
+            self._nas_footer()
+
     def _nas_mount(self) -> None:
         """A NAS felcsatolása háttérszálon; közben „Betöltés…” látszik."""
         if self._nas_worker is not None:
@@ -2224,6 +2243,7 @@ class MainWindow(QMainWindow):
             self._scan_state = (False, "", 0, 0)  # a korábbi eredmény már nem érdekes
         self._show_scan_state(*self._scan_state)
         covers_before = self._list_covers()
+        nas_before = self._nas_location()
         accepted = dialog.exec()
         self.folders_panel = self.settings_dialog = None  # az ablakkal együtt megszűnnek
         if accepted:
@@ -2237,6 +2257,8 @@ class MainWindow(QMainWindow):
             self.radio_panel.set_layout(saved_layout(self.settings))
             if self._list_covers() != covers_before:
                 self.reload_library()
+            if self._nas_location() != nas_before:
+                self._nas_reset()
         else:
             self.notifier.configure(self.settings)  # az előnézet folyamata ne maradjon feleslegesen
 

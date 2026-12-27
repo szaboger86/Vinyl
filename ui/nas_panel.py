@@ -101,6 +101,12 @@ class NasSide(QWidget):
         self.root = root
         self.set_tab(self.current_tab, force=True)
 
+    def reset(self) -> None:
+        """Új hely a beállításokban: újra kell csatolni."""
+        self.root = ""
+        self.tree.clear()
+        self.show_status("A NAS még nincs csatolva.", retry=True)
+
     @property
     def ready(self) -> bool:
         return bool(self.root)

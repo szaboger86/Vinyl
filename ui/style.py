@@ -178,6 +178,19 @@ QTabBar::tab {{
 QTabBar::tab:selected {{ color: {TEXT0}; border-bottom: 2px solid {ACCENT}; }}
 QTabBar::tab:hover:!selected {{ color: {TEXT0}; }}
 QWidget#page {{ background: transparent; }}
+/* klasszikus böngészőfülek (pl. Beállítások → Zenetár): a kiválasztott fül egybeolvad a lappal */
+QTabWidget#browserTabs::pane {{
+    border: 1px solid {LINE}; border-radius: 6px; border-top-left-radius: 0; top: -1px; background: {BG0};
+}}
+QTabWidget#browserTabs QTabBar::tab {{
+    background: {BG2}; color: {TEXT1}; padding: 7px 22px; margin-right: 3px;
+    border: 1px solid {LINE}; border-bottom: none;
+    border-top-left-radius: 7px; border-top-right-radius: 7px;
+}}
+QTabWidget#browserTabs QTabBar::tab:selected {{
+    background: {BG0}; color: {TEXT0}; border-top: 2px solid {ACCENT}; margin-bottom: -1px;
+}}
+QTabWidget#browserTabs QTabBar::tab:hover:!selected {{ color: {TEXT0}; background: {BG1}; }}
 QListWidget#settingsNav {{ background: {BG1}; border: 1px solid {LINE}; border-radius: 6px; padding: 4px; }}
 QListWidget#settingsNav::item {{ padding: 9px 12px; border-radius: 4px; border-left: 2px solid transparent; }}
 QListWidget#settingsNav::item:selected {{ background: {BG2}; color: {TEXT0}; border-left: 2px solid {ACCENT}; }}

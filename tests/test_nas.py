@@ -50,6 +50,11 @@ class NasLibraryTest(unittest.TestCase):
         with mock.patch.object(nas, "MAX_FOLDER_FILES", 1):
             self.assertEqual(len(nas.folder_files(str(self.root / "MP3"))[0]), 1)
 
+    def test_missing_tab_folders(self) -> None:
+        """NAS: figyelmeztetés, ha a kiválasztott mappában nincsenek meg az alfülek mappái"""
+        self.assertEqual(nas.missing_tab_folders(str(self.root)), [])
+        self.assertEqual(nas.missing_tab_folders(str(self.root / "MP3")), ["DTS 6 ch (MKA)", "Mesejátékok"])
+
     def test_is_nas_path(self) -> None:
         """NAS: a GVfs-útvonal felismerése"""
         self.assertTrue(nas.is_nas_path(f"{nas.gvfs_dir()}/smb-share:server=x,share=y/a.mp3"))
@@ -163,3 +168,69 @@ class NasWindowTest(WindowTestCase):
 def main_window_role():
     from PySide6.QtCore import Qt
     return Qt.UserRole
+
+
+AVAHI = ("+;wlp2s0;IPv4;D-LinkShare;Microsoft Windows Network;local\n"
+         "=;wlp2s0;IPv4;D-LinkShare;Microsoft Windows Network;local;D-LinkShare.local;192.168.1.241;445;\n"
+         "=;wlp2s0;IPv6;D-LinkShare;Microsoft Windows Network;local;D-LinkShare.local;fe80::1;445;\n")
+SHARES = ("Disk|P2P|P2P Folder Share\nDisk|Volume_1|\nDisk|Recycle Bin - Volume_1|Recycle\n"
+          "IPC|IPC$|IPC Service\nPrinter|lp|USB Printer\n")
+
+
+class NasDiscoveryTest(unittest.TestCase):
+    def test_discover_and_shares(self) -> None:
+        """NAS: eszközök felderítése (avahi) és a megosztások listája"""
+        outputs = {"avahi-browse": AVAHI, "smbclient": SHARES}
+        with mock.patch.object(nas.shutil, "which", lambda n: f"/usr/bin/{n}"), \
+                mock.patch.object(nas, "_run", lambda cmd, _t: outputs[cmd[0]]):
+            self.assertEqual(nas.discover_devices(),
+                             [nas.Device("D-LinkShare", "d-linkshare.local", "192.168.1.241")])
+            self.assertEqual(nas.list_shares("d-linkshare.local"), ["P2P", "Volume_1"])
+
+    def test_fix_script(self) -> None:
+        """NAS: a javító szkript a hiányzó csomagokat és a helyi hálózatra szűkített ufw-szabályt tartalmazza"""
+        checks = [nas.Check("Csomagok", False, fix="packages"), nas.Check("Felderítés", False, fix="ufw")]
+        with mock.patch.object(nas, "missing_packages", lambda: ["gvfs-fuse"]), \
+                mock.patch.object(nas, "local_subnet", lambda: "192.168.1.0/24"):
+            script = nas.fix_script(checks)
+        self.assertIn("apt-get install -y gvfs-fuse", script)
+        self.assertIn("allow from 192.168.1.0/24 to any port 5353 proto udp", script)
+        self.assertIn("allow from 192.168.1.0/24 to any app Samba", script)
+        self.assertEqual(nas.fix_script([nas.Check("Elérhetőség", False)]), "")
+
+
+class NasSettingsTest(WindowTestCase):
+    def test_settings_tabs_and_saving(self) -> None:
+        """Beállítások → Zenetár: Általános · Helyi · NAS fül, a NAS választás az OK-ra mentődik"""
+        from ui.nas_settings import NasBrowseDialog
+        from ui.settings_dialog import SettingsDialog
+        dialog = SettingsDialog(self.settings, True, page="Zenetár", folders_panel=QLabelStub())
+        self.addCleanup(dialog.deleteLater)
+        tabs = dialog.lib_tabs
+        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())], ["Általános", "Helyi", "NAS"])
+        self.assertEqual(dialog.nas_panel.host, nas.DEFAULT_HOST)
+
+        def fake_browse(browser):
+            browser.device = nas.Device("Másik", "masik.local", "192.168.1.50")
+            browser.share = "Zene"
+            return True
+        with mock.patch.object(NasBrowseDialog, "__init__", lambda self, _p=None: QDialogInit(self)), \
+                mock.patch.object(NasBrowseDialog, "exec", fake_browse), \
+                mock.patch.object(NasBrowseDialog, "root", property(lambda _s: "Albumok")):
+            dialog.nas_panel.browse_btn.click()
+        self.assertIn("masik.local", dialog.nas_panel.host_val.text())
+        self.assertIsNone(self.settings.value("nas/host"))  # még nem mentett
+        dialog.accept()
+        self.assertEqual((self.settings.value("nas/host"), self.settings.value("nas/share"),
+                          self.settings.value("nas/root"), self.settings.value("nas/last_ip")),
+                         ("masik.local", "Zene", "Albumok", "192.168.1.50"))
+
+
+def QLabelStub():  # noqa: N802 – a mappák paneljének helyén elég egy üres címke
+    from PySide6.QtWidgets import QLabel
+    return QLabel()
+
+
+def QDialogInit(dialog):  # noqa: N802
+    from PySide6.QtWidgets import QDialog
+    QDialog.__init__(dialog)
