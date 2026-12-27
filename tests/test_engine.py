@@ -19,9 +19,25 @@ class MatrixTest(AudioTestCase):
         state = p.audio_state()
         self.assertEqual((state["kind"], state["norm"], state["volume"]), ("pcm", "auto", "program"))
         self.assertIn("loudnorm=I=-18", m.af)
-        self.assertAlmostEqual(m.volume, 40)
+        # a Linux hangrendszerén át a korlát nem hat: ott a rendszer hangereje szabályoz
+        self.assertAlmostEqual(m.volume, 50)
+        self.assertEqual(p.diagnostic_info()["cap"], 100)
         self.assertFalse(m.mute)
         self.assertTrue(p.is_playing)
+
+    def test_t1_limit_only_on_alsa(self) -> None:
+        """Hangerőkorlát csak ALSA-kimeneten (és ALSA helyetti tartalék kimeneten)"""
+        p, m = self.make_player()
+        p.set_volume(50)
+        p.set_max_volume(80)
+        p.set_audio_output("alsa", HDMI)
+        self.start(p, "stereo.flac")
+        self.assertAlmostEqual(m.volume, 40)
+        self.assertEqual(p.diagnostic_info()["cap"], 80)
+        p.set_audio_output("pipewire", "auto", reason="az ALSA-eszköz foglalt")
+        self.assertAlmostEqual(m.volume, 40, msg="tartalék kimenetnél se legyen hirtelen hangos")
+        p.set_audio_output("pipewire", "auto")
+        self.assertAlmostEqual(m.volume, 50)
 
     def test_t2_raw_bitstream_pauses_and_locks_volume(self) -> None:
         """Nyers bitstream: biztonsági szünet, zárolt hangerő"""

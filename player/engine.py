@@ -513,11 +513,23 @@ class Player(QObject):
         rg = self._rg_gain if self._own_volume else 1.0
         return (max(self._effective_percent(), 0) / 100) ** 3 * self._sys_gain * rg
 
+    @property
+    def _cap_active(self) -> bool:
+        """A hangerőkorlát csak a közvetlen (ALSA) kimeneten hat: a Linux hangrendszerén át a
+        rendszer hangereje szabályoz. Ha az ALSA helyett csak ideiglenesen (tartalékként) szól a
+        hangrendszer, a korlát marad, hogy a váltástól ne legyen hirtelen hangos."""
+        return self._output[0] == "alsa" or bool(self._fallback_reason)
+
+    @property
+    def cap(self) -> int:
+        """A most érvényes hangerőkorlát (100, ha nem hat)."""
+        return self._cap if self._cap_active else 100
+
     def _effective_percent(self) -> float:
         """A csúszka értéke a hangerőkorláttal: 100%-nál is legfeljebb a korlát szerinti szint."""
         if self.external_volume:
             return 0.0 if self._trim_muted else 100.0 * self._trim
-        return self.volume * self._cap / 100
+        return self.volume * self.cap / 100
 
     # ---------- a rendszerhangerő követése (AC3 mód) ----------
     # A bitstream megkerüli a PipeWire-t, ezért a sink hangereje rá nem hatna. AC3 módban a
@@ -694,7 +706,8 @@ class Player(QObject):
         self._apply_filters()
 
     def set_max_volume(self, percent: int) -> None:
-        """Hangerőkorlát (10–100): a csúszka legnagyobb állásán is csak ekkora a tényleges hangerő."""
+        """Hangerőkorlát (10–100): a csúszka legnagyobb állásán is csak ekkora a tényleges hangerő
+        (csak ALSA-kimeneten, lásd `_cap_active`)."""
         self._cap = max(10, min(int(percent), 100))
         self.set_volume(self.volume)
 
@@ -829,6 +842,7 @@ class Player(QObject):
         self._bitstream_off = False  # új beállítás: újra megpróbálja
         self._ao_errors.clear()
         self._apply_output()
+        self.set_volume(self.volume)  # a hangerőkorlát a kimenet fajtájától függ
 
     def _apply_output(self) -> None:
         backend, device, spdif, ac3 = self._output
@@ -1043,7 +1057,7 @@ class Player(QObject):
             "format": out["format"] or "", "rate": out["rate"], "channels": out["channels"],
             "kind": self.output_kind, "bitstream_off": self._bitstream_off, "multi": self._multi,
             "codec": f"{track['codec'].upper()} {track['layout']}".strip() if track else "",
-            "volume": self.volume, "cap": self._cap, "muted": self._muted,
+            "volume": self.volume, "cap": self.cap, "muted": self._muted,
             "external": self.external_volume, "trim": self._trim, "trim_muted": self._trim_muted,
             "system_db": gains["system_db"], "system_pct": gains["system_pct"],
             "norm": gains["norm"], "rg_db": gains["rg_db"],

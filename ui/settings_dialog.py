@@ -397,7 +397,8 @@ class SettingsDialog(QDialog):
         title.setStyleSheet("font-weight: 600;")
         pl.addWidget(title)
         row = QHBoxLayout()
-        row.addWidget(QLabel("Hangerőkorlát:"))
+        self.max_vol_lbl = QLabel("Hangerőkorlát:")
+        row.addWidget(self.max_vol_lbl)
         self.max_vol_sp = QSpinBox()
         self.max_vol_sp.setRange(10, 100)
         self.max_vol_sp.setSuffix(" %")
@@ -407,7 +408,9 @@ class SettingsDialog(QDialog):
         pl.addLayout(row)
         pl.addWidget(_hint("A csúszka 100%-a legfeljebb ekkora tényleges hangerőt ad (a csúszka "
                            "ennek arányában működik). Véd attól, hogy egy véletlen mozdulat "
-                           "túl hangos hangot adjon.", 0))
+                           "túl hangos hangot adjon. Csak ALSA hangrendszernél (közvetlenül a "
+                           "soundbarra) hat; PipeWire / PulseAudio / Automatikus módban a rendszer "
+                           "hangereje szabályoz, ott a korlát nem halkít.", 0))
         pl.addSpacing(6)
         self.bar_vol_cb = _switch(pl, "A hangerőcsúszka a soundbar hangerejéhez igazodik",
                                   "„Közvetlenül a soundbarra” módban, ha a soundbar a hálózaton is "
@@ -543,6 +546,8 @@ class SettingsDialog(QDialog):
         self._saved_device = settings.value("audio/device", "auto")
         self._fill_devices()
         self.backend_cb.currentIndexChanged.connect(lambda _i: self._fill_devices())
+        self.backend_cb.currentIndexChanged.connect(lambda _i: self._update_cap_row())
+        self._update_cap_row()
         self.spdif_cb.setChecked(settings.value("audio/passthrough", False, type=bool))
         self.ac3_cb.setChecked(settings.value("audio/ac3_encode", False, type=bool))
         self.multi_cb.setChecked(settings.value("audio/multichannel_pcm", False, type=bool))
@@ -823,6 +828,13 @@ class SettingsDialog(QDialog):
             w.setVisible(mode == "auto")
         for w in (self.preamp_lbl, self.preamp_sp):
             w.setVisible(mode in ("track", "album"))
+
+    def _update_cap_row(self) -> None:
+        """A hangerőkorlát csak ALSA-kimeneten hat (lásd Player._cap_active)."""
+        on = self.backend_cb.currentData() == "alsa"
+        self.max_vol_sp.setEnabled(on)
+        self.max_vol_lbl.setEnabled(on)
+        self.max_vol_sp.setToolTip("" if on else "Csak ALSA hangrendszernél hat.")
 
     def _update_spdif_warning(self) -> None:
         bitstream = self.spdif_cb.isChecked() or self.ac3_cb.isChecked()
