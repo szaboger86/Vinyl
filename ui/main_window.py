@@ -25,7 +25,6 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
-    QButtonGroup,
     QFileDialog,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -98,6 +97,7 @@ from ui.playlist_widget import PlaylistList
 from ui.radio_panel import RadioPanel, RadioSide, RadioTree, saved_layout, station_pixmap
 from ui.track_table import ROLE_TRACKS, TrackList, split_mka_name, tracks_from_label
 from ui.settings_dialog import BACKENDS, SettingsDialog, audio_output_args
+from ui.side_tabs import SideTabs
 from ui.cover_manager import CoverManagerWindow
 from ui.storage_window import StorageWindow
 from ui.stream_dialog import StreamDialog
@@ -106,7 +106,15 @@ from ui.library_folders import LibraryFoldersPanel
 from ui.visualizer import VisualizerBar, VizSource, WinampCanvas, WinampWindow
 from ui.wishlist_panel import WishlistPanel
 
-VIEWS = ("artist", "album", "folder", "radio")  # Előadó / Album / Mappa / Rádió
+VIEWS = ("artist", "album", "folder", "radio", "nas")  # Előadó / Album / Mappa / Rádió / NAS
+LOCAL_VIEWS = (("artist", "Előadó"), ("album", "Album"), ("folder", "Mappa"))
+# a bal szélső függőleges fülek; a Helyi fül panelje a fenti három nézet között vált
+SOURCES = (("local", "Helyi"), ("nas", "NAS"), ("radio", "Rádió"))
+
+
+def source_of(view: str) -> str:
+    """Melyik bal szélső fülhöz tartozik a nézet."""
+    return view if view in ("radio", "nas") else "local"
 ICON_KEY = Qt.UserRole + 1     # a lista elemének „honnan töltsük az ikont” adata
 ICON_LOADED = Qt.UserRole + 2  # igaz, ha az ikon már a végleges
 SEARCH_HINT = "Szűrés — előadó, album, szám, fájlnév…   (Ctrl+F)"
@@ -489,13 +497,23 @@ class MainWindow(QMainWindow):
         file_menu.addAction(quit_action)
 
         view_menu = menubar.addMenu("Nézet")
-        self.view_actions = {}
-        view_group = QActionGroup(self)
-        for key, label in zip(VIEWS, ("Előadó szerint", "Album szerint", "Mappa szerint",
-                                     "Online rádió")):
+        self.source_actions = {}
+        source_group = QActionGroup(self)
+        for key, label in (("local", "Helyi zenetár"), ("nas", "NAS"), ("radio", "Online rádió")):
             act = QAction(label, self)
             act.setCheckable(True)
-            act.setActionGroup(view_group)
+            act.setActionGroup(source_group)
+            act.triggered.connect(lambda _checked=False, k=key: self._set_source(k))
+            view_menu.addAction(act)
+            self.source_actions[key] = act
+        view_menu.addSeparator()
+        self.view_actions = {}
+        self.view_group = QActionGroup(self)
+        for key, label in zip(VIEWS, ("Helyi: előadó szerint", "Helyi: album szerint",
+                                     "Helyi: mappa szerint")):
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setActionGroup(self.view_group)
             act.triggered.connect(lambda _checked=False, k=key: self._set_view(k))
             view_menu.addAction(act)
             self.view_actions[key] = act
@@ -597,27 +615,40 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self) -> QWidget:
         box = QFrame()
         box.setObjectName("sidebar")
-        box.setMinimumWidth(236)  # a négy nézetgomb felirata is kiférjen
-        lay = QVBoxLayout(box)
+        box.setMinimumWidth(210)
+        outer = QHBoxLayout(box)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        # bal szélen a függőleges fülek (Helyi / NAS / Rádió), mellettük a kiválasztott fül panelje
+        self.side_tabs = SideTabs(SOURCES)
+        self.side_tabs.changed.connect(self._set_source)
+        outer.addWidget(self.side_tabs)
+        content = QWidget()
+        outer.addWidget(content, 1)
+        lay = QVBoxLayout(content)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
+        # a Helyi fül saját váltója: Előadó · Album · Mappa
+        self.local_switch = QWidget()
+        switch_lay = QVBoxLayout(self.local_switch)
+        switch_lay.setContentsMargins(0, 0, 0, 0)
+        switch_lay.setSpacing(0)
         switch = QHBoxLayout()
         switch.setContentsMargins(10, 10, 10, 8)
         switch.setSpacing(4)
-        group = QButtonGroup(self)
-        group.setExclusive(True)
         self.view_buttons = {}
-        for key, name in zip(VIEWS, ("Előadó", "Album", "Mappa", "Rádió")):
+        for key, name in LOCAL_VIEWS:
             b = QPushButton(name)
             b.setCheckable(True)
+            b.setAutoExclusive(True)
             b.setObjectName("viewSwitch")
             b.clicked.connect(lambda _c=False, k=key: self._set_view(k))
-            group.addButton(b)
             switch.addWidget(b)
             self.view_buttons[key] = b
-        lay.addLayout(switch)
-        lay.addWidget(separator())
+        switch_lay.addLayout(switch)
+        switch_lay.addWidget(separator())
+        lay.addWidget(self.local_switch)
 
         # a nézetek külön listák, ugyanazon a helyen
         self.artist_list = QListWidget()
@@ -641,6 +672,11 @@ class MainWindow(QMainWindow):
         self.side_stack = QStackedWidget()
         for w in (self.artist_list, self.album_list, self.folder_tree, self.radio_tree):
             self.side_stack.addWidget(w)
+        # a NAS-zenetár helye; a bekötéséig csak tájékoztató szöveg
+        self.nas_side = QLabel("A NAS-zenetár\nmég nincs bekötve")
+        self.nas_side.setObjectName("dim")
+        self.nas_side.setAlignment(Qt.AlignCenter)
+        self.side_stack.addWidget(self.nas_side)
 
         # a lista alatt dokkolható vizualizáció-panel, húzható elválasztóval
         self.viz_dock = QFrame()
@@ -684,6 +720,26 @@ class MainWindow(QMainWindow):
         self.sidebar_footer.setFixedHeight(28)
         lay.addWidget(self.sidebar_footer)
         return box
+
+    def _build_nas_page(self) -> QWidget:
+        """A NAS-zenetár középső oldala; a hálózati betöltés bekötéséig csak tájékoztatás."""
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        head = QHBoxLayout()
+        head.setContentsMargins(24, 14, 24, 10)
+        title = QLabel("NAS")
+        title.setObjectName("title")
+        head.addWidget(title)
+        head.addStretch(1)
+        lay.addLayout(head)
+        lay.addWidget(separator())
+        note = QLabel("A hálózati zenetár (D-Link NAS) betöltése hamarosan érkezik.")
+        note.setObjectName("dim")
+        note.setAlignment(Qt.AlignCenter)
+        lay.addWidget(note, 1)
+        return page
 
     # ---------- közép ----------
     def _build_center(self) -> QWidget:
@@ -778,6 +834,7 @@ class MainWindow(QMainWindow):
         self.center_pages = QStackedWidget()
         self.center_pages.addWidget(library_page)
         self.center_pages.addWidget(self.radio_panel)
+        self.center_pages.addWidget(self._build_nas_page())
         # az equalizer a középső rész aljára dokkolható (vagy külön ablakban van)
         self.eq_panel = EqualizerPanel(self.settings)
         self.eq_window = EqualizerWindow(self.eq_panel, self.settings, self)
@@ -1098,17 +1155,36 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("A mappa kikerült a tárból.", 6000)
 
     # ---------- nézetváltás ----------
+    @property
+    def source(self) -> str:
+        """A kiválasztott bal szélső fül: local / nas / radio."""
+        return source_of(self.view)
+
+    def _set_source(self, source: str) -> None:
+        """Váltás a bal szélső fülek között; a Helyi fülön az utoljára használt nézet nyílik meg."""
+        if source == "local":
+            last = self.settings.value("view/local", "artist")
+            self._set_view(last if source_of(last) == "local" and last in VIEWS else "artist")
+        else:
+            self._set_view(source)
+
     def _set_view(self, view: str, reload: bool = True) -> None:
         self.view = view
+        source = self.source
         self.settings.setValue("view", view)
+        radio, nas = source == "radio", source == "nas"
+        if source == "local":
+            self.settings.setValue("view/local", view)
+            self.view_buttons[view].setChecked(True)
+            self.view_actions[view].setChecked(True)
         self._show_wishlist(False)
-        self.view_buttons[view].setChecked(True)
-        self.view_actions[view].setChecked(True)
+        self.side_tabs.set_current(source)
+        self.source_actions[source].setChecked(True)
+        self.local_switch.setVisible(source == "local")
         self.side_stack.setCurrentIndex(VIEWS.index(view))
         # albumrács csak az Előadó nézetben van; a másik kettőben a megnyitott album tölti ki a közepet
         self._show_grid(view == "artist")
-        radio = view == "radio"
-        self.center_pages.setCurrentIndex(1 if radio else 0)
+        self.center_pages.setCurrentIndex(2 if nas else 1 if radio else 0)
         self.right_pages.setCurrentIndex(1 if radio else 0)
         self.search_edit.setPlaceholderText(RADIO_SEARCH_HINT if radio else SEARCH_HINT)
         self.artist_pic.setVisible(False)
@@ -1385,6 +1461,9 @@ class MainWindow(QMainWindow):
         if self.view == "radio":
             self.radio_panel.set_query(self.query)
             self._radio_footer()
+            return
+        if self.source == "nas":
+            self.sidebar_footer.setText("  NAS  ·  nincs bekötve")
             return
         artists, albums, tracks = self.library.totals(self.query)
         all_tracks = self.library.totals()[2] if self.query else tracks
