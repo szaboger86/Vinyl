@@ -58,7 +58,7 @@ from library import duplicates, playlist_file
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
 from library.now_playing import NowPlaying
-from library import midi, nas
+from library import claude_account, midi, nas
 from library.radio import Station, is_slogan
 from library.radio_store import RadioStore
 from library.scanner import rescan_files
@@ -91,6 +91,7 @@ from ui.osd import VolumeOsd
 from ui.self_test import SelfTestWindow, self_test_available
 from ui.sound_check import SoundCheckWindow
 from ui.media_info import MediaInfoDialog
+from ui.troubleshoot_window import TroubleshootWindow
 from ui.effects_settings import fade_times
 from ui.midi_settings import active_soundfont, chosen_soundfonts, midi_gain
 from ui.toast import Toast
@@ -332,6 +333,7 @@ class MainWindow(QMainWindow):
         self._soundbar_confirmed = False  # a program futása alatt egyszer kérdezünk rá
         self._output_fallback = False     # a mentett kimenet nem nyílt meg: ideiglenesen az automatikus szól
         self._failed_in_row = 0           # egymás után ennyi szám nem volt lejátszható
+        self.troubleshooter: TroubleshootWindow | None = None  # első megnyitáskor jön létre
         self.sound_check: SoundCheckWindow | None = None  # „Miért nem szól?”, első megnyitáskor jön létre
         self.self_test: SelfTestWindow | None = None  # Önellenőrzés, első megnyitáskor jön létre
         self._auto_next = False           # igaz, ha a szám magától ért véget (nem kérdezünk rá)
@@ -568,6 +570,10 @@ class MainWindow(QMainWindow):
         sound_action = QAction("Miért nem szól?…", self)
         sound_action.triggered.connect(self._open_sound_check)
         tools_menu.addAction(sound_action)
+        trouble_action = QAction("Hibakereső (Claude)…", self)
+        trouble_action.setToolTip("Gombnyomásra megkeresi a hanghiba okát, és kérésre kijavítja")
+        trouble_action.triggered.connect(self._open_troubleshooter)
+        tools_menu.addAction(trouble_action)
         info_action = QAction("Médiainfó…", self)
         info_action.setToolTip("A most szóló vagy a kijelölt szám minden adata (kodek, bitráta, …)")
         info_action.triggered.connect(lambda: self._open_media_info())
@@ -2079,9 +2085,37 @@ class MainWindow(QMainWindow):
         dialog = MediaInfoDialog(path, active_soundfont(self.settings), self)
         dialog.show()
 
+    def _open_troubleshooter(self) -> None:
+        """Eszközök → Hibakereső (Claude). Claude-bejelentkezés nélkül a Beállításokba terel."""
+        status = claude_account.check()
+        if not status.ready:
+            box = QMessageBox(QMessageBox.Information, "Hibakereső (Claude)",
+                              "A hibakeresőhöz Claude-bejelentkezés kell.\n\n" + status.summary()
+                              + "\n\nA Beállítások → Hibaelhárítás oldalon egy gombnyomással "
+                              "beállítható (Claude-előfizetés kell hozzá).", QMessageBox.NoButton, self)
+            go = box.addButton("Beállítások → Hibaelhárítás", QMessageBox.AcceptRole)
+            box.addButton("Mégse", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() is go:
+                self._open_settings("Hibaelhárítás")
+            return
+        if self.troubleshooter is None:
+            self.troubleshooter = TroubleshootWindow(self.settings, self._sound_facts, self)
+            self.troubleshooter.settings_changed.connect(self._troubleshooter_settings_changed)
+        self.troubleshooter.show()
+        self.troubleshooter.raise_()
+        self.troubleshooter.activateWindow()
+
+    def _troubleshooter_settings_changed(self) -> None:
+        """A hibakereső a Vinyl beállításait írta át: ugyanúgy érvényesítjük, mint OK után."""
+        LOG.info("A hibakereső módosította a beállításokat")
+        self._apply_audio_output()
+        self.apply_general_settings()
+
     def _open_sound_check(self) -> None:
         if self.sound_check is None:
             self.sound_check = SoundCheckWindow(self._sound_facts, self)
+            self.sound_check.troubleshoot_requested.connect(self._open_troubleshooter)
         self.sound_check.show()
         self.sound_check.raise_()
         self.sound_check.activateWindow()

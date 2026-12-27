@@ -8,7 +8,16 @@ import threading
 from html import escape
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtWidgets import QDialog, QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
 
 from player.diagnose import Report, analyze, format_db, system_snapshot
 from ui import style
@@ -20,6 +29,7 @@ MARKS = {"ok": ("✓", "#2e9d5b"), "warn": ("!", "#c97d12"), "bad": ("✕", "#d1
 
 class SoundCheckWindow(QDialog):
     _snapshot_ready = Signal(object)  # a háttérszálból a főszálra; None = nem sikerült
+    troubleshoot_requested = Signal()  # „Hibakereső (Claude)…”: ha ez a panel nem segített
 
     def __init__(self, facts, parent=None) -> None:
         """facts() → (lejátszó, soundbar, az mpv eszközlistája); a főszálon hívjuk."""
@@ -35,7 +45,18 @@ class SoundCheckWindow(QDialog):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        outer.addWidget(scroll)
+        outer.addWidget(scroll, 1)
+        bottom = QHBoxLayout()
+        bottom.setContentsMargins(14, 6, 14, 10)
+        hint = QLabel("Nem segített?")
+        hint.setObjectName("dim")
+        bottom.addWidget(hint)
+        claude_btn = QPushButton("Hibakereső (Claude)…")
+        claude_btn.setToolTip("A Claude végignézi a gépet, megnevezi az okot, és kérésre kijavítja")
+        claude_btn.clicked.connect(self.troubleshoot_requested)
+        bottom.addWidget(claude_btn)
+        bottom.addStretch(1)
+        outer.addLayout(bottom)
         page = QWidget()
         page.setObjectName("page")
         scroll.setWidget(page)

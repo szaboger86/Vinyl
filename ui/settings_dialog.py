@@ -1,4 +1,5 @@
-"""A Beállítások ablak: Általános, Zenetár, Lejátszás, Audió, Értesítések, Naplózás és Megjelenés fül."""
+"""A Beállítások ablak: Általános, Zenetár, Lejátszás, Audió, Értesítések, Naplózás, Hibaelhárítás és
+Megjelenés fül."""
 
 import re
 
@@ -36,6 +37,7 @@ from ui.library_folders import ScanIndicator
 from ui.effects_settings import EffectsSettingsPanel
 from ui.midi_settings import MidiSettingsPanel
 from ui.nas_settings import NasSettingsPanel
+from ui.troubleshoot_settings import TroubleshootSettingsPanel
 
 
 # hangerő-kiegyenlítés módjai
@@ -711,6 +713,13 @@ class SettingsDialog(QDialog):
         lg.addStretch(1)
         _add_page(pages, logp)
         names.append("Naplózás")
+
+        # ---------- Hibaelhárítás: Claude-fiók a hibakeresőhöz ----------
+        trouble, tr = _page()
+        self.troubleshoot_panel = TroubleshootSettingsPanel()
+        tr.addWidget(self.troubleshoot_panel, 1)
+        _add_page(pages, trouble)
+        names.append("Hibaelhárítás")
 
         # ---------- Megjelenés ----------
         look, a = _page()

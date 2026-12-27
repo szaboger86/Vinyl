@@ -6,6 +6,7 @@ from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
 
 from app_paths import app_settings
+from library import claude_account
 from library.radio import Station
 from player import engine
 from tests.base import APP, AudioTestCase, spin, wait_until
@@ -31,6 +32,8 @@ class WindowTestCase(AudioTestCase):
             mock.patch.object(main_window, "SpectrumAnalyzer", None),
             mock.patch.object(main_window, "Mpris", None),  # az asztal ne lássa a teszteket lejátszónak
             mock.patch.object(main_window.QMessageBox, "exec", lambda box: self.dialogs.append(box.text())),
+            # a Beállítások Hibaelhárítás oldala ne a gép valódi Claude Code-ját kérdezze
+            mock.patch.object(claude_account, "check", lambda: claude_account.Status()),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
