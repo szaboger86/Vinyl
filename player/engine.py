@@ -1048,6 +1048,8 @@ class Player(QObject):
             "system_db": gains["system_db"], "system_pct": gains["system_pct"],
             "norm": gains["norm"], "rg_db": gains["rg_db"],
             "eq_db": gains["eq_preamp_db"] if self._eq_state else None,
+            # a legerősebb EQ-sáv (legalább 0): ennyi előerősítő-halkítás kell a torzítás ellen
+            "eq_max": max([0.0, *self._eq_state[0]]) if self._eq_state else None,
         }
 
     def audio_state(self) -> dict:

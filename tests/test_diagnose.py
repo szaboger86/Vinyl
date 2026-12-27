@@ -78,6 +78,39 @@ class AnalyzeTest(unittest.TestCase):
         r = report({"format": "spdif-ac3", "kind": "encoded", "trim": 0.5, "eq_db": -6.0})
         self.assertAlmostEqual(r.total_db, -24.06, places=1)
 
+    def test_stacked_cuts_are_all_named(self) -> None:
+        """Panel: több halkítás összeadódik – mind szerepel a tanácsban (csúszka, rendszerhangerő, EQ)"""
+        # a valós eset: AC3 a soundbarra, csúszka 45%, a HDMI-kimenet a Linuxban 39%, EQ-előerősítő −14 dB
+        r = report({"format": "spdif-ac3", "kind": "encoded", "external": False, "volume": 45,
+                    "system_db": diagnose.percent_db(39), "system_pct": 39, "eq_db": -14.0, "eq_max": 4.0})
+        self.assertTrue(r.headline.startswith("Nagyon halk"), r.headline)
+        self.assertLess(r.total_db, -55)
+        for part in ("Vinyl csúszka (45%)", "A soundbar hangereje a Linuxban (39%)",
+                     "Rendszerhangerő követése", "Equalizer előerősítő", "−4,0 dB"):
+            self.assertIn(part, r.advice)
+        self.assertTrue(any("legerősebb sáv csak +4,0 dB" in n for n in r.notes), r.notes)
+        # enyhébb halkításnál nincs figyelmeztetés, és a szükségesnél nem több EQ-halkítás sem jelez
+        r = report({"external": False, "volume": 80, "eq_db": -4.0, "eq_max": 4.0})
+        self.assertEqual(r.kind, "ok")
+        self.assertFalse(any("előerősítője" in n for n in r.notes))
+
+    def test_hushed_between_thresholds(self) -> None:
+        """Panel: −30 és −40 dB között „Halk”, a hangerőkorláttal együtt"""
+        r = report({**SYSTEM_MODE, "volume": 50, "cap": 50})  # −18 + −18 dB
+        self.assertTrue(r.headline.startswith("Halk"), r.headline)
+        self.assertIn("Hangerőkorlát", r.advice)
+
+    def test_plays_on_laptop_speaker_while_soundbar_is_connected(self) -> None:
+        """Panel: jelzi, ha a hang a laptop hangszórójából szól, miközben a soundbar csatlakozik"""
+        snapshot = system("pipewire", 99, [{**stream("Vinyl", own=True), "sink": 3, "outs": [3]}])
+        snapshot["sinks"].append({"index": 3, "name": "speaker", "hw": "hw:Generic_1,0",
+                                  "label": "Beépített hangszóró", "outs": [3], "running": True,
+                                  "muted": False, "pct": 73, "db": diagnose.percent_db(73)})
+        snapshot["default"] = "speaker"
+        r = report({**SYSTEM_MODE, "volume": 100}, snapshot=snapshot)
+        self.assertIn("Beépített hangszóró – nem ezen: Citation MB", r.headline)
+        self.assertIn("Beállítások → Audió → Eszköz", r.advice)
+
     def test_missing_soundbar(self) -> None:
         """Panel: lehúzott vagy kikapcsolt soundbar"""
         self.assertIn("nincs csatlakoztatva", report(snapshot=system(hdmi=False)).headline)

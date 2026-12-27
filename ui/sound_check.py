@@ -114,7 +114,7 @@ class SoundCheckWindow(QDialog):
         if r.headline != self._logged:
             self._logged = r.headline
             LOG.info("Miért nem szól: %s %s", r.headline, r.advice)
-        advice = f"<br><span style='color:{style.TEXT1}'>{escape(r.advice)}</span>" if r.advice else ""
+        advice = f"<br><span style='color:{style.TEXT1}'>{escape(r.advice).replace(chr(10), '<br>')}</span>" if r.advice else ""
         self._set(self.verdict, f"<table><tr><td style='color:{color}; font-size:20px; font-weight:700;"
                   f" padding-right:12px'>{mark}</td><td><span style='font-size:15px; font-weight:600'>"
                   f"{escape(r.headline)}</span>{advice}</td></tr></table>")
