@@ -18,7 +18,9 @@ def track(name: str) -> dict:
     return {"path": name, "title": name, "artist": "Előadó", "album": "Album", "duration": 200}
 
 
-class MainWindowTest(AudioTestCase):
+class WindowTestCase(AudioTestCase):
+    """Közös alap a főablak tesztjeihez: utánzott mpv, csendes párbeszédablakok, tiszta beállítások."""
+
     def setUp(self) -> None:
         super().setUp()
         self.dialogs: list[str] = []
@@ -45,6 +47,9 @@ class MainWindowTest(AudioTestCase):
         self.addCleanup(window.player.shutdown)
         self.addCleanup(window.hide)
         return window, window.player._mpv
+
+
+class MainWindowTest(WindowTestCase):
 
     def test_bad_files_are_skipped(self) -> None:
         """Hibás fájlok átugrása"""

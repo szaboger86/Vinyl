@@ -58,6 +58,7 @@ from library import duplicates, playlist_file
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
 from library.now_playing import NowPlaying
+from library import nas
 from library.radio import Station, is_slogan
 from library.radio_store import RadioStore
 from library.scanner import rescan_files
@@ -98,6 +99,7 @@ from ui.radio_panel import RadioPanel, RadioSide, RadioTree, saved_layout, stati
 from ui.track_table import ROLE_TRACKS, TrackList, split_mka_name, tracks_from_label
 from ui.settings_dialog import BACKENDS, SettingsDialog, audio_output_args
 from ui.side_tabs import SideTabs
+from ui.nas_panel import NasSide
 from ui.cover_manager import CoverManagerWindow
 from ui.storage_window import StorageWindow
 from ui.stream_dialog import StreamDialog
@@ -465,6 +467,8 @@ class MainWindow(QMainWindow):
             self._configure_soundbar()
         self._restore_queue()
         self._set_view(self.view, reload=False)
+        if self.source != "nas" and any(nas.is_nas_path(t["path"]) for t in self.queue):
+            self._nas_mount()  # a listán NAS-os szám is van: legyen lejátszható
         self.reload_library()
         if self.settings.value("library/scan_on_start", False, type=bool):
             QTimer.singleShot(1500, self._scan_on_start)
@@ -672,11 +676,20 @@ class MainWindow(QMainWindow):
         self.side_stack = QStackedWidget()
         for w in (self.artist_list, self.album_list, self.folder_tree, self.radio_tree):
             self.side_stack.addWidget(w)
-        # a NAS-zenetár helye; a bekötéséig csak tájékoztató szöveg
-        self.nas_side = QLabel("A NAS-zenetár\nmég nincs bekötve")
-        self.nas_side.setObjectName("dim")
-        self.nas_side.setAlignment(Qt.AlignCenter)
+        # a NAS fül panelje: alfülek és a NAS mappafája (a fülre kattintáskor csatolódik)
+        self.nas_side = NasSide(nas.DEFAULT_TABS)
+        self.nas_side.set_tab(self.settings.value("nas/tab", 0, type=int))
+        self.nas_side.tab_changed.connect(lambda i: self.settings.setValue("nas/tab", i))
+        self.nas_side.folder_selected.connect(self._nas_folder_selected)
+        self.nas_side.retry_requested.connect(self._nas_mount)
         self.side_stack.addWidget(self.nas_side)
+        self._nas_worker = None      # a csatolást végző háttérszál
+        self._nas_tag_worker = None  # a megnyitott mappa címkéit olvasó háttérszál
+        self._nas_generation = 0     # mappaváltáskor nő: a régi mappa címkéi már nem kellenek
+        self._nas_tags: dict[str, dict] = {}  # útvonal -> címkék (a munkamenet alatt)
+        self._nas_dir: str | None = None
+        self._nas_tag_dir: str | None = None  # amelyik mappa címkéit utoljára kértük
+        self._nas_threads: set = set()  # a még futó címkeolvasók (leállítva is, amíg ki nem lépnek)
 
         # a lista alatt dokkolható vizualizáció-panel, húzható elválasztóval
         self.viz_dock = QFrame()
@@ -722,7 +735,7 @@ class MainWindow(QMainWindow):
         return box
 
     def _build_nas_page(self) -> QWidget:
-        """A NAS-zenetár középső oldala; a hálózati betöltés bekötéséig csak tájékoztatás."""
+        """A NAS középső oldala, amíg nincs csatolva (betöltés, hiba); utána a zenetár oldala látszik."""
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -735,10 +748,11 @@ class MainWindow(QMainWindow):
         head.addStretch(1)
         lay.addLayout(head)
         lay.addWidget(separator())
-        note = QLabel("A hálózati zenetár (D-Link NAS) betöltése hamarosan érkezik.")
-        note.setObjectName("dim")
-        note.setAlignment(Qt.AlignCenter)
-        lay.addWidget(note, 1)
+        self.nas_note = QLabel()
+        self.nas_note.setObjectName("dim")
+        self.nas_note.setAlignment(Qt.AlignCenter)
+        self.nas_note.setWordWrap(True)
+        lay.addWidget(self.nas_note, 1)
         return page
 
     # ---------- közép ----------
@@ -1184,12 +1198,140 @@ class MainWindow(QMainWindow):
         self.side_stack.setCurrentIndex(VIEWS.index(view))
         # albumrács csak az Előadó nézetben van; a másik kettőben a megnyitott album tölti ki a közepet
         self._show_grid(view == "artist")
-        self.center_pages.setCurrentIndex(2 if nas else 1 if radio else 0)
+        self.center_pages.setCurrentIndex(2 if nas and not self.nas_side.ready else 1 if radio else 0)
+        if nas and not self.nas_side.ready:
+            self._nas_mount()
         self.right_pages.setCurrentIndex(1 if radio else 0)
         self.search_edit.setPlaceholderText(RADIO_SEARCH_HINT if radio else SEARCH_HINT)
         self.artist_pic.setVisible(False)
         if reload:
             self.reload_library()
+
+    # ---------- NAS ----------
+    def _nas_footer(self, text: str = "") -> None:
+        host = self.settings.value("nas/host", nas.DEFAULT_HOST)
+        if not text:
+            text = "csatolva" if self.nas_side.ready else "nincs csatolva"
+        self.sidebar_footer.setText(f"  NAS  ·  {host}  ·  {text}")
+
+    def _nas_mount(self) -> None:
+        """A NAS felcsatolása háttérszálon; közben „Betöltés…” látszik."""
+        if self._nas_worker is not None:
+            return
+        host = self.settings.value("nas/host", nas.DEFAULT_HOST)
+        self.nas_side.show_status(f"Betöltés…\n{host}", retry=False)
+        self.nas_note.setText("A NAS csatolása folyamatban…")
+        self._nas_footer("betöltés…")
+        self._nas_worker = nas.MountWorker(
+            host, self.settings.value("nas/share", nas.DEFAULT_SHARE),
+            self.settings.value("nas/root", nas.DEFAULT_ROOT), self.settings.value("nas/last_ip", ""))
+        self._nas_worker.done.connect(self._nas_mounted)
+        self._nas_worker.start()
+
+    def _nas_mounted(self, result) -> None:
+        self._nas_worker.wait()
+        self._nas_worker = None
+        if not result.path:
+            LOG.warning("A NAS nem csatolható: %s", result.error)
+            self.nas_side.show_status(result.error, retry=True)
+            self.nas_note.setText(result.error)
+            self._nas_footer("nem érhető el")
+            return
+        LOG.info("NAS csatolva: %s (%s)", result.path, result.ip)
+        if result.ip:
+            self.settings.setValue("nas/last_ip", result.ip)
+        self.nas_side.set_root(result.path)
+        if self.source == "nas":
+            self.center_pages.setCurrentIndex(0)
+        self._nas_footer()
+
+    def _nas_folder_selected(self, path: str) -> None:
+        self._nas_dir = path
+        if self.source == "nas":
+            self._show_nas_folder(path)
+
+    def _show_nas_folder(self, path: str) -> None:
+        """A NAS egy mappájának számai középen; a címkéket a háttérben olvassuk be."""
+        self._show_grid(False)
+        self.center_pages.setCurrentIndex(0)
+        # a fül gyökerénél nem gyűjtünk az almappákból (az egész NAS-t bejárná, és a többi fül
+        # mappáit is): ott csak a saját fájlok látszanak
+        tab_root = os.path.normpath(path) == os.path.normpath(self.nas_side.tab_root())
+        files, recursive = nas.folder_files(path, deep=not tab_root)
+        q = self.query.casefold()
+        if q:
+            files = [f for f in files if q in os.path.relpath(f, path).casefold()
+                     or q in (self._nas_tags.get(f, {}).get("title") or "").casefold()
+                     or q in (self._nas_tags.get(f, {}).get("artist") or "").casefold()]
+        rows, total = [], 0.0
+        for n, f in enumerate(files, 1):
+            t = self._nas_tags.get(f, {})
+            stem = os.path.splitext(os.path.basename(f))[0]
+            shown, extra = split_mka_name(f, t.get("title") or stem)
+            if recursive and shown == (t.get("title") or stem):
+                shown = os.path.relpath(f, path) if not t.get("title") else shown
+            dur = t.get("duration") or 0.0
+            total += dur
+            rows.append({"no": f"{n:02d}", "title": shown,
+                         "extra": extra or os.path.splitext(f)[1].lstrip(".").upper(),
+                         "tracks": tracks_from_label(extra), "time": fmt_time(dur) if dur else "",
+                         "path": f, "missing": False,
+                         "data": {"path": f, "title": t.get("title") or stem,
+                                  "artist": t.get("artist") or t.get("group_artist") or "",
+                                  "album": t.get("album") or os.path.basename(os.path.dirname(f)),
+                                  "duration": dur}})
+        name = self.nas_side.tabs[self.nas_side.current_tab][0] if tab_root else os.path.basename(path)
+        root = self.nas_side.root
+        rel = os.path.relpath(path, os.path.dirname(root)) if root else path
+        self.center_title.setText(name)
+        self.center_sub.setText(rel)
+        self.artist_pic.setVisible(False)
+        note = " · almappákkal együtt" if recursive else ""
+        if recursive and len(files) >= nas.MAX_FOLDER_FILES:
+            note = f" · az első {nas.MAX_FOLDER_FILES} az almappákból"
+        filt = "  (szűrve)" if q else ""
+        meta = f"{len(files)} fájl · {fmt_time(total)}{note}{filt}"
+        if not files and not q:
+            meta = "Válassz egy mappát bal oldalt."
+        self._show_rows(name, meta, rows, "Formátum")
+        self._nas_footer(f"{len(files)} fájl")
+        missing = [f for f in files if f not in self._nas_tags]
+        # ugyanannál a mappánál (pl. egy címkecsomag megérkezésekor) nem indítjuk újra
+        if path != self._nas_tag_dir or (missing and self._nas_tag_worker is None):
+            self._nas_read_tags(path, missing)
+
+    def _nas_read_tags(self, path: str, paths: list[str]) -> None:
+        if self._nas_tag_worker is not None:
+            self._nas_tag_worker.stop()
+        self._nas_generation += 1
+        self._nas_tag_dir = path
+        if not paths:
+            self._nas_tag_worker = None
+            return
+        worker = nas.TagWorker(self._nas_generation, paths, self.nas_side.root)
+        worker.batch.connect(self._nas_tags_read)
+        worker.finished.connect(lambda w=worker: self._nas_tag_thread_done(w))
+        self._nas_threads.add(worker)
+        self._nas_tag_worker = worker
+        worker.start()
+
+    def _nas_tag_thread_done(self, worker) -> None:
+        self._nas_threads.discard(worker)
+        if worker is self._nas_tag_worker:
+            self._nas_tag_worker = None
+        worker.deleteLater()
+
+    def _nas_tags_read(self, generation: int, tags: dict) -> None:
+        self._nas_tags.update(tags)  # a régi mappa címkéi is jók későbbre
+        if generation != self._nas_generation or self.source != "nas" or not self._nas_dir:
+            return
+        # a kijelölés és a görgetés maradjon meg a frissítés után
+        row = self.track_list.currentRow()
+        scroll = self.track_list.verticalScrollBar().value()
+        self._show_nas_folder(self._nas_dir)
+        if row >= 0:
+            self.track_list.setCurrentRow(row)
+        self.track_list.verticalScrollBar().setValue(scroll)
 
     # ---------- online rádió ----------
     def _radio_footer(self) -> None:
@@ -1463,7 +1605,10 @@ class MainWindow(QMainWindow):
             self._radio_footer()
             return
         if self.source == "nas":
-            self.sidebar_footer.setText("  NAS  ·  nincs bekötve")
+            if self._nas_dir:
+                self._show_nas_folder(self._nas_dir)
+            else:
+                self._nas_footer()
             return
         artists, albums, tracks = self.library.totals(self.query)
         all_tracks = self.library.totals()[2] if self.query else tracks
@@ -2340,6 +2485,11 @@ class MainWindow(QMainWindow):
         if self.cover_worker:
             self.cover_worker.stop()
             self.cover_worker.wait()  # legfeljebb az épp futó letöltés idejéig vár
+        for w in self._nas_threads:  # a NAS címkeolvasói: legfeljebb az épp olvasott fájlig
+            w.stop()
+            w.wait()
+        if self._nas_worker:
+            self._nas_worker.wait(1000)  # a csatolásra nem várunk sokáig
         # bezáráskor a listák már ne kérdezzenek az (épp lezárt) adatbázisból
         self._icon_timer.stop()
         for w in (self.artist_list, self.album_list, self.folder_tree, self.album_grid):
@@ -2951,8 +3101,11 @@ class MainWindow(QMainWindow):
             lambda: self._playlist_insert(self._tracks_of(source), as_next=True))
         menu.addSeparator()
         paths = [t["path"] for t in self._tracks_of(source)]
+        on_nas = [p for p in paths if nas.is_nas_path(p)]
+        paths = [p for p in paths if p not in on_nas]  # a NAS fájljait a program nem módosítja
         mp3 = [p for p in paths if is_writable(p)]
         edit = menu.addAction("Címkék szerkesztése…" if mp3 else
+                              "Címkék szerkesztése… (a NAS-on nem)" if on_nas and not paths else
                               "Címkék szerkesztése… (egyelőre csak MP3)")
         edit.setEnabled(bool(mp3))
         edit.triggered.connect(lambda: self._edit_tags(mp3, len(paths) - len(mp3)))
