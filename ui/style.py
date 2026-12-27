@@ -19,7 +19,7 @@ PALETTES = {
             "MP3": "#00d4ff", "FLAC": "#39ff88", "MKA": "#ff4fd8",
             "M4A": "#ff9f1c", "AAC": "#ff9f1c", "OGG": "#b388ff", "OPUS": "#b388ff",
             "WAV": "#ffe600", "AIFF": "#ffe600", "WV": "#2dffd0", "APE": "#2dffd0",
-            "WMA": "#ff5e5e",
+            "WMA": "#ff5e5e", "MID": "#ffb3e6", "MIDI": "#ffb3e6", "RMI": "#ffb3e6", "KAR": "#ffb3e6",
         },
         "FORMAT_MIXED": "#e8e6df", "FORMAT_OTHER": "#9ea3ad", "GLOW_ALPHA": 190,
         "MISSING": "#ff6b6b",  # az eltűnt (a lemezen nem található) számok címkéje
@@ -36,7 +36,7 @@ PALETTES = {
             "MP3": "#0077b6", "FLAC": "#17924a", "MKA": "#c2189e",
             "M4A": "#d9730d", "AAC": "#d9730d", "OGG": "#7b4fd6", "OPUS": "#7b4fd6",
             "WAV": "#a58b00", "AIFF": "#a58b00", "WV": "#0f9f86", "APE": "#0f9f86",
-            "WMA": "#d63b3b",
+            "WMA": "#d63b3b", "MID": "#b0407e", "MIDI": "#b0407e", "RMI": "#b0407e", "KAR": "#b0407e",
         },
         "FORMAT_MIXED": "#4a463d", "FORMAT_OTHER": "#6b675e", "GLOW_ALPHA": 90,
         "MISSING": "#c0392b",

@@ -9,11 +9,13 @@ import logging
 import math
 import shutil
 import subprocess
+import threading
 import time
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
 import app_log
+from library import midi, midi_synth
 from library.radio import clean_title
 from player.hdmi import hw_paths
 
@@ -41,6 +43,7 @@ AO_FAIL_LIMIT, AO_FAIL_WINDOW = 5, 5.0
 SWITCH_RETRIES = {"alsa": 10, "default": 2}
 SWITCH_RETRY_DELAY = 1000  # ms
 STATE_LOG_DELAY = 300  # ms: ennyi nyugalom után kerül a naplóba az új hangállapot (váltáskor több lépésben változik)
+MIDI_BUSY_DELAY = 400  # ms: ennél rövidebb MIDI-előkészítést nem írunk ki
 SWITCH_WATCH = 2000  # ms: ennyi idő után kell megnyílnia az új kimenetnek, különben újrapróbáljuk
 
 # élő adás: megszakadás után ennyi mp múlva próbál újra csatlakozni, összesen kb. 2 percig
@@ -70,6 +73,9 @@ class Player(QObject):
     stream_failed = Signal(str)        # az élő adás nem érhető el, a próbálkozás véget ért: üzenet
     _stream_lost = Signal(int)         # belső: megszakadt az adás (mpv szál → főszál), az indítás sorszáma
     _rg_loaded = Signal(float)         # belső: az új szám ReplayGain-erősítése (mpv szál → főszál)
+    _midi_ready = Signal(int, str, str, str)  # belső: MIDI előkészítve (sorszám, forrás, URI, hiba)
+    midi_loaded = Signal(str)          # elindult egy MIDI élő hangja (a vizualizáció ebből dolgozik): URI
+    midi_switch_failed = Signal(str)   # szóló MIDI-nél a hangszerkészlet-váltás nem sikerült: üzenet
 
     def __init__(self) -> None:
         super().__init__()
@@ -80,6 +86,15 @@ class Player(QObject):
         self.volume = 100
         self._live = False         # élő adás (internetes rádió) megy, vagy épp újracsatlakozik
         self._live_gen = 0         # minden indításnál nő: a régi adás késve érkező hibája ne számítson
+        self._midi_gen = 0         # minden indításnál nő: a régi MIDI késve elkészülő hangja ne induljon el
+        self._midi_opts = ("", midi.DEFAULT_GAIN)  # hangkészlet, hangerő (Beállítások → Audió → MIDI)
+        self._midi_path = ""       # a szóló (vagy készülő) MIDI; üres, ha más szól
+        self._midi_uri = ""        # az élő hangja (midi_synth); üres, amíg az első változat készül
+        self._midi_waiting = False
+        self._midi_busy = QTimer(self)  # csak a hosszabb előkészítést (nagy készlet) írjuk ki
+        self._midi_busy.setSingleShot(True)
+        self._midi_busy.setInterval(MIDI_BUSY_DELAY)
+        self._midi_busy.timeout.connect(lambda: self.output_status.emit("MIDI előkészítése…"))
         self._live_attempts = 0
         self._live_loaded_at = 0.0  # mikor kapcsolódott utoljára (0: még egyszer sem)
         self._live_title = ""
@@ -101,10 +116,12 @@ class Player(QObject):
             osc=False, ytdl=False, network_timeout=NETWORK_TIMEOUT,
             log_handler=self._mpv_log, loglevel=app_log.mpv_level(),
         )
+        self._mpv.register_stream_protocol(midi_synth.SCHEME, midi_synth.open_playback)
         app_log.set_mpv_level_hook(self._set_mpv_loglevel)
         self._ao_failing.connect(self._on_ao_failing)
         self._switch_failed.connect(self._schedule_retry)
         self._rg_loaded.connect(self._set_rg_gain)
+        self._midi_ready.connect(self._on_midi_ready)
         self._resume: tuple[str, float] | None = None  # kimenetváltás közbeni szám: (fájl, pozíció)
         self._resume_sent = False    # az új kimenethez a szám újratöltése már elindult
         self._fallback_reason = ""   # miért nem a beállított kimenet szól (a hívó adja meg)
@@ -338,13 +355,97 @@ class Player(QObject):
         if self._closed:
             return
         self._end_live()
+        self._end_midi()
+        if midi.is_midi(path):
+            self._midi_path = path
+            self._prepare_midi()
+            return
+        midi_synth.release()
         self._load(path)
+
+    # ---------- MIDI: a FluidSynth élőben adja a hangot az mpv-nek (library/midi_synth.py) ----------
+    def set_midi(self, soundfont: str, gain: float) -> None:
+        """A MIDI hangkészlete és hangereje. A most szóló MIDI is átvált: a régi hang szól, amíg az új
+        készlet betöltődik, és ugyanonnan folytatódik."""
+        opts = (soundfont or "", float(gain))
+        if opts == self._midi_opts:
+            return
+        self._midi_opts = opts
+        if not self._closed and self._midi_path and not (self._midi_uri and self._mpv.idle_active):
+            self._midi_gen += 1  # a régi készlettel készülő hang már nem kell
+            self._prepare_midi()
+
+    def _end_midi(self) -> None:
+        self._midi_gen += 1
+        self._midi_path = self._midi_uri = ""
+        self._midi_busy_done()
+
+    def _midi_busy_done(self) -> None:
+        shown = self._midi_waiting and not self._midi_busy.isActive()
+        self._midi_waiting = False
+        self._midi_busy.stop()
+        if shown:
+            self.output_status.emit("")
+
+    def _prepare_midi(self) -> None:
+        """A készlet betöltése háttérszálon: a nagy készlet 1–2 mp, addig se akadjon a felület."""
+        gen, path, opts = self._midi_gen, self._midi_path, self._midi_opts
+        LOG.info("MIDI előkészítése: %s (%s)", path, opts[0] or "alapértelmezett készlet")
+        self._midi_waiting = True
+        self._midi_busy.start()
+
+        def work() -> None:
+            try:
+                uri, err = midi_synth.prepare(path, *opts), ""
+            except midi.MidiError as exc:
+                uri, err = "", str(exc)
+            try:
+                self._midi_ready.emit(gen, path, uri, err)
+            except RuntimeError:
+                pass  # közben kilépett a program
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_midi_ready(self, gen: int, path: str, uri: str, err: str) -> None:
+        if self._closed or gen != self._midi_gen:
+            return  # közben másik szám indult, vagy megállították
+        self._midi_busy_done()
+        if self._midi_uri:
+            self._switch_midi(uri, err)
+            return
+        if err:
+            LOG.error("A MIDI nem játszható le (%s): %s", path, err)
+            self._path, self._last_error = path, (err, path)
+            self.failed.emit(err, True)
+            return
+        self._midi_uri = uri
+        self._load(uri)
+        self._path = path  # hibaüzenetben a fájl neve kell, nem az URI
+        self.midi_loaded.emit(uri)
+
+    def _switch_midi(self, uri: str, err: str) -> None:
+        """Szóló MIDI másik hangszerkészlettel: ugyanonnan folytatja, a szünet is megmarad."""
+        if err:
+            LOG.error("A hangszerkészlet-váltás nem sikerült: %s", err)
+            self.midi_switch_failed.emit(err)
+            return
+        if self._mpv.idle_active and not self._resume:
+            return  # közben véget ért a szám
+        pos = self._resume[1] if self._resume else self.position() or 0.0
+        self._midi_uri = uri
+        self._resume, self._resume_sent = (uri, pos), False
+        self._retries_left = SWITCH_RETRIES.get(self._output[0], SWITCH_RETRIES["default"])
+        self._load_resume()
+        self._watch_output()
+        self.midi_loaded.emit(uri)
 
     def play_stream(self, url: str) -> None:
         """Élő adás indítása. Ha megszakad, magától újracsatlakozik (LIVE_DELAYS)."""
         if self._closed:
             return
         self._end_live()
+        self._end_midi()
+        midi_synth.release()
         self._live, self._live_attempts, self._live_loaded_at = True, 0, 0.0
         self.stream_state.emit("connecting")
         self._load(url)
@@ -398,6 +499,8 @@ class Player(QObject):
     def stop(self) -> None:
         if not self._closed:
             self._end_live()
+            self._end_midi()
+            midi_synth.release()
             self._resume = None
             self._mpv.stop()
 
@@ -924,7 +1027,7 @@ class Player(QObject):
             self._hold = True
             self._mpv.pause = True
         self._resume_sent, self._file_loaded = True, False
-        self._mpv.command("loadfile", path, "replace", -1, options)
+        self._mpv.command("loadfile", midi_synth.reopen(path), "replace", -1, options)
 
     def _schedule_retry(self) -> None:
         """(főszál) A kimenet megnyitása elbukott: rövid várakozás után újra, ha van még próba."""
@@ -996,7 +1099,7 @@ class Player(QObject):
         self._hold = self._raw_possible()
         self._mpv.pause = self._hold
         self._refresh_chain()
-        self._mpv.command("loadfile", path, "replace", -1, f"start={pos:.3f}" if pos else "")
+        self._mpv.command("loadfile", midi_synth.reopen(path), "replace", -1, f"start={pos:.3f}" if pos else "")
 
     def retry_failed_output(self) -> None:
         """Sikertelen kimenetváltás után újra megpróbálja ugyanazt a kimenetet (pl. bekapcsolt soundbar),

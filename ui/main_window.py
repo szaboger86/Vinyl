@@ -58,7 +58,7 @@ from library import duplicates, playlist_file
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
 from library.now_playing import NowPlaying
-from library import nas
+from library import midi, nas
 from library.radio import Station, is_slogan
 from library.radio_store import RadioStore
 from library.scanner import rescan_files
@@ -90,6 +90,8 @@ from ui.folder_tree import fill_tree
 from ui.osd import VolumeOsd
 from ui.self_test import SelfTestWindow, self_test_available
 from ui.sound_check import SoundCheckWindow
+from ui.media_info import MediaInfoDialog
+from ui.midi_settings import active_soundfont, chosen_soundfonts, midi_gain
 from ui.toast import Toast
 from ui.icons import app_icon
 from ui.info_panel import InfoPanel
@@ -438,6 +440,8 @@ class MainWindow(QMainWindow):
             p.bitstream_failed.connect(lambda msg: self.statusBar().showMessage(msg, 15000))
             p.output_status.connect(self._output_status)
             p.output_failed.connect(self._audio_output_failed)
+            p.midi_loaded.connect(self._midi_loaded)
+            p.midi_switch_failed.connect(lambda msg: self.statusBar().showMessage(msg, 15000))
             p.safety_pause.connect(lambda msg: self.statusBar().showMessage(msg, 20000))
             self.soundbar = SoundbarVolume(p, self.settings, self)
             self.soundbar.changed.connect(self._soundbar_changed)
@@ -563,6 +567,12 @@ class MainWindow(QMainWindow):
         sound_action = QAction("Miért nem szól?…", self)
         sound_action.triggered.connect(self._open_sound_check)
         tools_menu.addAction(sound_action)
+        info_action = QAction("Médiainfó…", self)
+        info_action.setToolTip("A most szóló vagy a kijelölt szám minden adata (kodek, bitráta, …)")
+        info_action.triggered.connect(lambda: self._open_media_info())
+        tools_menu.addAction(info_action)
+        midi_menu = tools_menu.addMenu("MIDI-hangszerkészlet")
+        midi_menu.aboutToShow.connect(lambda: self._fill_midi_menu(midi_menu))
         storage_action = QAction("Zenék tárolása…", self)
         storage_action.triggered.connect(self._open_storage)
         tools_menu.addAction(storage_action)
@@ -1928,6 +1938,13 @@ class MainWindow(QMainWindow):
         self.audio_status.setToolTip("Hangkimenet váltása: Linux hangrendszer vagy közvetlenül "
                                      "a soundbarra")
         self.audio_status.clicked.connect(self._open_audio_popup)
+        self.midi_button = QPushButton()  # csak MIDI-számnál látszik
+        self.midi_button.setObjectName("flat")
+        self.midi_button.setCursor(Qt.PointingHandCursor)
+        self.midi_button.setToolTip("Váltás másik MIDI-hangszerkészletre")
+        self.midi_button.clicked.connect(self._open_midi_menu)
+        self.midi_button.hide()
+        bar.addPermanentWidget(self.midi_button)
         bar.addPermanentWidget(self.audio_status)
         visible = self.settings.value("view/statusbar", True, type=bool)
         bar.setVisible(visible)
@@ -1996,6 +2013,70 @@ class MainWindow(QMainWindow):
         if not self.player:
             popup.setEnabled(False)
         popup.popup_above(self.audio_status)
+
+    # ---------- MIDI: gyors váltás a kipipált hangszerkészletek közt ----------
+    def _fill_midi_menu(self, menu: QMenu) -> None:
+        menu.clear()
+        active = active_soundfont(self.settings)
+        group = QActionGroup(menu)
+        for path in chosen_soundfonts(self.settings):
+            act = menu.addAction(midi.soundfont_label(Path(path)))
+            act.setCheckable(True)
+            act.setChecked(path == active)
+            group.addAction(act)
+            act.triggered.connect(lambda _c=False, p=path: self._choose_soundfont(p))
+        menu.addSeparator()
+        menu.addAction("MIDI beállításai…").triggered.connect(lambda: self._open_settings("Audió/MIDI"))
+
+    def _open_midi_menu(self) -> None:
+        menu = QMenu(self)
+        self._fill_midi_menu(menu)
+        top = self.midi_button.mapToGlobal(self.midi_button.rect().topLeft())
+        menu.exec(top - QPoint(0, menu.sizeHint().height()))
+        menu.deleteLater()
+
+    def _choose_soundfont(self, path: str) -> None:
+        self.settings.setValue("midi/soundfont", path)
+        if self.player:
+            self.player.set_midi(path, midi_gain(self.settings))
+        self._update_midi_button()
+
+    def _midi_loaded(self, uri: str) -> None:
+        """Elindult (vagy készletet váltott) a MIDI: a vizualizáció is ezt a hangot mutassa."""
+        if self.analyzer:
+            self.analyzer.load(uri)
+            self.visualizer.start()
+
+    def _update_midi_button(self) -> None:
+        track = self.queue[self.queue_index] if 0 <= self.queue_index < len(self.queue) else {}
+        on = self.radio_playing is None and midi.is_midi(track.get("path") or "")
+        self.midi_button.setVisible(on)
+        if on:
+            font = midi.resolve_soundfont(active_soundfont(self.settings))
+            self.midi_button.setText("MIDI: " + (midi.soundfont_label(font) if font else "nincs hangszerkészlet"))
+
+    def _media_info_target(self) -> str:
+        """Eszközök → Médiainfó: a kijelölt szám, ha nincs, a most szóló (rádiónál nincs ilyen)."""
+        item = self.track_list.currentItem()
+        if item is not None and item.isSelected() and item.data(Qt.UserRole):
+            return item.data(Qt.UserRole)["path"]
+        if self.radio_playing is None and 0 <= self.queue_index < len(self.queue):
+            return self.queue[self.queue_index].get("path") or ""
+        return ""
+
+    def _open_media_info(self, path: str = "") -> None:
+        """Külön (nem modális) ablak a fájl minden adatával; több is nyitva lehet egyszerre."""
+        path = path or self._media_info_target()
+        if not path or not os.path.exists(path):
+            start = os.path.dirname(path) if path else str(Path.home())
+            path, _f = QFileDialog.getOpenFileName(
+                self, "Médiainfó – fájl választása", start,
+                "Hangfájlok (*.mp3 *.flac *.mka *.mkv *.m4a *.ogg *.opus *.wav *.mid *.midi *.rmi *.kar);;"
+                "Minden fájl (*)")
+            if not path:
+                return
+        dialog = MediaInfoDialog(path, active_soundfont(self.settings), self)
+        dialog.show()
 
     def _open_sound_check(self) -> None:
         if self.sound_check is None:
@@ -2073,6 +2154,7 @@ class MainWindow(QMainWindow):
         if self.soundbar and self.soundbar.connected and not self.soundbar.linked:
             parts.append("Soundbar: némítva" if self.soundbar.muted else f"Soundbar: {self.soundbar.level}%")
         self.audio_status.setText("Audio kimenet: " + " · ".join(parts))
+        self._update_midi_button()
         self._update_volume_controls(info.get("volume_control", True), info.get("system_volume"))
 
     def _update_volume_controls(self, usable: bool, system_pct: int | None = None) -> None:
@@ -2155,6 +2237,7 @@ class MainWindow(QMainWindow):
         p.set_track_preference(st.value("audio/track_pref", "auto"))
         p.set_safe_switch(st.value("audio/safe_switch", True, type=bool))
         p.set_max_volume(st.value("volume/max", 100, type=int))
+        p.set_midi(active_soundfont(st), midi_gain(st))
         self.viz_source.follow_gain = st.value("viz/follow_gain", True, type=bool)
         p.set_normalization(st.value("normalize/mode", "off"), st.value("normalize/target", -18, type=int),
                             st.value("normalize/rg_preamp", 0.0, type=float))
@@ -3080,6 +3163,12 @@ class MainWindow(QMainWindow):
     def _playlist_menu(self, pos) -> None:
         menu = QMenu(self)
         rows = sorted(self.playlist_list.row(i) for i in self.playlist_list.selectedItems())
+        item = self.playlist_list.itemAt(pos)
+        row = self.playlist_list.row(item) if item is not None else -1
+        if 0 <= row < len(self.queue) and self.queue[row].get("path"):
+            path = self.queue[row]["path"]
+            menu.addAction("Médiainfó…").triggered.connect(lambda: self._open_media_info(path))
+            menu.addSeparator()
         if rows:
             menu.addAction("Eltávolítás a listáról").triggered.connect(
                 lambda: self._playlist_remove(rows))
@@ -3121,6 +3210,9 @@ class MainWindow(QMainWindow):
             lambda: self._playlist_insert(self._tracks_of(source)))
         menu.addAction("Lejátszás következőként").triggered.connect(
             lambda: self._playlist_insert(self._tracks_of(source), as_next=True))
+        if source is self.track_list and item.data(Qt.UserRole):
+            path = item.data(Qt.UserRole)["path"]
+            menu.addAction("Médiainfó…").triggered.connect(lambda: self._open_media_info(path))
         menu.addSeparator()
         paths = [t["path"] for t in self._tracks_of(source)]
         on_nas = [p for p in paths if nas.is_nas_path(p)]
@@ -3317,8 +3409,12 @@ class MainWindow(QMainWindow):
         # ha a soundbar hangereje elérhető, előbb biztonságos szintre áll, és csak utána indul
         self.soundbar.prepare(lambda: self.player.play(t["path"]))
         if self.analyzer:
-            self.analyzer.load(t["path"])
+            if midi.is_midi(t["path"]):
+                self.analyzer.clear()  # az élő hangja az indulásakor jön (_midi_loaded)
+            else:
+                self.analyzer.load(t["path"])
             self.visualizer.start()
+        self._update_midi_button()
         self.playlist_list.setCurrentRow(i)
         self.np_title.setText(t["title"])
         self.np_artist.setText(f"{t['artist']} — {t['album']}")

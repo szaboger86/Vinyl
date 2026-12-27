@@ -1,6 +1,6 @@
 """Színképelemző a vizualizációhoz.
 
-Az ffmpeg háttérszálban nyers hangmintává bontja a lejátszott számot, és a lejátszási
+Az ffmpeg (MIDI-nél a FluidSynth) háttérszálban nyers hangmintává bontja a lejátszott számot, és a lejátszási
 pozíció körüli részből gyors Fourier-transzformációval (FFT) oszlopmagasságokat számol.
 Mivel a pozíció alapján dolgozik, tekerésnél és szünetnél is szinkronban marad.
 Ugyanebből a pufferből adja az élő hullámalakot (oszcilloszkóp) és a teljes szám
@@ -11,6 +11,8 @@ import subprocess
 import threading
 
 import numpy as np
+
+from library import midi_synth
 
 SAMPLE_RATE = 44100
 BLOCK = 1024                  # a hullámforma-áttekintés blokkmérete (~23 ms)
@@ -45,6 +47,14 @@ class SpectrumAnalyzer:
         self._ov_cache = None
 
     # ---------- betöltés ----------
+    def clear(self) -> None:
+        """Nincs mit mutatni, amíg új szám nem töltődik be."""
+        self._stop_decoder()
+        with self._lock:
+            self._path, self._buf, self._start, self._done = None, bytearray(), 0.0, True
+            self._env_min, self._env_max, self._env_len = [], [], 0
+            self._carry, self._ov_sig, self._ov_cache = b"", None, None
+
     def load(self, path: str, start: float = 0.0) -> None:
         self._stop_decoder()
         with self._lock:
@@ -56,7 +66,8 @@ class SpectrumAnalyzer:
             self._path = path
             self._env_min, self._env_max, self._env_len = [], [], 0
             self._carry, self._ov_sig, self._ov_cache = b"", None, None
-        threading.Thread(target=self._decode, args=(path, self._start, gen), daemon=True).start()
+        decode = self._decode_midi if midi_synth.is_uri(path) else self._decode
+        threading.Thread(target=decode, args=(path, self._start, gen), daemon=True).start()
 
     def _decode(self, path: str, start: float, gen: int) -> None:
         cmd = ["ffmpeg", "-v", "quiet", "-nostdin", "-ss", f"{start:.3f}", "-i", path,
@@ -88,6 +99,32 @@ class SpectrumAnalyzer:
         finally:
             proc.kill()
             proc.wait()
+            with self._lock:
+                if gen == self._gen:
+                    self._done = True
+
+    def _decode_midi(self, uri: str, start: float, gen: int) -> None:
+        """MIDI: a lejátszástól független szintetizátor, a valós időnél jóval gyorsabban."""
+        stream = None
+        try:
+            stream = midi_synth.open_uri(uri, SAMPLE_RATE)
+            if start:
+                stream.skip_to(start)
+            for _ in range(MAX_DECODE_SECONDS * 4):
+                stereo = np.frombuffer(stream.render(SAMPLE_RATE // 4), dtype=np.int16)
+                if not len(stereo):
+                    break
+                chunk = stereo.reshape(-1, 2).mean(axis=1).astype(np.int16).tobytes()
+                with self._lock:
+                    if gen != self._gen:
+                        return
+                    self._buf += chunk
+                    self._push_env(chunk)
+        except ValueError:
+            pass  # a lejátszó úgyis jelzi, hogy a fájl hibás
+        finally:
+            if stream:
+                stream.close()
             with self._lock:
                 if gen == self._gen:
                     self._done = True

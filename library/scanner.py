@@ -10,12 +10,13 @@ from pathlib import Path
 
 import mutagen
 
+from library import midi
 from library.db import Library
 
 AUDIO_EXTENSIONS = {
     ".flac", ".mp3", ".ogg", ".oga", ".opus", ".m4a", ".mp4", ".aac",
     ".wav", ".wv", ".ape", ".wma", ".aiff", ".aif", ".mka", ".mpc",
-}
+} | midi.MIDI_EXTENSIONS  # a MIDI/RMI-t a FluidSynth alakítja hanggá (library/midi.py)
 UNKNOWN_ARTIST = "Ismeretlen előadó"
 UNKNOWN_ALBUM = "Ismeretlen album"
 BATCH = 200  # ennyi szám után mentünk az adatbázisba
@@ -89,8 +90,32 @@ def folder_meta(path: Path, root: str | None = None) -> dict | None:
     return {"artist": artist, "year": int(m["year"]), "album": album}
 
 
+def _midi_tags(path: Path) -> dict:
+    """MIDI/RMI: cím és szerző az RMI INFO-mezőiből (ha van), a hossz a tempótérképből."""
+    try:
+        info, ok = midi.parse(str(path)), True
+    except midi.MidiError:
+        info, ok = midi.MidiInfo(), False
+    year = _leading_int(info.rmi_info.get("ICRD", ""))
+    return {
+        "artist": info.artist,
+        "album_artist": "",
+        "group_artist": info.artist or UNKNOWN_ARTIST,
+        "album": path.parent.name or UNKNOWN_ALBUM,
+        "title": info.title or path.stem,
+        "track_no": None,
+        "disc_no": None,
+        "year": year if year and 1900 < year < 2100 else None,
+        "duration": info.duration or None,
+        "format": path.suffix.lstrip(".").upper(),
+        "readable": ok,
+    }
+
+
 def read_tags(path: Path, root: str | None = None) -> dict:
     """Egy fájl címkéi. Ha nem olvasható a címke, a fájl- és mappanevekből pótol."""
+    if midi.is_midi(str(path)):
+        return _midi_tags(path)
     tags, length, ok = None, None, True
     try:
         f = mutagen.File(path, easy=True)
