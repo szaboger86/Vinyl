@@ -607,7 +607,6 @@ class MainWindow(QMainWindow):
         search = QLineEdit()
         self.search_edit = search
         search.setPlaceholderText(SEARCH_HINT)
-        search.setMaximumWidth(420)
         search.setClearButtonEnabled(True)
         # gépelés közben kis késleltetéssel szűr, hogy ne minden betűre számoljon
         self._search_timer = QTimer(self)
@@ -624,13 +623,7 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(6, 3, 6, 3)
         row.addWidget(menubar)
         row.addStretch(1)
-        row.addWidget(search, 3)
-        row.addStretch(1)
-        # a menüsor ugyanolyan széles helyet foglaljon, hogy a kereső középen legyen
-        spacer = QWidget()
-        spacer.setFixedWidth(180)
-        row.addWidget(spacer)
-        self.setMenuWidget(bar)
+        self.setMenuWidget(bar)  # a szűrőmező a bal oldali sávban van (_build_sidebar)
 
     # ---------- bal oldal ----------
     def _build_sidebar(self) -> QWidget:
@@ -649,6 +642,12 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(content)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
+
+        # a szűrőmező a bal sáv tetején: itt keresi az ember, minden fülön ugyanott van
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(10, 10, 10, 0)
+        search_row.addWidget(self.search_edit)
+        lay.addLayout(search_row)
 
         # a Helyi fül saját váltója: Előadó · Album · Mappa
         self.local_switch = QWidget()
