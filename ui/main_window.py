@@ -25,7 +25,6 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
-    QButtonGroup,
     QFileDialog,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -59,6 +58,7 @@ from library import duplicates, playlist_file
 from library.covers import cover_for_track, embedded_cover, find_artist_cover, forget_covers
 from library.db import Library
 from library.now_playing import NowPlaying
+from library import claude_account, midi, nas
 from library.radio import Station, is_slogan
 from library.radio_store import RadioStore
 from library.scanner import rescan_files
@@ -90,6 +90,10 @@ from ui.folder_tree import fill_tree
 from ui.osd import VolumeOsd
 from ui.self_test import SelfTestWindow, self_test_available
 from ui.sound_check import SoundCheckWindow
+from ui.media_info import MediaInfoDialog
+from ui.troubleshoot_window import TroubleshootWindow
+from ui.effects_settings import fade_times
+from ui.midi_settings import active_soundfont, chosen_soundfonts, midi_gain
 from ui.toast import Toast
 from ui.icons import app_icon
 from ui.info_panel import InfoPanel
@@ -98,6 +102,8 @@ from ui.playlist_widget import PlaylistList
 from ui.radio_panel import RadioPanel, RadioSide, RadioTree, saved_layout, station_pixmap
 from ui.track_table import ROLE_TRACKS, TrackList, split_mka_name, tracks_from_label
 from ui.settings_dialog import BACKENDS, SettingsDialog, audio_output_args
+from ui.side_tabs import SideTabs
+from ui.nas_panel import NasSide
 from ui.cover_manager import CoverManagerWindow
 from ui.storage_window import StorageWindow
 from ui.stream_dialog import StreamDialog
@@ -106,7 +112,15 @@ from ui.library_folders import LibraryFoldersPanel
 from ui.visualizer import VisualizerBar, VizSource, WinampCanvas, WinampWindow
 from ui.wishlist_panel import WishlistPanel
 
-VIEWS = ("artist", "album", "folder", "radio")  # Előadó / Album / Mappa / Rádió
+VIEWS = ("artist", "album", "folder", "radio", "nas")  # Előadó / Album / Mappa / Rádió / NAS
+LOCAL_VIEWS = (("artist", "Előadó"), ("album", "Album"), ("folder", "Mappa"))
+# a bal szélső függőleges fülek; a Helyi fül panelje a fenti három nézet között vált
+SOURCES = (("local", "Helyi"), ("nas", "NAS"), ("radio", "Rádió"))
+
+
+def source_of(view: str) -> str:
+    """Melyik bal szélső fülhöz tartozik a nézet."""
+    return view if view in ("radio", "nas") else "local"
 ICON_KEY = Qt.UserRole + 1     # a lista elemének „honnan töltsük az ikont” adata
 ICON_LOADED = Qt.UserRole + 2  # igaz, ha az ikon már a végleges
 SEARCH_HINT = "Szűrés — előadó, album, szám, fájlnév…   (Ctrl+F)"
@@ -319,6 +333,7 @@ class MainWindow(QMainWindow):
         self._soundbar_confirmed = False  # a program futása alatt egyszer kérdezünk rá
         self._output_fallback = False     # a mentett kimenet nem nyílt meg: ideiglenesen az automatikus szól
         self._failed_in_row = 0           # egymás után ennyi szám nem volt lejátszható
+        self.troubleshooter: TroubleshootWindow | None = None  # első megnyitáskor jön létre
         self.sound_check: SoundCheckWindow | None = None  # „Miért nem szól?”, első megnyitáskor jön létre
         self.self_test: SelfTestWindow | None = None  # Önellenőrzés, első megnyitáskor jön létre
         self._auto_next = False           # igaz, ha a szám magától ért véget (nem kérdezünk rá)
@@ -428,6 +443,8 @@ class MainWindow(QMainWindow):
             p.bitstream_failed.connect(lambda msg: self.statusBar().showMessage(msg, 15000))
             p.output_status.connect(self._output_status)
             p.output_failed.connect(self._audio_output_failed)
+            p.midi_loaded.connect(self._midi_loaded)
+            p.midi_switch_failed.connect(lambda msg: self.statusBar().showMessage(msg, 15000))
             p.safety_pause.connect(lambda msg: self.statusBar().showMessage(msg, 20000))
             self.soundbar = SoundbarVolume(p, self.settings, self)
             self.soundbar.changed.connect(self._soundbar_changed)
@@ -457,6 +474,8 @@ class MainWindow(QMainWindow):
             self._configure_soundbar()
         self._restore_queue()
         self._set_view(self.view, reload=False)
+        if self.source != "nas" and any(nas.is_nas_path(t["path"]) for t in self.queue):
+            self._nas_mount()  # a listán NAS-os szám is van: legyen lejátszható
         self.reload_library()
         if self.settings.value("library/scan_on_start", False, type=bool):
             QTimer.singleShot(1500, self._scan_on_start)
@@ -489,13 +508,23 @@ class MainWindow(QMainWindow):
         file_menu.addAction(quit_action)
 
         view_menu = menubar.addMenu("Nézet")
-        self.view_actions = {}
-        view_group = QActionGroup(self)
-        for key, label in zip(VIEWS, ("Előadó szerint", "Album szerint", "Mappa szerint",
-                                     "Online rádió")):
+        self.source_actions = {}
+        source_group = QActionGroup(self)
+        for key, label in (("local", "Helyi zenetár"), ("nas", "NAS"), ("radio", "Online rádió")):
             act = QAction(label, self)
             act.setCheckable(True)
-            act.setActionGroup(view_group)
+            act.setActionGroup(source_group)
+            act.triggered.connect(lambda _checked=False, k=key: self._set_source(k))
+            view_menu.addAction(act)
+            self.source_actions[key] = act
+        view_menu.addSeparator()
+        self.view_actions = {}
+        self.view_group = QActionGroup(self)
+        for key, label in zip(VIEWS, ("Helyi: előadó szerint", "Helyi: album szerint",
+                                     "Helyi: mappa szerint")):
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setActionGroup(self.view_group)
             act.triggered.connect(lambda _checked=False, k=key: self._set_view(k))
             view_menu.addAction(act)
             self.view_actions[key] = act
@@ -541,6 +570,16 @@ class MainWindow(QMainWindow):
         sound_action = QAction("Miért nem szól?…", self)
         sound_action.triggered.connect(self._open_sound_check)
         tools_menu.addAction(sound_action)
+        trouble_action = QAction("Hibakereső (Claude)…", self)
+        trouble_action.setToolTip("Gombnyomásra megkeresi a hanghiba okát, és kérésre kijavítja")
+        trouble_action.triggered.connect(self._open_troubleshooter)
+        tools_menu.addAction(trouble_action)
+        info_action = QAction("Médiainfó…", self)
+        info_action.setToolTip("A most szóló vagy a kijelölt szám minden adata (kodek, bitráta, …)")
+        info_action.triggered.connect(lambda: self._open_media_info())
+        tools_menu.addAction(info_action)
+        midi_menu = tools_menu.addMenu("MIDI-hangszerkészlet")
+        midi_menu.aboutToShow.connect(lambda: self._fill_midi_menu(midi_menu))
         storage_action = QAction("Zenék tárolása…", self)
         storage_action.triggered.connect(self._open_storage)
         tools_menu.addAction(storage_action)
@@ -568,7 +607,6 @@ class MainWindow(QMainWindow):
         search = QLineEdit()
         self.search_edit = search
         search.setPlaceholderText(SEARCH_HINT)
-        search.setMaximumWidth(420)
         search.setClearButtonEnabled(True)
         # gépelés közben kis késleltetéssel szűr, hogy ne minden betűre számoljon
         self._search_timer = QTimer(self)
@@ -585,39 +623,52 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(6, 3, 6, 3)
         row.addWidget(menubar)
         row.addStretch(1)
-        row.addWidget(search, 3)
-        row.addStretch(1)
-        # a menüsor ugyanolyan széles helyet foglaljon, hogy a kereső középen legyen
-        spacer = QWidget()
-        spacer.setFixedWidth(180)
-        row.addWidget(spacer)
-        self.setMenuWidget(bar)
+        self.setMenuWidget(bar)  # a szűrőmező a bal oldali sávban van (_build_sidebar)
 
     # ---------- bal oldal ----------
     def _build_sidebar(self) -> QWidget:
         box = QFrame()
         box.setObjectName("sidebar")
-        box.setMinimumWidth(236)  # a négy nézetgomb felirata is kiférjen
-        lay = QVBoxLayout(box)
+        box.setMinimumWidth(210)
+        outer = QHBoxLayout(box)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        # bal szélen a függőleges fülek (Helyi / NAS / Rádió), mellettük a kiválasztott fül panelje
+        self.side_tabs = SideTabs(SOURCES)
+        self.side_tabs.changed.connect(self._set_source)
+        outer.addWidget(self.side_tabs)
+        content = QWidget()
+        outer.addWidget(content, 1)
+        lay = QVBoxLayout(content)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
+        # a szűrőmező a bal sáv tetején: itt keresi az ember, minden fülön ugyanott van
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(10, 10, 10, 0)
+        search_row.addWidget(self.search_edit)
+        lay.addLayout(search_row)
+
+        # a Helyi fül saját váltója: Előadó · Album · Mappa
+        self.local_switch = QWidget()
+        switch_lay = QVBoxLayout(self.local_switch)
+        switch_lay.setContentsMargins(0, 0, 0, 0)
+        switch_lay.setSpacing(0)
         switch = QHBoxLayout()
         switch.setContentsMargins(10, 10, 10, 8)
         switch.setSpacing(4)
-        group = QButtonGroup(self)
-        group.setExclusive(True)
         self.view_buttons = {}
-        for key, name in zip(VIEWS, ("Előadó", "Album", "Mappa", "Rádió")):
+        for key, name in LOCAL_VIEWS:
             b = QPushButton(name)
             b.setCheckable(True)
+            b.setAutoExclusive(True)
             b.setObjectName("viewSwitch")
             b.clicked.connect(lambda _c=False, k=key: self._set_view(k))
-            group.addButton(b)
             switch.addWidget(b)
             self.view_buttons[key] = b
-        lay.addLayout(switch)
-        lay.addWidget(separator())
+        switch_lay.addLayout(switch)
+        switch_lay.addWidget(separator())
+        lay.addWidget(self.local_switch)
 
         # a nézetek külön listák, ugyanazon a helyen
         self.artist_list = QListWidget()
@@ -641,6 +692,20 @@ class MainWindow(QMainWindow):
         self.side_stack = QStackedWidget()
         for w in (self.artist_list, self.album_list, self.folder_tree, self.radio_tree):
             self.side_stack.addWidget(w)
+        # a NAS fül panelje: alfülek és a NAS mappafája (a fülre kattintáskor csatolódik)
+        self.nas_side = NasSide(nas.DEFAULT_TABS)
+        self.nas_side.set_tab(self.settings.value("nas/tab", 0, type=int))
+        self.nas_side.tab_changed.connect(lambda i: self.settings.setValue("nas/tab", i))
+        self.nas_side.folder_selected.connect(self._nas_folder_selected)
+        self.nas_side.retry_requested.connect(self._nas_mount)
+        self.side_stack.addWidget(self.nas_side)
+        self._nas_worker = None      # a csatolást végző háttérszál
+        self._nas_tag_worker = None  # a megnyitott mappa címkéit olvasó háttérszál
+        self._nas_generation = 0     # mappaváltáskor nő: a régi mappa címkéi már nem kellenek
+        self._nas_tags: dict[str, dict] = {}  # útvonal -> címkék (a munkamenet alatt)
+        self._nas_dir: str | None = None
+        self._nas_tag_dir: str | None = None  # amelyik mappa címkéit utoljára kértük
+        self._nas_threads: set = set()  # a még futó címkeolvasók (leállítva is, amíg ki nem lépnek)
 
         # a lista alatt dokkolható vizualizáció-panel, húzható elválasztóval
         self.viz_dock = QFrame()
@@ -684,6 +749,27 @@ class MainWindow(QMainWindow):
         self.sidebar_footer.setFixedHeight(28)
         lay.addWidget(self.sidebar_footer)
         return box
+
+    def _build_nas_page(self) -> QWidget:
+        """A NAS középső oldala, amíg nincs csatolva (betöltés, hiba); utána a zenetár oldala látszik."""
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        head = QHBoxLayout()
+        head.setContentsMargins(24, 14, 24, 10)
+        title = QLabel("NAS")
+        title.setObjectName("title")
+        head.addWidget(title)
+        head.addStretch(1)
+        lay.addLayout(head)
+        lay.addWidget(separator())
+        self.nas_note = QLabel()
+        self.nas_note.setObjectName("dim")
+        self.nas_note.setAlignment(Qt.AlignCenter)
+        self.nas_note.setWordWrap(True)
+        lay.addWidget(self.nas_note, 1)
+        return page
 
     # ---------- közép ----------
     def _build_center(self) -> QWidget:
@@ -778,6 +864,7 @@ class MainWindow(QMainWindow):
         self.center_pages = QStackedWidget()
         self.center_pages.addWidget(library_page)
         self.center_pages.addWidget(self.radio_panel)
+        self.center_pages.addWidget(self._build_nas_page())
         # az equalizer a középső rész aljára dokkolható (vagy külön ablakban van)
         self.eq_panel = EqualizerPanel(self.settings)
         self.eq_window = EqualizerWindow(self.eq_panel, self.settings, self)
@@ -1053,6 +1140,8 @@ class MainWindow(QMainWindow):
         """Címkék mentése után: a fájlok újraolvasása a tárba, és ahol látszanak, frissítés."""
         rescan_files(self.library, paths)
         changed = set(paths)
+        if self.radio_playing is None:
+            self.player.reload_if_playing(changed)  # a fájl eltolódott: ne olvassa tovább régi offsettel
         for t in self.queue:
             if t["path"] in changed:
                 row = self.library.track_by_path(t["path"])
@@ -1098,22 +1187,188 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("A mappa kikerült a tárból.", 6000)
 
     # ---------- nézetváltás ----------
+    @property
+    def source(self) -> str:
+        """A kiválasztott bal szélső fül: local / nas / radio."""
+        return source_of(self.view)
+
+    def _set_source(self, source: str) -> None:
+        """Váltás a bal szélső fülek között; a Helyi fülön az utoljára használt nézet nyílik meg."""
+        if source == "local":
+            last = self.settings.value("view/local", "artist")
+            self._set_view(last if source_of(last) == "local" and last in VIEWS else "artist")
+        else:
+            self._set_view(source)
+
     def _set_view(self, view: str, reload: bool = True) -> None:
         self.view = view
+        source = self.source
         self.settings.setValue("view", view)
+        radio, nas = source == "radio", source == "nas"
+        if source == "local":
+            self.settings.setValue("view/local", view)
+            self.view_buttons[view].setChecked(True)
+            self.view_actions[view].setChecked(True)
         self._show_wishlist(False)
-        self.view_buttons[view].setChecked(True)
-        self.view_actions[view].setChecked(True)
+        self.side_tabs.set_current(source)
+        self.source_actions[source].setChecked(True)
+        self.local_switch.setVisible(source == "local")
         self.side_stack.setCurrentIndex(VIEWS.index(view))
         # albumrács csak az Előadó nézetben van; a másik kettőben a megnyitott album tölti ki a közepet
         self._show_grid(view == "artist")
-        radio = view == "radio"
-        self.center_pages.setCurrentIndex(1 if radio else 0)
+        self.center_pages.setCurrentIndex(2 if nas and not self.nas_side.ready else 1 if radio else 0)
+        if nas and not self.nas_side.ready:
+            self._nas_mount()
         self.right_pages.setCurrentIndex(1 if radio else 0)
         self.search_edit.setPlaceholderText(RADIO_SEARCH_HINT if radio else SEARCH_HINT)
         self.artist_pic.setVisible(False)
         if reload:
             self.reload_library()
+
+    # ---------- NAS ----------
+    def _nas_footer(self, text: str = "") -> None:
+        host = self.settings.value("nas/host", nas.DEFAULT_HOST)
+        if not text:
+            text = "csatolva" if self.nas_side.ready else "nincs csatolva"
+        self.sidebar_footer.setText(f"  NAS  ·  {host}  ·  {text}")
+
+    def _nas_location(self) -> tuple:
+        return tuple(self.settings.value(f"nas/{k}", d) for k, d in
+                     (("host", nas.DEFAULT_HOST), ("share", nas.DEFAULT_SHARE), ("root", nas.DEFAULT_ROOT)))
+
+    def _nas_reset(self) -> None:
+        """Másik NAS / mappa a beállításokban: a régi fa és címkék eldobva, újracsatolás."""
+        LOG.info("A NAS helye megváltozott: %s", "/".join(self._nas_location()))
+        if self._nas_tag_worker is not None:
+            self._nas_tag_worker.stop()
+        self._nas_generation += 1
+        self._nas_tags.clear()
+        self._nas_dir = self._nas_tag_dir = None
+        self.nas_side.reset()
+        if self.source == "nas":
+            self.center_pages.setCurrentIndex(2)
+            self._nas_mount()
+        else:
+            self._nas_footer()
+
+    def _nas_mount(self) -> None:
+        """A NAS felcsatolása háttérszálon; közben „Betöltés…” látszik."""
+        if self._nas_worker is not None:
+            return
+        host = self.settings.value("nas/host", nas.DEFAULT_HOST)
+        self.nas_side.show_status(f"Betöltés…\n{host}", retry=False)
+        self.nas_note.setText("A NAS csatolása folyamatban…")
+        self._nas_footer("betöltés…")
+        self._nas_worker = nas.MountWorker(
+            host, self.settings.value("nas/share", nas.DEFAULT_SHARE),
+            self.settings.value("nas/root", nas.DEFAULT_ROOT), self.settings.value("nas/last_ip", ""))
+        self._nas_worker.done.connect(self._nas_mounted)
+        self._nas_worker.start()
+
+    def _nas_mounted(self, result) -> None:
+        self._nas_worker.wait()
+        self._nas_worker = None
+        if not result.path:
+            LOG.warning("A NAS nem csatolható: %s", result.error)
+            self.nas_side.show_status(result.error, retry=True)
+            self.nas_note.setText(result.error)
+            self._nas_footer("nem érhető el")
+            return
+        LOG.info("NAS csatolva: %s (%s)", result.path, result.ip)
+        if result.ip:
+            self.settings.setValue("nas/last_ip", result.ip)
+        self.nas_side.set_root(result.path)
+        if self.source == "nas":
+            self.center_pages.setCurrentIndex(0)
+        self._nas_footer()
+
+    def _nas_folder_selected(self, path: str) -> None:
+        self._nas_dir = path
+        if self.source == "nas":
+            self._show_nas_folder(path)
+
+    def _show_nas_folder(self, path: str) -> None:
+        """A NAS egy mappájának számai középen; a címkéket a háttérben olvassuk be."""
+        self._show_grid(False)
+        self.center_pages.setCurrentIndex(0)
+        # a fül gyökerénél nem gyűjtünk az almappákból (az egész NAS-t bejárná, és a többi fül
+        # mappáit is): ott csak a saját fájlok látszanak
+        tab_root = os.path.normpath(path) == os.path.normpath(self.nas_side.tab_root())
+        files, recursive = nas.folder_files(path, deep=not tab_root)
+        q = self.query.casefold()
+        if q:
+            files = [f for f in files if q in os.path.relpath(f, path).casefold()
+                     or q in (self._nas_tags.get(f, {}).get("title") or "").casefold()
+                     or q in (self._nas_tags.get(f, {}).get("artist") or "").casefold()]
+        rows, total = [], 0.0
+        for n, f in enumerate(files, 1):
+            t = self._nas_tags.get(f, {})
+            stem = os.path.splitext(os.path.basename(f))[0]
+            shown, extra = split_mka_name(f, t.get("title") or stem)
+            if recursive and shown == (t.get("title") or stem):
+                shown = os.path.relpath(f, path) if not t.get("title") else shown
+            dur = t.get("duration") or 0.0
+            total += dur
+            rows.append({"no": f"{n:02d}", "title": shown,
+                         "extra": extra or os.path.splitext(f)[1].lstrip(".").upper(),
+                         "tracks": tracks_from_label(extra), "time": fmt_time(dur) if dur else "",
+                         "path": f, "missing": False,
+                         "data": {"path": f, "title": t.get("title") or stem,
+                                  "artist": t.get("artist") or t.get("group_artist") or "",
+                                  "album": t.get("album") or os.path.basename(os.path.dirname(f)),
+                                  "duration": dur}})
+        name = self.nas_side.tabs[self.nas_side.current_tab][0] if tab_root else os.path.basename(path)
+        root = self.nas_side.root
+        rel = os.path.relpath(path, os.path.dirname(root)) if root else path
+        self.center_title.setText(name)
+        self.center_sub.setText(rel)
+        self.artist_pic.setVisible(False)
+        note = " · almappákkal együtt" if recursive else ""
+        if recursive and len(files) >= nas.MAX_FOLDER_FILES:
+            note = f" · az első {nas.MAX_FOLDER_FILES} az almappákból"
+        filt = "  (szűrve)" if q else ""
+        meta = f"{len(files)} fájl · {fmt_time(total)}{note}{filt}"
+        if not files and not q:
+            meta = "Válassz egy mappát bal oldalt."
+        self._show_rows(name, meta, rows, "Formátum")
+        self._nas_footer(f"{len(files)} fájl")
+        missing = [f for f in files if f not in self._nas_tags]
+        # ugyanannál a mappánál (pl. egy címkecsomag megérkezésekor) nem indítjuk újra
+        if path != self._nas_tag_dir or (missing and self._nas_tag_worker is None):
+            self._nas_read_tags(path, missing)
+
+    def _nas_read_tags(self, path: str, paths: list[str]) -> None:
+        if self._nas_tag_worker is not None:
+            self._nas_tag_worker.stop()
+        self._nas_generation += 1
+        self._nas_tag_dir = path
+        if not paths:
+            self._nas_tag_worker = None
+            return
+        worker = nas.TagWorker(self._nas_generation, paths, self.nas_side.root)
+        worker.batch.connect(self._nas_tags_read)
+        worker.finished.connect(lambda w=worker: self._nas_tag_thread_done(w))
+        self._nas_threads.add(worker)
+        self._nas_tag_worker = worker
+        worker.start()
+
+    def _nas_tag_thread_done(self, worker) -> None:
+        self._nas_threads.discard(worker)
+        if worker is self._nas_tag_worker:
+            self._nas_tag_worker = None
+        worker.deleteLater()
+
+    def _nas_tags_read(self, generation: int, tags: dict) -> None:
+        self._nas_tags.update(tags)  # a régi mappa címkéi is jók későbbre
+        if generation != self._nas_generation or self.source != "nas" or not self._nas_dir:
+            return
+        # a kijelölés és a görgetés maradjon meg a frissítés után
+        row = self.track_list.currentRow()
+        scroll = self.track_list.verticalScrollBar().value()
+        self._show_nas_folder(self._nas_dir)
+        if row >= 0:
+            self.track_list.setCurrentRow(row)
+        self.track_list.verticalScrollBar().setValue(scroll)
 
     # ---------- online rádió ----------
     def _radio_footer(self) -> None:
@@ -1385,6 +1640,12 @@ class MainWindow(QMainWindow):
         if self.view == "radio":
             self.radio_panel.set_query(self.query)
             self._radio_footer()
+            return
+        if self.source == "nas":
+            if self._nas_dir:
+                self._show_nas_folder(self._nas_dir)
+            else:
+                self._nas_footer()
             return
         artists, albums, tracks = self.library.totals(self.query)
         all_tracks = self.library.totals()[2] if self.query else tracks
@@ -1685,6 +1946,13 @@ class MainWindow(QMainWindow):
         self.audio_status.setToolTip("Hangkimenet váltása: Linux hangrendszer vagy közvetlenül "
                                      "a soundbarra")
         self.audio_status.clicked.connect(self._open_audio_popup)
+        self.midi_button = QPushButton()  # csak MIDI-számnál látszik
+        self.midi_button.setObjectName("flat")
+        self.midi_button.setCursor(Qt.PointingHandCursor)
+        self.midi_button.setToolTip("Váltás másik MIDI-hangszerkészletre")
+        self.midi_button.clicked.connect(self._open_midi_menu)
+        self.midi_button.hide()
+        bar.addPermanentWidget(self.midi_button)
         bar.addPermanentWidget(self.audio_status)
         visible = self.settings.value("view/statusbar", True, type=bool)
         bar.setVisible(visible)
@@ -1754,9 +2022,101 @@ class MainWindow(QMainWindow):
             popup.setEnabled(False)
         popup.popup_above(self.audio_status)
 
+    # ---------- MIDI: gyors váltás a kipipált hangszerkészletek közt ----------
+    def _fill_midi_menu(self, menu: QMenu) -> None:
+        menu.clear()
+        active = active_soundfont(self.settings)
+        group = QActionGroup(menu)
+        for path in chosen_soundfonts(self.settings):
+            act = menu.addAction(midi.soundfont_label(Path(path)))
+            act.setCheckable(True)
+            act.setChecked(path == active)
+            group.addAction(act)
+            act.triggered.connect(lambda _c=False, p=path: self._choose_soundfont(p))
+        menu.addSeparator()
+        menu.addAction("MIDI beállításai…").triggered.connect(lambda: self._open_settings("Audió/MIDI"))
+
+    def _open_midi_menu(self) -> None:
+        menu = QMenu(self)
+        self._fill_midi_menu(menu)
+        top = self.midi_button.mapToGlobal(self.midi_button.rect().topLeft())
+        menu.exec(top - QPoint(0, menu.sizeHint().height()))
+        menu.deleteLater()
+
+    def _choose_soundfont(self, path: str) -> None:
+        self.settings.setValue("midi/soundfont", path)
+        if self.player:
+            self.player.set_midi(path, midi_gain(self.settings))
+        self._update_midi_button()
+
+    def _midi_loaded(self, uri: str) -> None:
+        """Elindult (vagy készletet váltott) a MIDI: a vizualizáció is ezt a hangot mutassa."""
+        if self.analyzer:
+            self.analyzer.load(uri)
+            self.visualizer.start()
+
+    def _update_midi_button(self) -> None:
+        track = self.queue[self.queue_index] if 0 <= self.queue_index < len(self.queue) else {}
+        on = self.radio_playing is None and midi.is_midi(track.get("path") or "")
+        self.midi_button.setVisible(on)
+        if on:
+            font = midi.resolve_soundfont(active_soundfont(self.settings))
+            self.midi_button.setText("MIDI: " + (midi.soundfont_label(font) if font else "nincs hangszerkészlet"))
+
+    def _media_info_target(self) -> str:
+        """Eszközök → Médiainfó: a kijelölt szám, ha nincs, a most szóló (rádiónál nincs ilyen)."""
+        item = self.track_list.currentItem()
+        if item is not None and item.isSelected() and item.data(Qt.UserRole):
+            return item.data(Qt.UserRole)["path"]
+        if self.radio_playing is None and 0 <= self.queue_index < len(self.queue):
+            return self.queue[self.queue_index].get("path") or ""
+        return ""
+
+    def _open_media_info(self, path: str = "") -> None:
+        """Külön (nem modális) ablak a fájl minden adatával; több is nyitva lehet egyszerre."""
+        path = path or self._media_info_target()
+        if not path or not os.path.exists(path):
+            start = os.path.dirname(path) if path else str(Path.home())
+            path, _f = QFileDialog.getOpenFileName(
+                self, "Médiainfó – fájl választása", start,
+                "Hangfájlok (*.mp3 *.flac *.mka *.mkv *.m4a *.ogg *.opus *.wav *.mid *.midi *.rmi *.kar);;"
+                "Minden fájl (*)")
+            if not path:
+                return
+        dialog = MediaInfoDialog(path, active_soundfont(self.settings), self)
+        dialog.show()
+
+    def _open_troubleshooter(self) -> None:
+        """Eszközök → Hibakereső (Claude). Claude-bejelentkezés nélkül a Beállításokba terel."""
+        status = claude_account.check()
+        if not status.ready:
+            box = QMessageBox(QMessageBox.Information, "Hibakereső (Claude)",
+                              "A hibakeresőhöz Claude-bejelentkezés kell.\n\n" + status.summary()
+                              + "\n\nA Beállítások → Hibaelhárítás oldalon egy gombnyomással "
+                              "beállítható (Claude-előfizetés kell hozzá).", QMessageBox.NoButton, self)
+            go = box.addButton("Beállítások → Hibaelhárítás", QMessageBox.AcceptRole)
+            box.addButton("Mégse", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() is go:
+                self._open_settings("Hibaelhárítás")
+            return
+        if self.troubleshooter is None:
+            self.troubleshooter = TroubleshootWindow(self.settings, self._sound_facts, self)
+            self.troubleshooter.settings_changed.connect(self._troubleshooter_settings_changed)
+        self.troubleshooter.show()
+        self.troubleshooter.raise_()
+        self.troubleshooter.activateWindow()
+
+    def _troubleshooter_settings_changed(self) -> None:
+        """A hibakereső a Vinyl beállításait írta át: ugyanúgy érvényesítjük, mint OK után."""
+        LOG.info("A hibakereső módosította a beállításokat")
+        self._apply_audio_output()
+        self.apply_general_settings()
+
     def _open_sound_check(self) -> None:
         if self.sound_check is None:
             self.sound_check = SoundCheckWindow(self._sound_facts, self)
+            self.sound_check.troubleshoot_requested.connect(self._open_troubleshooter)
         self.sound_check.show()
         self.sound_check.raise_()
         self.sound_check.activateWindow()
@@ -1830,6 +2190,7 @@ class MainWindow(QMainWindow):
         if self.soundbar and self.soundbar.connected and not self.soundbar.linked:
             parts.append("Soundbar: némítva" if self.soundbar.muted else f"Soundbar: {self.soundbar.level}%")
         self.audio_status.setText("Audio kimenet: " + " · ".join(parts))
+        self._update_midi_button()
         self._update_volume_controls(info.get("volume_control", True), info.get("system_volume"))
 
     def _update_volume_controls(self, usable: bool, system_pct: int | None = None) -> None:
@@ -1912,6 +2273,8 @@ class MainWindow(QMainWindow):
         p.set_track_preference(st.value("audio/track_pref", "auto"))
         p.set_safe_switch(st.value("audio/safe_switch", True, type=bool))
         p.set_max_volume(st.value("volume/max", 100, type=int))
+        p.set_fade(*fade_times(st))
+        p.set_midi(active_soundfont(st), midi_gain(st))
         self.viz_source.follow_gain = st.value("viz/follow_gain", True, type=bool)
         p.set_normalization(st.value("normalize/mode", "off"), st.value("normalize/target", -18, type=int),
                             st.value("normalize/rg_preamp", 0.0, type=float))
@@ -1994,12 +2357,14 @@ class MainWindow(QMainWindow):
                                 folders_panel=self.folders_panel,
                                 preview_cover=self.info_panel.set_watermark,
                                 preview_theme=self.change_theme,
-                                preview_notify=self._preview_notification)
+                                preview_notify=self._preview_notification,
+                                player=self.player)
         self.settings_dialog = dialog
         if self.worker is None:
             self._scan_state = (False, "", 0, 0)  # a korábbi eredmény már nem érdekes
         self._show_scan_state(*self._scan_state)
         covers_before = self._list_covers()
+        nas_before = self._nas_location()
         accepted = dialog.exec()
         self.folders_panel = self.settings_dialog = None  # az ablakkal együtt megszűnnek
         if accepted:
@@ -2013,6 +2378,8 @@ class MainWindow(QMainWindow):
             self.radio_panel.set_layout(saved_layout(self.settings))
             if self._list_covers() != covers_before:
                 self.reload_library()
+            if self._nas_location() != nas_before:
+                self._nas_reset()
         else:
             self.notifier.configure(self.settings)  # az előnézet folyamata ne maradjon feleslegesen
 
@@ -2261,6 +2628,11 @@ class MainWindow(QMainWindow):
         if self.cover_worker:
             self.cover_worker.stop()
             self.cover_worker.wait()  # legfeljebb az épp futó letöltés idejéig vár
+        for w in self._nas_threads:  # a NAS címkeolvasói: legfeljebb az épp olvasott fájlig
+            w.stop()
+            w.wait()
+        if self._nas_worker:
+            self._nas_worker.wait(1000)  # a csatolásra nem várunk sokáig
         # bezáráskor a listák már ne kérdezzenek az (épp lezárt) adatbázisból
         self._icon_timer.stop()
         for w in (self.artist_list, self.album_list, self.folder_tree, self.album_grid):
@@ -2829,6 +3201,12 @@ class MainWindow(QMainWindow):
     def _playlist_menu(self, pos) -> None:
         menu = QMenu(self)
         rows = sorted(self.playlist_list.row(i) for i in self.playlist_list.selectedItems())
+        item = self.playlist_list.itemAt(pos)
+        row = self.playlist_list.row(item) if item is not None else -1
+        if 0 <= row < len(self.queue) and self.queue[row].get("path"):
+            path = self.queue[row]["path"]
+            menu.addAction("Médiainfó…").triggered.connect(lambda: self._open_media_info(path))
+            menu.addSeparator()
         if rows:
             menu.addAction("Eltávolítás a listáról").triggered.connect(
                 lambda: self._playlist_remove(rows))
@@ -2870,10 +3248,16 @@ class MainWindow(QMainWindow):
             lambda: self._playlist_insert(self._tracks_of(source)))
         menu.addAction("Lejátszás következőként").triggered.connect(
             lambda: self._playlist_insert(self._tracks_of(source), as_next=True))
+        if source is self.track_list and item.data(Qt.UserRole):
+            path = item.data(Qt.UserRole)["path"]
+            menu.addAction("Médiainfó…").triggered.connect(lambda: self._open_media_info(path))
         menu.addSeparator()
         paths = [t["path"] for t in self._tracks_of(source)]
+        on_nas = [p for p in paths if nas.is_nas_path(p)]
+        paths = [p for p in paths if p not in on_nas]  # a NAS fájljait a program nem módosítja
         mp3 = [p for p in paths if is_writable(p)]
         edit = menu.addAction("Címkék szerkesztése…" if mp3 else
+                              "Címkék szerkesztése… (a NAS-on nem)" if on_nas and not paths else
                               "Címkék szerkesztése… (egyelőre csak MP3)")
         edit.setEnabled(bool(mp3))
         edit.triggered.connect(lambda: self._edit_tags(mp3, len(paths) - len(mp3)))
@@ -3063,8 +3447,12 @@ class MainWindow(QMainWindow):
         # ha a soundbar hangereje elérhető, előbb biztonságos szintre áll, és csak utána indul
         self.soundbar.prepare(lambda: self.player.play(t["path"]))
         if self.analyzer:
-            self.analyzer.load(t["path"])
+            if midi.is_midi(t["path"]):
+                self.analyzer.clear()  # az élő hangja az indulásakor jön (_midi_loaded)
+            else:
+                self.analyzer.load(t["path"])
             self.visualizer.start()
+        self._update_midi_button()
         self.playlist_list.setCurrentRow(i)
         self.np_title.setText(t["title"])
         self.np_artist.setText(f"{t['artist']} — {t['album']}")

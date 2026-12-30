@@ -6,6 +6,7 @@ from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
 
 from app_paths import app_settings
+from library import claude_account
 from library.radio import Station
 from player import engine
 from tests.base import APP, AudioTestCase, spin, wait_until
@@ -18,7 +19,9 @@ def track(name: str) -> dict:
     return {"path": name, "title": name, "artist": "Előadó", "album": "Album", "duration": 200}
 
 
-class MainWindowTest(AudioTestCase):
+class WindowTestCase(AudioTestCase):
+    """Közös alap a főablak tesztjeihez: utánzott mpv, csendes párbeszédablakok, tiszta beállítások."""
+
     def setUp(self) -> None:
         super().setUp()
         self.dialogs: list[str] = []
@@ -29,6 +32,8 @@ class MainWindowTest(AudioTestCase):
             mock.patch.object(main_window, "SpectrumAnalyzer", None),
             mock.patch.object(main_window, "Mpris", None),  # az asztal ne lássa a teszteket lejátszónak
             mock.patch.object(main_window.QMessageBox, "exec", lambda box: self.dialogs.append(box.text())),
+            # a Beállítások Hibaelhárítás oldala ne a gép valódi Claude Code-ját kérdezze
+            mock.patch.object(claude_account, "check", lambda: claude_account.Status()),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -45,6 +50,9 @@ class MainWindowTest(AudioTestCase):
         self.addCleanup(window.player.shutdown)
         self.addCleanup(window.hide)
         return window, window.player._mpv
+
+
+class MainWindowTest(WindowTestCase):
 
     def test_bad_files_are_skipped(self) -> None:
         """Hibás fájlok átugrása"""
@@ -211,3 +219,37 @@ class MainWindowTest(AudioTestCase):
         wheel(60)
         wheel(60)
         self.assertEqual(slider.value(), 8)
+
+    def test_side_tabs_switch_source_and_view(self) -> None:
+        """Bal szélső fülek: Helyi / NAS / Rádió, a helyi nézet megmarad"""
+        w, _m = self.open_window()
+        tabs = w.side_tabs
+        self.assertEqual((w.source, w.view), ("local", "artist"))
+        self.assertTrue(tabs.tabs["local"].isChecked())
+        self.assertTrue(w.local_switch.isVisible())
+        w.view_buttons["folder"].click()
+        self.assertEqual(w.view, "folder")
+        self.assertIs(w.side_stack.currentWidget(), w.folder_tree)
+
+        tabs.tabs["nas"].click()
+        self.assertEqual((w.source, w.view), ("nas", "nas"))
+        self.assertIs(w.side_stack.currentWidget(), w.nas_side)
+        self.assertEqual(w.center_pages.currentIndex(), 2)
+        self.assertFalse(w.local_switch.isVisible())
+
+        tabs.tabs["radio"].click()
+        self.assertEqual((w.source, w.view), ("radio", "radio"))
+        self.assertEqual(w.center_pages.currentIndex(), 1)
+        self.assertFalse(w.local_switch.isVisible())
+
+        tabs.tabs["local"].click()  # az utoljára használt helyi nézet nyílik meg
+        self.assertEqual(w.view, "folder")
+        self.assertTrue(w.view_buttons["folder"].isChecked())
+        self.assertEqual(w.center_pages.currentIndex(), 0)
+        w.source_actions["nas"].trigger()
+        self.assertEqual(w.view, "nas")
+        self.assertTrue(tabs.tabs["nas"].isChecked())
+        self.assertFalse(tabs.tabs["local"].isChecked())
+        w.view_actions["album"].trigger()  # a menüből a helyi nézetbe vált
+        self.assertEqual((w.source, w.view), ("local", "album"))
+        self.assertEqual(self.settings.value("view/local"), "album")

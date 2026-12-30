@@ -17,6 +17,9 @@ from pathlib import Path
 from player.hdmi import hdmi_sinks, hw_paths
 
 QUIET_DB = -40.0      # ennél nagyobb összes halkításnál a hang gyakorlatilag nem hallatszik
+HUSHED_DB = -30.0     # ennél nagyobbnál már halk: megmutatjuk, mi mennyit halkít
+CUT_DB = -6.0         # a „halk” tanácsban ennél nagyobb halkítások szerepelnek
+EQ_HEADROOM_DB = 3.0  # az EQ előerősítője ennyivel több a legerősebb sávnál: fölöslegesen halkít
 MASKED_DB = 10.0      # ennyivel halkabb Vinylt egy másik, épp szóló program már elnyom
 SOUNDBAR_QUIET = 2    # %: a soundbar ennél nem hangosabb = gyanúsan halk
 MINUS_INF = float("-inf")
@@ -338,9 +341,13 @@ def analyze(player: dict | None, bar: dict, system: dict, devices: list[dict]) -
     # --- mi halkít és mennyit ---
     total = 0.0
 
-    def gain(label: str, state: str, db: float | None, muted: bool = False, fix: str = "") -> None:
+    fixes: dict[str, str] = {}  # halkítás → mit lehet tenni ellene (a „halk” tanácshoz)
+
+    def gain(label: str, state: str, db: float | None, muted: bool = False, fix: str = "",
+             quiet_fix: str = "") -> None:
         nonlocal total
         db = MINUS_INF if muted else db
+        fixes[label] = quiet_fix or fix
         r.gains.append((label, "némítva" if muted else state, db))
         total += db or 0.0
         if db == MINUS_INF:
@@ -358,16 +365,29 @@ def analyze(player: dict | None, bar: dict, system: dict, devices: list[dict]) -
             gain("Vinyl csúszka", f"{player['volume']}%", percent_db(player["volume"]), player["muted"],
                  "Kattints a hangszóró ikonra." if player["muted"] else "Told feljebb a csúszkát.")
             if player["cap"] < 100:
-                gain("Hangerőkorlát (Beállítások)", f"{player['cap']}%", percent_db(player["cap"]))
+                gain("Hangerőkorlát (Beállítások)", f"{player['cap']}%", percent_db(player["cap"]),
+                     quiet_fix="Emeld: Beállítások → Lejátszás → Hangerőkorlát.")
         if player["system_db"] is not None:
             gain("A soundbar hangereje a Linuxban", f"{player['system_pct']}%", player["system_db"],
-                 fix="Hangosítsd fel vagy oldd fel a némítást a rendszer hangerő-beállításában.")
+                 fix="Hangosítsd fel vagy oldd fel a némítást a rendszer hangerő-beállításában.",
+                 quiet_fix="Hangosítsd fel a rendszer hangerő-beállításában, vagy kapcsold ki: "
+                           "Beállítások → Audió → Rendszerhangerő követése (a program ezt is "
+                           "ráteszi a csúszkára).")
         if player["norm"] in ("track", "album"):
             gain("ReplayGain", "szám szerint" if player["norm"] == "track" else "album szerint", player["rg_db"])
         elif player["norm"] == "auto":
             r.gains.append(("Automatikus kiegyenlítés", "menet közben változik", None))
         if player["eq_db"] is not None:
-            gain("Equalizer előerősítő", "bekapcsolva", player["eq_db"])
+            eq_max = player.get("eq_max")
+            enough = -eq_max if eq_max is not None else None
+            gain("Equalizer előerősítő", "bekapcsolva", player["eq_db"],
+                 quiet_fix=f"Equalizer: az előerősítőt elég kb. {format_db(enough)}-re állítani."
+                 if enough is not None else "Equalizer: csökkentsd az előerősítő halkítását.")
+            # a torzítás ellen a legerősebb sávnyi halkítás elég; ami ezen túl van, csak halkít
+            if enough is not None and player["eq_db"] < enough - EQ_HEADROOM_DB:
+                r.notes.append(f"Az equalizer előerősítője {format_db(player['eq_db'])}, de a legerősebb "
+                               f"sáv csak {format_db(eq_max)}: a torzítás ellen kb. {format_db(enough)} "
+                               "is elég, a többi csak halkít.")
     fix = "Állítsd be a rendszer hangerő-beállításában."
     if stream:
         gain("A Vinyl hangereje a Linuxban", f"{stream['pct']}%", stream["db"], stream["muted"], fix)
@@ -393,11 +413,23 @@ def analyze(player: dict | None, bar: dict, system: dict, devices: list[dict]) -
         problems.append(("warn", f"A Vinyl szól, de közben ez elnyomhatja: {masked_by}.",
                          f"A Vinyl {format_db(own_db)} halkítással megy ki, a másik program szinte teljes "
                          "hangerővel. Állítsd le a másikat, vagy told feljebb a Vinyl csúszkáját."))
-    if MINUS_INF < total <= QUIET_DB:
-        label, state, db = min((g for g in r.gains if g[2] is not None and g[2] != MINUS_INF),
-                               key=lambda g: g[2])
-        problems.append(("warn", f"Nagyon halk: összesen {format_db(total)}.",
-                         f"A legtöbbet ez halkítja: {label} ({state}, {format_db(db)})."))
+    if MINUS_INF < total <= HUSHED_DB:
+        # minden számottevő halkítás, a legnagyobbal kezdve: gyakran több is összeadódik
+        cuts = sorted((g for g in r.gains if g[2] is not None and MINUS_INF < g[2] <= CUT_DB),
+                      key=lambda g: g[2])
+        lines = [f"• {label} ({state}): {format_db(db)}" + (f" – {fixes[label]}" if fixes.get(label) else "")
+                 for label, state, db in cuts]
+        head = "Nagyon halk" if total <= QUIET_DB else "Halk"
+        problems.append(("warn", f"{head}: a halkítások összesen {format_db(total)}.",
+                         "Ezek adódnak össze:\n" + "\n".join(lines) if lines else ""))
+
+    # --- rossz helyen szól? (pl. „Automatikus” kimenet → laptophangszóró, a soundbar néma) ---
+    hdmi_hw = {p["hw"] for p in system["pcms"]}
+    if not direct and route and route[-1]["hw"] and route[-1]["hw"] not in hdmi_hw and system["hdmi"]:
+        names = ", ".join(h["name"] for h in system["hdmi"])
+        problems.append(("warn", f"A hang itt szól: {route[-1]['label']} – nem ezen: {names}.",
+                         "Válaszd ki a kimenetet: Beállítások → Audió → Eszköz, vagy állítsd be "
+                         "alapértelmezettnek a rendszer hangbeállításában."))
 
     # --- mi megy ki és hová ---
     r.output.append(("Kimenő hang", _what_goes_out(player)))

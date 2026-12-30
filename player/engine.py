@@ -9,11 +9,13 @@ import logging
 import math
 import shutil
 import subprocess
+import threading
 import time
 
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
 import app_log
+from library import midi, midi_synth
 from library.radio import clean_title
 from player.hdmi import hw_paths
 
@@ -41,6 +43,7 @@ AO_FAIL_LIMIT, AO_FAIL_WINDOW = 5, 5.0
 SWITCH_RETRIES = {"alsa": 10, "default": 2}
 SWITCH_RETRY_DELAY = 1000  # ms
 STATE_LOG_DELAY = 300  # ms: ennyi nyugalom után kerül a naplóba az új hangállapot (váltáskor több lépésben változik)
+MIDI_BUSY_DELAY = 400  # ms: ennél rövidebb MIDI-előkészítést nem írunk ki
 SWITCH_WATCH = 2000  # ms: ennyi idő után kell megnyílnia az új kimenetnek, különben újrapróbáljuk
 
 # élő adás: megszakadás után ennyi mp múlva próbál újra csatlakozni, összesen kb. 2 percig
@@ -56,6 +59,8 @@ class Player(QObject):
     playing_changed = Signal(bool)     # True = szól, False = szünet/megállt
     seeked = Signal(float)             # tekerés ide (mp)
     track_ended = Signal()             # a szám magától végigért
+    preview_finished = Signal()        # a próbahang (Effektek → Kipróbálás) véget ért vagy leállt
+    _preview_eof = Signal()            # az mpv szálából: a próbahang végigért
     failed = Signal(str, bool)         # nem sikerült lejátszani: üzenet, a fájl hibás-e (nem a kimenet)
     output_changed = Signal()          # az audio kimenet (ao, formátum) megváltozott
     bitstream_failed = Signal(str)     # a passthrough / AC3 kimenet nem nyílt meg: PCM-re váltott
@@ -70,6 +75,9 @@ class Player(QObject):
     stream_failed = Signal(str)        # az élő adás nem érhető el, a próbálkozás véget ért: üzenet
     _stream_lost = Signal(int)         # belső: megszakadt az adás (mpv szál → főszál), az indítás sorszáma
     _rg_loaded = Signal(float)         # belső: az új szám ReplayGain-erősítése (mpv szál → főszál)
+    _midi_ready = Signal(int, str, str, str)  # belső: MIDI előkészítve (sorszám, forrás, URI, hiba)
+    midi_loaded = Signal(str)          # elindult egy MIDI élő hangja (a vizualizáció ebből dolgozik): URI
+    midi_switch_failed = Signal(str)   # szóló MIDI-nél a hangszerkészlet-váltás nem sikerült: üzenet
 
     def __init__(self) -> None:
         super().__init__()
@@ -80,6 +88,15 @@ class Player(QObject):
         self.volume = 100
         self._live = False         # élő adás (internetes rádió) megy, vagy épp újracsatlakozik
         self._live_gen = 0         # minden indításnál nő: a régi adás késve érkező hibája ne számítson
+        self._midi_gen = 0         # minden indításnál nő: a régi MIDI késve elkészülő hangja ne induljon el
+        self._midi_opts = ("", midi.DEFAULT_GAIN)  # hangkészlet, hangerő (Beállítások → Audió → MIDI)
+        self._midi_path = ""       # a szóló (vagy készülő) MIDI; üres, ha más szól
+        self._midi_uri = ""        # az élő hangja (midi_synth); üres, amíg az első változat készül
+        self._midi_waiting = False
+        self._midi_busy = QTimer(self)  # csak a hosszabb előkészítést (nagy készlet) írjuk ki
+        self._midi_busy.setSingleShot(True)
+        self._midi_busy.setInterval(MIDI_BUSY_DELAY)
+        self._midi_busy.timeout.connect(lambda: self.output_status.emit("MIDI előkészítése…"))
         self._live_attempts = 0
         self._live_loaded_at = 0.0  # mikor kapcsolódott utoljára (0: még egyszer sem)
         self._live_title = ""
@@ -101,10 +118,12 @@ class Player(QObject):
             osc=False, ytdl=False, network_timeout=NETWORK_TIMEOUT,
             log_handler=self._mpv_log, loglevel=app_log.mpv_level(),
         )
+        self._mpv.register_stream_protocol(midi_synth.SCHEME, midi_synth.open_playback)
         app_log.set_mpv_level_hook(self._set_mpv_loglevel)
         self._ao_failing.connect(self._on_ao_failing)
         self._switch_failed.connect(self._schedule_retry)
         self._rg_loaded.connect(self._set_rg_gain)
+        self._midi_ready.connect(self._on_midi_ready)
         self._resume: tuple[str, float] | None = None  # kimenetváltás közbeni szám: (fájl, pozíció)
         self._resume_sent = False    # az új kimenethez a szám újratöltése már elindult
         self._fallback_reason = ""   # miért nem a beállított kimenet szól (a hívó adja meg)
@@ -130,6 +149,10 @@ class Player(QObject):
         self._chain_stale = False    # menet közben átírt érték (hangerő, EQ): az `af` még a régit tartalmazza
         self._eq_in_chain = False    # az EQ szűrői benne vannak az mpv aktuális láncában
         self._eq_state: tuple[list[float], float] | None = None  # (sávok dB, előerősítő dB)
+        self._fade = (0.0, 0.0)      # Fade In / Fade Out hossza mp-ben (0: nincs)
+        self._fade_dur: float | None = None  # az aktuális szám hossza, ha a Fade Out már a láncban van
+        self._fade_in_chain = ""     # az mpv aktuális láncában lévő fade szűrő (üres: nincs)
+        self._preview: dict | None = None  # próbahang szól: amit utána vissza kell állítani
         self._norm = ("off", -18.0, 0.0)  # hangerő-kiegyenlítés: (mód, cél LUFS, ReplayGain előerősítés dB)
         self._rg_gain = 1.0          # az aktuális szám ReplayGain-erősítése (csak AC3 módban kell)
         self._next_aid: int | None = None  # a következő fájlnál erre a hangsávra váltson (egyszeri)
@@ -161,14 +184,15 @@ class Player(QObject):
         self._mpv.observe_property("audio-params", self._on_output)
         self._mpv.event_callback("end-file")(self._on_end)
         self._mpv.event_callback("file-loaded")(self._on_loaded)
+        self._preview_eof.connect(self._finish_preview)
 
     # ---------- visszahívások (az mpv szálából) ----------
     def _on_pos(self, _name, value) -> None:
-        if value is not None and not self._live:
+        if value is not None and not self._live and self._preview is None:
             self.position_changed.emit(float(value))
 
     def _on_duration(self, _name, value) -> None:
-        if value is not None and not self._live:  # élő adásnál ez csak a puffer hossza
+        if value is not None and not self._live and self._preview is None:  # élő adásnál ez csak a puffer hossza
             self.duration_changed.emit(float(value))
 
     def _on_metadata(self, _name, value) -> None:
@@ -234,6 +258,10 @@ class Player(QObject):
         if self._closed:
             return
         self._file_loaded = True
+        if self._fade[1] and not self._live:
+            self._fade_dur = self._current_duration()
+            if self._fade_spec() != self._fade_in_chain:
+                self._apply_filters()  # az elhalkulás kezdete a szám hosszából számolható
         if self._live:
             self._live_loaded_at = time.monotonic()
             self.stream_state.emit("playing")
@@ -271,6 +299,10 @@ class Player(QObject):
                 self._hold = False
                 self._mpv.pause = False
             self._stream_lost.emit(self._live_gen)
+            return
+        if self._preview is not None:
+            if reason in (b"eof", b"error"):
+                self._preview_eof.emit()
             return
         if reason == b"eof":
             LOG.info("A szám végigért")
@@ -337,14 +369,100 @@ class Player(QObject):
     def play(self, path: str) -> None:
         if self._closed:
             return
+        self._drop_preview()
         self._end_live()
+        self._end_midi()
+        if midi.is_midi(path):
+            self._midi_path = path
+            self._prepare_midi()
+            return
+        midi_synth.release()
         self._load(path)
+
+    # ---------- MIDI: a FluidSynth élőben adja a hangot az mpv-nek (library/midi_synth.py) ----------
+    def set_midi(self, soundfont: str, gain: float) -> None:
+        """A MIDI hangkészlete és hangereje. A most szóló MIDI is átvált: a régi hang szól, amíg az új
+        készlet betöltődik, és ugyanonnan folytatódik."""
+        opts = (soundfont or "", float(gain))
+        if opts == self._midi_opts:
+            return
+        self._midi_opts = opts
+        if not self._closed and self._midi_path and not (self._midi_uri and self._mpv.idle_active):
+            self._midi_gen += 1  # a régi készlettel készülő hang már nem kell
+            self._prepare_midi()
+
+    def _end_midi(self) -> None:
+        self._midi_gen += 1
+        self._midi_path = self._midi_uri = ""
+        self._midi_busy_done()
+
+    def _midi_busy_done(self) -> None:
+        shown = self._midi_waiting and not self._midi_busy.isActive()
+        self._midi_waiting = False
+        self._midi_busy.stop()
+        if shown:
+            self.output_status.emit("")
+
+    def _prepare_midi(self) -> None:
+        """A készlet betöltése háttérszálon: a nagy készlet 1–2 mp, addig se akadjon a felület."""
+        gen, path, opts = self._midi_gen, self._midi_path, self._midi_opts
+        LOG.info("MIDI előkészítése: %s (%s)", path, opts[0] or "alapértelmezett készlet")
+        self._midi_waiting = True
+        self._midi_busy.start()
+
+        def work() -> None:
+            try:
+                uri, err = midi_synth.prepare(path, *opts), ""
+            except midi.MidiError as exc:
+                uri, err = "", str(exc)
+            try:
+                self._midi_ready.emit(gen, path, uri, err)
+            except RuntimeError:
+                pass  # közben kilépett a program
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_midi_ready(self, gen: int, path: str, uri: str, err: str) -> None:
+        if self._closed or gen != self._midi_gen:
+            return  # közben másik szám indult, vagy megállították
+        self._midi_busy_done()
+        if self._midi_uri:
+            self._switch_midi(uri, err)
+            return
+        if err:
+            LOG.error("A MIDI nem játszható le (%s): %s", path, err)
+            self._path, self._last_error = path, (err, path)
+            self.failed.emit(err, True)
+            return
+        self._midi_uri = uri
+        self._load(uri)
+        self._path = path  # hibaüzenetben a fájl neve kell, nem az URI
+        self.midi_loaded.emit(uri)
+
+    def _switch_midi(self, uri: str, err: str) -> None:
+        """Szóló MIDI másik hangszerkészlettel: ugyanonnan folytatja, a szünet is megmarad."""
+        if err:
+            LOG.error("A hangszerkészlet-váltás nem sikerült: %s", err)
+            self.midi_switch_failed.emit(err)
+            return
+        if self._mpv.idle_active and not self._resume:
+            return  # közben véget ért a szám
+        pos = self._resume[1] if self._resume else self.position() or 0.0
+        self._midi_uri = uri
+        self._resume, self._resume_sent = (uri, pos), False
+        self._retries_left = SWITCH_RETRIES.get(self._output[0], SWITCH_RETRIES["default"])
+        self._load_resume()
+        self._watch_output()
+        self.midi_loaded.emit(uri)
 
     def play_stream(self, url: str) -> None:
         """Élő adás indítása. Ha megszakad, magától újracsatlakozik (LIVE_DELAYS)."""
         if self._closed:
             return
+        self._drop_preview()
         self._end_live()
+        self._end_midi()
+        midi_synth.release()
         self._live, self._live_attempts, self._live_loaded_at = True, 0, 0.0
         self.stream_state.emit("connecting")
         self._load(url)
@@ -387,6 +505,9 @@ class Player(QObject):
         self._retries_left = SWITCH_RETRIES.get(self._output[0], SWITCH_RETRIES["default"])
         self._hold = self._raw_possible()
         self._mpv.pause = self._hold
+        self._fade_dur = None  # az előző szám elhalkulása nem érvényes; a hossz betöltéskor derül ki
+        if self._fade_spec() != self._fade_in_chain:
+            self._chain_stale = True
         self._refresh_chain()
         self._mpv.play(path)
         self._watch_output()
@@ -397,7 +518,10 @@ class Player(QObject):
 
     def stop(self) -> None:
         if not self._closed:
+            self._drop_preview()
             self._end_live()
+            self._end_midi()
+            midi_synth.release()
             self._resume = None
             self._mpv.stop()
 
@@ -513,11 +637,23 @@ class Player(QObject):
         rg = self._rg_gain if self._own_volume else 1.0
         return (max(self._effective_percent(), 0) / 100) ** 3 * self._sys_gain * rg
 
+    @property
+    def _cap_active(self) -> bool:
+        """A hangerőkorlát csak a közvetlen (ALSA) kimeneten hat: a Linux hangrendszerén át a
+        rendszer hangereje szabályoz. Ha az ALSA helyett csak ideiglenesen (tartalékként) szól a
+        hangrendszer, a korlát marad, hogy a váltástól ne legyen hirtelen hangos."""
+        return self._output[0] == "alsa" or bool(self._fallback_reason)
+
+    @property
+    def cap(self) -> int:
+        """A most érvényes hangerőkorlát (100, ha nem hat)."""
+        return self._cap if self._cap_active else 100
+
     def _effective_percent(self) -> float:
         """A csúszka értéke a hangerőkorláttal: 100%-nál is legfeljebb a korlát szerinti szint."""
         if self.external_volume:
             return 0.0 if self._trim_muted else 100.0 * self._trim
-        return self.volume * self._cap / 100
+        return self.volume * self.cap / 100
 
     # ---------- a rendszerhangerő követése (AC3 mód) ----------
     # A bitstream megkerüli a PipeWire-t, ezért a sink hangereje rá nem hatna. AC3 módban a
@@ -676,6 +812,99 @@ class Player(QObject):
             except Exception as exc:
                 LOG.warning("Az előnyben részesített hangsáv nem választható: %s", exc)
 
+    # ---------- Fade In / Fade Out ----------
+    def set_fade(self, fade_in: float, fade_out: float) -> None:
+        """A szám eleje felerősödik, a vége elhalkul (mp, 0: nincs). A most szóló számra is hat:
+        a felerősítés csak az elején számít, az elhalkulás a végén."""
+        fade = (max(0.0, float(fade_in)), max(0.0, float(fade_out)))
+        if fade == self._fade:
+            return
+        self._fade = fade
+        LOG.info("Fade In: %.1f mp · Fade Out: %.1f mp", *fade)
+        if self._closed:
+            return
+        if self._file_loaded and not self._live:
+            self._fade_dur = self._current_duration() if fade[1] else None
+            self._apply_filters()
+        else:
+            self._chain_stale = True
+
+    # ---------- próbahang: a fade kipróbálása a mentés előtti értékekkel ----------
+    @property
+    def previewing(self) -> bool:
+        return self._preview is not None
+
+    def start_preview(self, path: str, fade_in: float, fade_out: float) -> None:
+        """A próbahang a megadott fade-del szól; utána a korábbi szám ugyanonnan folytatódik
+        (ha szünetelt, szünetben marad), rádiónál az adás indul újra."""
+        if self._closed:
+            return
+        if self._preview is None:
+            back = {"fade": self._fade, "path": "", "pos": 0.0, "paused": bool(self._mpv.pause), "live": ""}
+            if self._live:
+                back["live"] = self._path
+            elif not self._mpv.idle_active and self._path:
+                back["path"] = self._path
+                back["pos"] = float(self._mpv.time_pos or 0.0)
+            self._preview = back
+            LOG.info("Fade próbahang: %s (vissza: %s)", path, back["live"] or back["path"] or "semmi")
+        self._end_live()
+        self._fade = (max(0.0, float(fade_in)), max(0.0, float(fade_out)))
+        self._load(path)
+
+    def stop_preview(self) -> None:
+        if self._preview is not None:
+            self._finish_preview()
+
+    def _drop_preview(self) -> None:
+        """Közben másik lejátszás indult: nincs mit visszaállítani, csak a beállított fade."""
+        if self._preview is not None:
+            self._fade = self._preview["fade"]
+            self._preview = None
+            self.preview_finished.emit()
+
+    def _finish_preview(self) -> None:
+        back, self._preview = self._preview, None
+        if back is None or self._closed:
+            return
+        self._fade = back["fade"]
+        self._fade_dur = None
+        if back["live"]:
+            self.play_stream(back["live"])
+        elif back["path"]:
+            self._path = back["path"]
+            self._mpv.pause = back["paused"]
+            self._resume = (back["path"], back["pos"])
+            self._chain_stale = True
+            self._load_resume()
+        else:
+            self._mpv.stop()
+        self.preview_finished.emit()
+
+    def _current_duration(self) -> float | None:
+        try:
+            dur = float(self._mpv.duration or 0)
+        except (TypeError, ValueError, AttributeError):
+            return None
+        return dur if dur > 0 else None
+
+    def _fade_spec(self) -> str:
+        """`afade` szűrők a szám idejéhez kötve: tekerés után is a szám elején/végén hatnak. Nyers
+        bitstreamnél az mpv magától kihagyja őket (a passthrough nem sérül). Élő adásnál nincs."""
+        fade_in, fade_out = self._fade
+        if self._live or not (fade_in or fade_out):
+            return ""
+        dur = self._fade_dur if fade_out else None
+        if dur and fade_in + fade_out > dur:  # rövid szám: arányosan rövidebb felerősítés/elhalkulás
+            ratio = dur / (fade_in + fade_out)
+            fade_in, fade_out = fade_in * ratio, fade_out * ratio
+        parts = []
+        if fade_in:
+            parts.append(f"afade@fin=t=in:st=0:d={fade_in:.3f}:curve=qsin")
+        if fade_out and dur:
+            parts.append(f"afade@fout=t=out:st={dur - fade_out:.3f}:d={fade_out:.3f}:curve=qsin")
+        return f"@fade:lavfi=[{','.join(parts)}]" if parts else ""
+
     # ---------- hangerő-kiegyenlítés és biztonság ----------
     def set_normalization(self, mode: str, target: float = -18.0, rg_preamp: float = 0.0) -> None:
         """mode: off | track | album (ReplayGain) | auto (menet közbeni hangosságnormalizálás)."""
@@ -694,7 +923,8 @@ class Player(QObject):
         self._apply_filters()
 
     def set_max_volume(self, percent: int) -> None:
-        """Hangerőkorlát (10–100): a csúszka legnagyobb állásán is csak ekkora a tényleges hangerő."""
+        """Hangerőkorlát (10–100): a csúszka legnagyobb állásán is csak ekkora a tényleges hangerő
+        (csak ALSA-kimeneten, lásd `_cap_active`)."""
         self._cap = max(10, min(int(percent), 100))
         self.set_volume(self.volume)
 
@@ -789,8 +1019,11 @@ class Player(QObject):
                 if mode == "auto" else "")
         eq = self._eq_spec()
         self._eq_in_chain = bool(eq)
-        # az EQ a normalizálás után fut: különben a loudnorm visszaemelné az előerősítő halkítását
-        chain = ",".join(f for f in (norm, eq, vol, AC3_ENCODER if ac3 else "") if f)
+        fade = self._fade_spec()
+        self._fade_in_chain = fade
+        # az EQ a normalizálás után fut: különben a loudnorm visszaemelné az előerősítő halkítását;
+        # a fade is utána, hogy a loudnorm ne emelje vissza az elhalkulást
+        chain = ",".join(f for f in (norm, eq, fade, vol, AC3_ENCODER if ac3 else "") if f)
         self._chain_stale = False
         try:
             self._mpv.af = chain
@@ -829,6 +1062,7 @@ class Player(QObject):
         self._bitstream_off = False  # új beállítás: újra megpróbálja
         self._ao_errors.clear()
         self._apply_output()
+        self.set_volume(self.volume)  # a hangerőkorlát a kimenet fajtájától függ
 
     def _apply_output(self) -> None:
         backend, device, spdif, ac3 = self._output
@@ -900,6 +1134,21 @@ class Player(QObject):
         self._retries_left = SWITCH_RETRIES.get(backend, SWITCH_RETRIES["default"])
         return True
 
+    def reload_if_playing(self, paths: set[str]) -> bool:
+        """Ha a szóló fájl a megadottak között van, újratölti ugyanarról a pozícióról. Címkeírás
+        után kell: az ID3-blokk méretének változása eltolja a hangadatot, és a megnyitott fájlt
+        olvasó mpv „Header missing” hibával elakadna."""
+        try:
+            if self._closed or self._live or self._mpv.idle_active or self._mpv.path not in paths:
+                return False
+        except Exception:
+            return False
+        if not self._remember_position(self._output[0]):
+            return False
+        self._load_resume()
+        self._watch_output()
+        return True
+
     def _load_resume(self) -> None:
         if self._closed or not self._resume:
             return
@@ -910,7 +1159,7 @@ class Player(QObject):
             self._hold = True
             self._mpv.pause = True
         self._resume_sent, self._file_loaded = True, False
-        self._mpv.command("loadfile", path, "replace", -1, options)
+        self._mpv.command("loadfile", midi_synth.reopen(path), "replace", -1, options)
 
     def _schedule_retry(self) -> None:
         """(főszál) A kimenet megnyitása elbukott: rövid várakozás után újra, ha van még próba."""
@@ -982,7 +1231,7 @@ class Player(QObject):
         self._hold = self._raw_possible()
         self._mpv.pause = self._hold
         self._refresh_chain()
-        self._mpv.command("loadfile", path, "replace", -1, f"start={pos:.3f}" if pos else "")
+        self._mpv.command("loadfile", midi_synth.reopen(path), "replace", -1, f"start={pos:.3f}" if pos else "")
 
     def retry_failed_output(self) -> None:
         """Sikertelen kimenetváltás után újra megpróbálja ugyanazt a kimenetet (pl. bekapcsolt soundbar),
@@ -1043,11 +1292,13 @@ class Player(QObject):
             "format": out["format"] or "", "rate": out["rate"], "channels": out["channels"],
             "kind": self.output_kind, "bitstream_off": self._bitstream_off, "multi": self._multi,
             "codec": f"{track['codec'].upper()} {track['layout']}".strip() if track else "",
-            "volume": self.volume, "cap": self._cap, "muted": self._muted,
+            "volume": self.volume, "cap": self.cap, "muted": self._muted,
             "external": self.external_volume, "trim": self._trim, "trim_muted": self._trim_muted,
             "system_db": gains["system_db"], "system_pct": gains["system_pct"],
             "norm": gains["norm"], "rg_db": gains["rg_db"],
             "eq_db": gains["eq_preamp_db"] if self._eq_state else None,
+            # a legerősebb EQ-sáv (legalább 0): ennyi előerősítő-halkítás kell a torzítás ellen
+            "eq_max": max([0.0, *self._eq_state[0]]) if self._eq_state else None,
         }
 
     def audio_state(self) -> dict:

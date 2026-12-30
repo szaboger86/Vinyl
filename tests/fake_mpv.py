@@ -63,6 +63,8 @@ class FakeMPV:
 
     def set_loglevel(self, _level) -> None: ...
 
+    def register_stream_protocol(self, _scheme, _open) -> None: ...
+
     def terminate(self) -> None:
         self.__dict__["_load_id"] += 1
 

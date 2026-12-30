@@ -19,7 +19,7 @@ PALETTES = {
             "MP3": "#00d4ff", "FLAC": "#39ff88", "MKA": "#ff4fd8",
             "M4A": "#ff9f1c", "AAC": "#ff9f1c", "OGG": "#b388ff", "OPUS": "#b388ff",
             "WAV": "#ffe600", "AIFF": "#ffe600", "WV": "#2dffd0", "APE": "#2dffd0",
-            "WMA": "#ff5e5e",
+            "WMA": "#ff5e5e", "MID": "#ffb3e6", "MIDI": "#ffb3e6", "RMI": "#ffb3e6", "KAR": "#ffb3e6",
         },
         "FORMAT_MIXED": "#e8e6df", "FORMAT_OTHER": "#9ea3ad", "GLOW_ALPHA": 190,
         "MISSING": "#ff6b6b",  # az eltűnt (a lemezen nem található) számok címkéje
@@ -36,7 +36,7 @@ PALETTES = {
             "MP3": "#0077b6", "FLAC": "#17924a", "MKA": "#c2189e",
             "M4A": "#d9730d", "AAC": "#d9730d", "OGG": "#7b4fd6", "OPUS": "#7b4fd6",
             "WAV": "#a58b00", "AIFF": "#a58b00", "WV": "#0f9f86", "APE": "#0f9f86",
-            "WMA": "#d63b3b",
+            "WMA": "#d63b3b", "MID": "#b0407e", "MIDI": "#b0407e", "RMI": "#b0407e", "KAR": "#b0407e",
         },
         "FORMAT_MIXED": "#4a463d", "FORMAT_OTHER": "#6b675e", "GLOW_ALPHA": 90,
         "MISSING": "#c0392b",
@@ -178,6 +178,19 @@ QTabBar::tab {{
 QTabBar::tab:selected {{ color: {TEXT0}; border-bottom: 2px solid {ACCENT}; }}
 QTabBar::tab:hover:!selected {{ color: {TEXT0}; }}
 QWidget#page {{ background: transparent; }}
+/* klasszikus böngészőfülek (pl. Beállítások → Zenetár): a kiválasztott fül egybeolvad a lappal */
+QTabWidget#browserTabs::pane {{
+    border: 1px solid {LINE}; border-radius: 6px; border-top-left-radius: 0; top: -1px; background: {BG0};
+}}
+QTabWidget#browserTabs QTabBar::tab {{
+    background: {BG2}; color: {TEXT1}; padding: 7px 22px; margin-right: 3px;
+    border: 1px solid {LINE}; border-bottom: none;
+    border-top-left-radius: 7px; border-top-right-radius: 7px;
+}}
+QTabWidget#browserTabs QTabBar::tab:selected {{
+    background: {BG0}; color: {TEXT0}; border-top: 2px solid {ACCENT}; margin-bottom: -1px;
+}}
+QTabWidget#browserTabs QTabBar::tab:hover:!selected {{ color: {TEXT0}; background: {BG1}; }}
 QListWidget#settingsNav {{ background: {BG1}; border: 1px solid {LINE}; border-radius: 6px; padding: 4px; }}
 QListWidget#settingsNav::item {{ padding: 9px 12px; border-radius: 4px; border-left: 2px solid transparent; }}
 QListWidget#settingsNav::item:selected {{ background: {BG2}; color: {TEXT0}; border-left: 2px solid {ACCENT}; }}
@@ -206,6 +219,8 @@ QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 2px; }}
 QSlider::handle:horizontal {{
     background: {TEXT0}; width: 10px; height: 10px; margin: -3px 0; border-radius: 5px;
 }}
+QSlider::sub-page:horizontal:disabled {{ background: {TEXT2}; }}
+QSlider::handle:horizontal:disabled {{ background: {TEXT2}; }}
 QSlider::groove:vertical {{ width: 4px; background: {LINE}; border-radius: 2px; }}
 QSlider::handle:vertical {{
     background: {TEXT0}; width: 10px; height: 10px; margin: 0 -3px; border-radius: 5px;

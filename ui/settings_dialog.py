@@ -1,4 +1,5 @@
-"""A Beállítások ablak: Általános, Zenetár, Lejátszás, Audió, Értesítések, Naplózás és Megjelenés fül."""
+"""A Beállítások ablak: Általános, Zenetár, Lejátszás, Audió, Értesítések, Naplózás, Hibaelhárítás és
+Megjelenés fül."""
 
 import re
 
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QSpinBox,
     QStackedWidget,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -32,6 +34,10 @@ from ui.icons import app_icon
 from ui.notify_popup import POSITIONS, STYLES, paint as paint_notification
 from ui.toggle_switch import ToggleSwitch
 from ui.library_folders import ScanIndicator
+from ui.effects_settings import EffectsSettingsPanel
+from ui.midi_settings import MidiSettingsPanel
+from ui.nas_settings import NasSettingsPanel
+from ui.troubleshoot_settings import TroubleshootSettingsPanel
 
 
 # hangerő-kiegyenlítés módjai
@@ -141,14 +147,19 @@ def _chip(name: str) -> QPushButton:
     return chip
 
 
-def _add_page(stack: QStackedWidget, page: QWidget) -> None:
-    """Az oldal görgethető dobozban kerül a veremre: hosszú oldalon sem vágódik le a szöveg."""
+def _scroll(page: QWidget) -> QScrollArea:
+    """Görgethető doboz: hosszú oldalon sem vágódik le a szöveg."""
     scroll = QScrollArea()
     scroll.setWidget(page)
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QFrame.NoFrame)
     scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-    stack.addWidget(scroll)
+    return scroll
+
+
+def _add_page(stack: QStackedWidget, page: QWidget) -> None:
+    """Az oldal görgethető dobozban kerül a veremre."""
+    stack.addWidget(_scroll(page))
 
 
 def _page() -> tuple[QWidget, QVBoxLayout]:
@@ -194,14 +205,18 @@ class SettingsDialog(QDialog):
     def __init__(self, settings, tray_available: bool, parent=None,
                  audio_devices: list[dict] | None = None, page: str | None = None,
                  folders_panel: QWidget | None = None, preview_cover=None,
-                 preview_theme=None, preview_notify=None) -> None:
-        """folders_panel: a Zenetár oldal tartalma (a főablak adja, mert ő végzi a beolvasást).
+                 preview_theme=None, preview_notify=None, player=None) -> None:
+        """page: a megnyíló oldal neve; az Audió fülei: „Audió/MIDI”, „Audió/Effektek”.
+
+        folders_panel: a Zenetár oldal tartalma (a főablak adja, mert ő végzi a beolvasást).
 
         preview_cover(látszik, átlátszatlanság): az infópanel háttérborítójának azonnali
         előnézete – a kapcsoló és a csúszka nem az OK-ra, hanem rögtön hat; Mégse visszaállítja.
         preview_theme(téma): a téma-csúszka ugyanígy azonnal hat („dark” / „light”).
 
         preview_notify(beépített-e, stílus, hely): próbaértesítést küld a mentés előtti választással.
+
+        player: a lejátszó, az Effektek fül próbahangjához (Kipróbálás).
 
         A gombsor mellett a zenetár beolvasásának állapota bármelyik oldalon látszik
         (scan_indicator – a főablak frissíti)."""
@@ -278,17 +293,11 @@ class SettingsDialog(QDialog):
         self.tray_cb.toggled.connect(
             lambda on: self.close_cb.setEnabled(tray_available and on))
 
-        # ---------- Zenetár ----------
+        # ---------- Zenetár: Általános · Helyi · NAS (böngészőfülek) ----------
         self.scan_start_cb = self.list_covers_cb = self.allow_delete_cb = self.auto_covers_cb = None
+        self.nas_panel = self.lib_tabs = None
         if folders_panel is not None:
-            lib_page, lp = _page()
-            lp.addWidget(folders_panel, 1)
-            lp.addSpacing(10)
-            lp.addWidget(_sep())
-            self.scan_start_cb = _switch(
-                lp, "Gyűjtemény frissítése induláskor",
-                "A program indulásakor a háttérben újraolvassa a tármappákat: felveszi az új "
-                "számokat, frissíti a megváltozottakat, és megjelöli az eltűnteket.")
+            gen_page, lp = _page()
             self.list_covers_cb = _switch(
                 lp, "Borítók a bal oldali listákban",
                 "Az Előadó és az Album nézet listájában a sorok előtt az előadó képe, illetve az "
@@ -304,12 +313,33 @@ class SettingsDialog(QDialog):
                 lp, "Fájlok törlésének engedélyezése a gyorsmenüből",
                 "A számlistán és az albumrácson jobb kattintásra megjelenik az „Áthelyezés a "
                 "Lomtárba…” menüpont. A törlés előtt mindig megerősítést kér, és a fájlok a "
-                "Lomtárból visszaállíthatók.", sep=False)
+                "Lomtárból visszaállíthatók. A NAS fájljaira nem vonatkozik.", sep=False)
+            lp.addStretch(1)
+
+            local_page, lc = _page()
+            lc.addWidget(folders_panel, 1)
+            lc.addSpacing(10)
+            lc.addWidget(_sep())
+            self.scan_start_cb = _switch(
+                lc, "Gyűjtemény frissítése induláskor",
+                "A program indulásakor a háttérben újraolvassa a tármappákat: felveszi az új "
+                "számokat, frissíti a megváltozottakat, és megjelöli az eltűnteket.", sep=False)
+
+            self.nas_panel = NasSettingsPanel(settings)
+            nas_page, nc = _page()
+            nc.addWidget(self.nas_panel, 1)
+
+            self.lib_tabs = QTabWidget()
+            self.lib_tabs.setObjectName("browserTabs")
+            for tab_page, label in ((gen_page, "Általános"), (local_page, "Helyi"), (nas_page, "NAS")):
+                self.lib_tabs.addTab(_scroll(tab_page), label)
+            lib_page, lt = _page()
+            lt.addWidget(self.lib_tabs, 1)
             self.scan_start_cb.setChecked(settings.value("library/scan_on_start", False, type=bool))
             self.list_covers_cb.setChecked(settings.value("library/list_covers", True, type=bool))
             self.auto_covers_cb.setChecked(settings.value("covers/auto_search", False, type=bool))
             self.allow_delete_cb.setChecked(settings.value("library/allow_delete", False, type=bool))
-            _add_page(pages, lib_page)
+            pages.addWidget(lib_page)  # a fülek lapjai maguk görgethetők
             names.append("Zenetár")
 
         # ---------- Lejátszás ----------
@@ -375,7 +405,8 @@ class SettingsDialog(QDialog):
         title.setStyleSheet("font-weight: 600;")
         pl.addWidget(title)
         row = QHBoxLayout()
-        row.addWidget(QLabel("Hangerőkorlát:"))
+        self.max_vol_lbl = QLabel("Hangerőkorlát:")
+        row.addWidget(self.max_vol_lbl)
         self.max_vol_sp = QSpinBox()
         self.max_vol_sp.setRange(10, 100)
         self.max_vol_sp.setSuffix(" %")
@@ -385,7 +416,9 @@ class SettingsDialog(QDialog):
         pl.addLayout(row)
         pl.addWidget(_hint("A csúszka 100%-a legfeljebb ekkora tényleges hangerőt ad (a csúszka "
                            "ennek arányában működik). Véd attól, hogy egy véletlen mozdulat "
-                           "túl hangos hangot adjon.", 0))
+                           "túl hangos hangot adjon. Csak ALSA hangrendszernél (közvetlenül a "
+                           "soundbarra) hat; PipeWire / PulseAudio / Automatikus módban a rendszer "
+                           "hangereje szabályoz, ott a korlát nem halkít.", 0))
         pl.addSpacing(6)
         self.bar_vol_cb = _switch(pl, "A hangerőcsúszka a soundbar hangerejéhez igazodik",
                                   "„Közvetlenül a soundbarra” módban, ha a soundbar a hálózaton is "
@@ -418,7 +451,7 @@ class SettingsDialog(QDialog):
         _add_page(pages, play)
         names.append("Lejátszás")
 
-        # ---------- Audió ----------
+        # ---------- Audió: Általános · Effektek · MIDI (böngészőfülek) ----------
         audio, au = _page()
         title = QLabel("Kimenet")
         title.setStyleSheet("font-weight: 600;")
@@ -513,7 +546,19 @@ class SettingsDialog(QDialog):
                                        "soundbart a program magától nem ismeri fel: készenlétben is "
                                        "bejelentkezik a HDMI-n.)")
         au.addStretch(1)
-        _add_page(pages, audio)
+        self.effects_panel = EffectsSettingsPanel(settings, player)
+        effects_page, ec = _page()
+        ec.addWidget(self.effects_panel, 1)
+        self.midi_panel = MidiSettingsPanel(settings)
+        midi_page, mc = _page()
+        mc.addWidget(self.midi_panel, 1)
+        self.audio_tabs = QTabWidget()
+        self.audio_tabs.setObjectName("browserTabs")
+        for tab_page, label in ((audio, "Általános"), (effects_page, "Effektek"), (midi_page, "MIDI")):
+            self.audio_tabs.addTab(_scroll(tab_page), label)
+        audio_page, at = _page()
+        at.addWidget(self.audio_tabs, 1)
+        pages.addWidget(audio_page)  # a fülek lapjai maguk görgethetők
         names.append("Audió")
 
         saved_backend = settings.value("audio/backend", "auto")
@@ -521,6 +566,8 @@ class SettingsDialog(QDialog):
         self._saved_device = settings.value("audio/device", "auto")
         self._fill_devices()
         self.backend_cb.currentIndexChanged.connect(lambda _i: self._fill_devices())
+        self.backend_cb.currentIndexChanged.connect(lambda _i: self._update_cap_row())
+        self._update_cap_row()
         self.spdif_cb.setChecked(settings.value("audio/passthrough", False, type=bool))
         self.ac3_cb.setChecked(settings.value("audio/ac3_encode", False, type=bool))
         self.multi_cb.setChecked(settings.value("audio/multichannel_pcm", False, type=bool))
@@ -667,6 +714,13 @@ class SettingsDialog(QDialog):
         _add_page(pages, logp)
         names.append("Naplózás")
 
+        # ---------- Hibaelhárítás: Claude-fiók a hibakeresőhöz ----------
+        trouble, tr = _page()
+        self.troubleshoot_panel = TroubleshootSettingsPanel()
+        tr.addWidget(self.troubleshoot_panel, 1)
+        _add_page(pages, trouble)
+        names.append("Hibaelhárítás")
+
         # ---------- Megjelenés ----------
         look, a = _page()
         title = QLabel("Téma")
@@ -737,7 +791,12 @@ class SettingsDialog(QDialog):
         nav.setFixedWidth(150)
         nav.addItems(names)
         nav.currentRowChanged.connect(pages.setCurrentIndex)
-        nav.setCurrentRow(max(0, names.index(page)) if page in names else 0)
+        page, _sep_, tab = (page or "").partition("/")
+        nav.setCurrentRow(names.index(page) if page in names else 0)
+        if page == "Audió" and tab:  # pl. „Audió/MIDI”, „Audió/Effektek”
+            labels = [self.audio_tabs.tabText(i) for i in range(self.audio_tabs.count())]
+            if tab in labels:
+                self.audio_tabs.setCurrentIndex(labels.index(tab))
         pane = QFrame()
         pane.setObjectName("settingsPane")
         pane_lay = QVBoxLayout(pane)
@@ -791,6 +850,9 @@ class SettingsDialog(QDialog):
             self._preview_cover(*self._cover_orig)
         if self._preview_theme and self.theme_sw.isChecked() != (self._theme_orig == "light"):
             self._preview_theme(self._theme_orig)
+        if self.nas_panel is not None:
+            self.nas_panel.shutdown()
+        self.effects_panel.shutdown()
         super().reject()
 
     def _update_norm_rows(self) -> None:
@@ -799,6 +861,13 @@ class SettingsDialog(QDialog):
             w.setVisible(mode == "auto")
         for w in (self.preamp_lbl, self.preamp_sp):
             w.setVisible(mode in ("track", "album"))
+
+    def _update_cap_row(self) -> None:
+        """A hangerőkorlát csak ALSA-kimeneten hat (lásd Player._cap_active)."""
+        on = self.backend_cb.currentData() == "alsa"
+        self.max_vol_sp.setEnabled(on)
+        self.max_vol_lbl.setEnabled(on)
+        self.max_vol_sp.setToolTip("" if on else "Csak ALSA hangrendszernél hat.")
 
     def _update_spdif_warning(self) -> None:
         bitstream = self.spdif_cb.isChecked() or self.ac3_cb.isChecked()
@@ -873,6 +942,10 @@ class SettingsDialog(QDialog):
         s.setValue("audio/soundbar_volume", self.bar_vol_cb.isChecked())
         s.setValue("options/soundbar_osd", self.bar_osd_cb.isChecked())
         s.setValue("options/skip_failed", self.skip_cb.isChecked())
+        for key, value in self.effects_panel.values().items():
+            s.setValue(key, value)
+        for key, value in self.midi_panel.values().items():
+            s.setValue(key, value)
         s.setValue("audio/safe_switch", self.safe_cb.isChecked())
         s.setValue("audio/spdif_codecs",
                    ",".join(k for k, cb in self.codec_cbs.items() if cb.isChecked()))
@@ -888,4 +961,9 @@ class SettingsDialog(QDialog):
             s.setValue("library/list_covers", self.list_covers_cb.isChecked())
             s.setValue("covers/auto_search", self.auto_covers_cb.isChecked())
             s.setValue("library/allow_delete", self.allow_delete_cb.isChecked())
+        if self.nas_panel is not None:
+            for key, value in self.nas_panel.values().items():
+                s.setValue(key, value)
+            self.nas_panel.shutdown()
+        self.effects_panel.shutdown()
         super().accept()

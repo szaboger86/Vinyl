@@ -14,7 +14,7 @@ Sorszám. Alul félkövérrel az épp látott szám útvonala. A program fájlt 
 import re
 from collections import defaultdict
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QPersistentModelIndex, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -63,6 +63,21 @@ class _ValueDelegate(QStyledItemDelegate):
     """Csak az Érték oszlop írható. Az üresen hagyott mező soha nem töröl (= nincs változás):
     törölni csak szándékosan lehet, jobb klikkel vagy a Delete billentyűvel."""
 
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._editing: QPersistentModelIndex | None = None
+
+    def initStyleOption(self, option, index) -> None:  # noqa: N802
+        """A szerkesztett cella saját szövegét nem rajzoljuk ki: különben a szerkesztő alól
+        kilátszik a régi érték, és úgy tűnik, mintha rá írnál."""
+        super().initStyleOption(option, index)
+        if self._editing is not None and self._editing == QPersistentModelIndex(index):
+            option.text = ""
+
+    def destroyEditor(self, editor, index) -> None:  # noqa: N802
+        self._editing = None
+        super().destroyEditor(editor, index)
+
     def sizeHint(self, option, index):  # noqa: N802
         size = super().sizeHint(option, index)
         size.setHeight(max(size.height() + 2, option.fontMetrics.height() + 14))
@@ -72,6 +87,8 @@ class _ValueDelegate(QStyledItemDelegate):
         if index.column() != 1:
             return None
         editor = QLineEdit(parent)
+        editor.setAutoFillBackground(True)  # átlátszatlan: a cella tartalma ne látsszon át
+        self._editing = QPersistentModelIndex(index)
         editor.setObjectName("cellEditor")  # kis belső margó (ui.style), különben levágná a szöveget
         if index.data(DELETE_ROLE):
             editor.setPlaceholderText(DELETE_TEXT)
