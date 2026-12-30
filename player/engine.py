@@ -1134,6 +1134,21 @@ class Player(QObject):
         self._retries_left = SWITCH_RETRIES.get(backend, SWITCH_RETRIES["default"])
         return True
 
+    def reload_if_playing(self, paths: set[str]) -> bool:
+        """Ha a szóló fájl a megadottak között van, újratölti ugyanarról a pozícióról. Címkeírás
+        után kell: az ID3-blokk méretének változása eltolja a hangadatot, és a megnyitott fájlt
+        olvasó mpv „Header missing” hibával elakadna."""
+        try:
+            if self._closed or self._live or self._mpv.idle_active or self._mpv.path not in paths:
+                return False
+        except Exception:
+            return False
+        if not self._remember_position(self._output[0]):
+            return False
+        self._load_resume()
+        self._watch_output()
+        return True
+
     def _load_resume(self) -> None:
         if self._closed or not self._resume:
             return

@@ -1141,6 +1141,8 @@ class MainWindow(QMainWindow):
         """Címkék mentése után: a fájlok újraolvasása a tárba, és ahol látszanak, frissítés."""
         rescan_files(self.library, paths)
         changed = set(paths)
+        if self.radio_playing is None:
+            self.player.reload_if_playing(changed)  # a fájl eltolódott: ne olvassa tovább régi offsettel
         for t in self.queue:
             if t["path"] in changed:
                 row = self.library.track_by_path(t["path"])
